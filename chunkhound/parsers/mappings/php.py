@@ -210,11 +210,14 @@ class PHPMapping(BaseMapping):
             """
 
         elif concept == UniversalConcept.IMPORT:
+            # Braced namespaces are containers for code, not import declarations.
+            # Only file-scoped namespaces (without a body) are safe to capture.
             return """
             (namespace_use_declaration) @definition
 
             (namespace_definition
                 name: (namespace_name) @namespace_name
+                !body
             ) @definition
             """
 
