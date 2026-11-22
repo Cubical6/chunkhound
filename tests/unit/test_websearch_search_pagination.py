@@ -170,6 +170,7 @@ def test_search_progress_callback_invoked_per_page(monkeypatch) -> None:
 
 class _FakeResponse:
     def __init__(self, body: bytes) -> None:
+        self.status = 200
         self._body = BytesIO(body)
 
     def __enter__(self):

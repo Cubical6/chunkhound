@@ -13,11 +13,13 @@ import base64
 import html
 import html.parser
 import itertools
+import json
 import math
 import os
 import re
 import subprocess
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -459,7 +461,11 @@ async def _await_with_page_limit(
         await asyncio.gather(limit, return_exceptions=True)
 
 
-class WebSearchBlockedError(Exception):
+class WebSearchError(Exception):
+    """Search provider configuration or API failure (not empty results)."""
+
+
+class WebSearchBlockedError(WebSearchError):
     """DuckDuckGo refused the search with a bot check."""
 
 
@@ -1110,6 +1116,119 @@ def search(
     return results[:limit]
 
 
+_brave_request_lock = threading.Lock()
+_brave_next_request_at = 0.0
+
+
+# https://api-dashboard.search.brave.com/documentation/guides/rate-limiting
+# Reset is comma-separated seconds: per-second window first, monthly quota second.
+def _request_brave(request: urllib.request.Request) -> bytes:
+    """Serialize requests across callers, pace by reset, and retry one HTTP 429."""
+    global _brave_next_request_at
+    with _brave_request_lock:
+        retry = True
+        while True:
+            wait = _brave_next_request_at - time.monotonic()
+            if wait > 0:
+                time.sleep(wait)
+            reset = "1"
+            try:
+                with urllib.request.urlopen(request, timeout=30) as response:
+                    reset = response.headers.get("X-RateLimit-Reset", "1")
+                    return _read_bounded(response)
+            except urllib.error.HTTPError as exc:
+                reset = exc.headers.get("X-RateLimit-Reset", "1")
+                if exc.code != 429 or not retry:
+                    raise
+                retry = False
+                exc.close()
+            finally:
+                try:
+                    delay = float(reset.split(",")[0].strip())
+                except ValueError:
+                    delay = 1.0
+                if not math.isfinite(delay) or delay < 0:
+                    delay = 1.0
+                _brave_next_request_at = time.monotonic() + delay
+
+
+# Brave API: https://api-dashboard.search.brave.com/app/documentation/web-search/get-started
+# Reference: https://api-dashboard.search.brave.com/api-reference/web/search/get
+# Rate limits: https://api-dashboard.search.brave.com/documentation/guides/rate-limiting
+def search_brave(
+    query: str,
+    limit: int = 30,
+    progress_callback: Callable[[str], None] | None = None,
+    *,
+    cancel_event: threading.Event | None = None,
+) -> list[tuple[str, str, str]]:
+    """Return Brave web results; at most ten pages of up to twenty rows."""
+    key = os.environ.get("CHUNKHOUND_WEBSEARCH_BRAVE_API_KEY", "").strip()
+    if not key:
+        raise WebSearchError(
+            "Brave web search requires CHUNKHOUND_WEBSEARCH_BRAVE_API_KEY"
+        )
+    if limit <= 0:
+        return []
+    # Offset counts pages, not rows: keep count fixed even on the last page.
+    count = min(limit, 20)
+    results: list[tuple[str, str, str]] = []
+    for offset in range(10):
+        if cancel_event is not None and cancel_event.is_set():
+            break
+        if progress_callback:
+            progress_callback(f"Fetching page {offset + 1}...")
+        params = urllib.parse.urlencode({"q": query, "count": count, "offset": offset})
+        request = urllib.request.Request(
+            f"https://api.search.brave.com/res/v1/web/search?{params}",
+            headers={"Accept": "application/json", "X-Subscription-Token": key},
+        )
+        try:
+            payload = json.loads(_request_brave(request))
+        except urllib.error.HTTPError as exc:
+            if exc.code in (401, 403):
+                message = (
+                    "Brave web search authentication failed; check "
+                    "CHUNKHOUND_WEBSEARCH_BRAVE_API_KEY"
+                )
+            elif exc.code == 429:
+                message = "Brave web search rate limit or quota exceeded (HTTP 429)"
+            elif exc.code == 422:
+                # The reference lists SUBSCRIPTION_TOKEN_INVALID among API errors.
+                # Inspect only the code, never echo the body (it may contain secrets).
+                try:
+                    code = json.loads(_read_bounded(exc)).get("error", {}).get("code")
+                except (ValueError, AttributeError):
+                    code = None
+                if code in ("SUBSCRIPTION_TOKEN_INVALID", "SUBSCRIPTION_NOT_FOUND"):
+                    message = (
+                        "Brave web search authentication failed; check "
+                        "CHUNKHOUND_WEBSEARCH_BRAVE_API_KEY"
+                    )
+                else:
+                    message = "Brave web search rejected the request (HTTP 422)"
+            else:
+                message = f"Brave web search failed (HTTP {exc.code})"
+            raise WebSearchError(message) from None
+        except urllib.error.URLError:
+            # Do not forward provider error text or request headers to logs.
+            raise urllib.error.URLError("Brave web search connection failed") from None
+        except ValueError:
+            raise WebSearchError("Brave web search returned invalid JSON") from None
+        if cancel_event is not None and cancel_event.is_set():
+            break
+        try:
+            rows = payload.get("web", {}).get("results", [])
+            for row in rows:
+                results.append((row["title"], row["url"], row.get("description", "")))
+            more = payload.get("query", {}).get("more_results_available", False)
+        except (AttributeError, KeyError, TypeError):
+            raise WebSearchError("Brave web search returned invalid results") from None
+        if len(results) >= limit or not rows or not more:
+            break
+    return results[:limit]
+
+
 def _normalize_url(raw: str) -> str:
     """Dedupe key: lowercase netloc, strip trailing '/' from path, drop fragment.
 
@@ -1127,7 +1246,7 @@ async def search_multi(
     progress_callback: Callable[[str], None] | None = None,
     failure_callback: Callable[[str, urllib.error.URLError], None] | None = None,
 ) -> list[tuple[str, str, str]]:
-    """Run multiple DDG queries sequentially, interleave by rank, dedupe.
+    """Run multiple provider queries sequentially, interleave by rank, dedupe.
 
     Sequential (not parallel) because DDG's HTML endpoint rate-limits
     aggressively. Each variant is capped at the full ``limit`` (not
@@ -1152,6 +1271,14 @@ async def search_multi(
     continue with the remaining queries; if ALL raise, re-raise the
     first.
     """
+    provider = (
+        os.environ.get("CHUNKHOUND_WEBSEARCH_PROVIDER", "duckduckgo").strip().lower()
+    )
+    if provider not in ("duckduckgo", "brave"):
+        raise WebSearchError(
+            "CHUNKHOUND_WEBSEARCH_PROVIDER must be duckduckgo or brave"
+        )
+    search_backend = search_brave if provider == "brave" else search
     if not queries:
         return []
     queries = list(dict.fromkeys(queries))  # dedupe identical strings; preserves order
@@ -1172,7 +1299,7 @@ async def search_multi(
 
             try:
                 batch = await asyncio.to_thread(
-                    search,
+                    search_backend,
                     q,
                     limit,
                     per_query_progress,
@@ -1183,7 +1310,7 @@ async def search_multi(
                     failure_callback(q, e)
                 else:
                     logger.warning(
-                        f"DDG query failed ({q!r}): {e.reason}; "
+                        f"{provider} query failed ({q!r}): {e.reason}; "
                         "continuing with remaining queries"
                     )
                 if first_error is None:

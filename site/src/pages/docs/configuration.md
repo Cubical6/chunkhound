@@ -1001,7 +1001,9 @@ Most environment variables use the `CHUNKHOUND_` prefix with `__` (double unders
 | `CHUNKHOUND_DB_EXECUTE_TIMEOUT` | Legacy alias for `CHUNKHOUND_DATABASE__EXECUTE_TIMEOUT_SECONDS` |
 | `CHUNKHOUND_YAML_ENGINE` | YAML parser engine (`rapid` or `tree`) |
 | `CHUNKHOUND_CONFIG_FILE` | Path to config file (alternative to `--config`) |
-| `CHUNKHOUND_WEBSEARCH_TIMEOUT_SECONDS` | Websearch response deadline in seconds (default: 600). Discovery (DDG) is capped at 60s or a quarter of this, whichever is smaller; fetch+research use the remainder. Cancellation cleanup may outlive the deadline, so a one-shot CLI process can wait briefly during event-loop shutdown. Previously this bounded only the research subprocess, so add headroom if you tuned it. Non-positive or non-finite values fall back to 600. |
+| `CHUNKHOUND_WEBSEARCH_TIMEOUT_SECONDS` | Websearch response deadline in seconds (default: 600). Discovery (search) is capped at 60s or a quarter of this, whichever is smaller; fetch+research use the remainder. Cancellation cleanup may outlive the deadline, so a one-shot CLI process can wait briefly during event-loop shutdown. Previously this bounded only the research subprocess, so add headroom if you tuned it. Non-positive or non-finite values fall back to 600. |
+| `CHUNKHOUND_WEBSEARCH_PROVIDER` | Search backend for CLI and MCP: `duckduckgo` (default) or `brave`. Brave paginates up to 10 pages of 20 results per query. |
+| `CHUNKHOUND_WEBSEARCH_BRAVE_API_KEY` | Brave Search API subscription key; required when provider is `brave`. |
 | `CHUNKHOUND_DEBUG` | Enable debug logging |
 | `VOYAGE_API_KEY` | Fallback API key for VoyageAI provider |
 
@@ -1215,7 +1217,7 @@ LLM config:
 
 ## Web Search
 
-The `websearch` tool searches the web via DuckDuckGo, fetches the top pages, indexes the fetched content in memory, and runs the same deep research pipeline used for local code search. It is available as an MCP tool and as `chunkhound websearch`.
+The `websearch` tool searches the web via DuckDuckGo (default) or the Brave Search API, fetches the top pages, indexes the fetched content in memory, and runs the same deep research pipeline used for local code search. It is available as an MCP tool and as `chunkhound websearch`.
 
 ### Requirements
 
@@ -1231,7 +1233,7 @@ If any of these are missing, the MCP `websearch` tool is not registered (capabil
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
-| `query` | string | required | Natural-language or keyword query sent to DuckDuckGo |
+| `query` | string | required | Natural-language or keyword query sent to the selected search provider |
 | `--limit` / `limit` | int | 30 | Max results to fetch (1–100). CLI uses `--limit`, MCP uses `limit`. |
 
 ### Environment Variables
@@ -1239,6 +1241,8 @@ If any of these are missing, the MCP `websearch` tool is not registered (capabil
 | Variable | Description |
 |---|---|
 | `CHUNKHOUND_WEBSEARCH_TIMEOUT_SECONDS` | Websearch response deadline (seconds). Default: 600. Discovery is capped at min(60, total/4); fetch and research share the remainder. Cancellation cleanup may outlive the deadline, so a one-shot CLI process can wait briefly during event-loop shutdown. Previously this bounded only the research subprocess, so add headroom if you tuned it. Non-positive, non-finite, or malformed values fall back to 600. |
+| `CHUNKHOUND_WEBSEARCH_PROVIDER` | Search backend: `duckduckgo` (default, HTML scraper) or `brave` (Brave Search API). Applies to both CLI and MCP; query expansion, page fetch, and research are unchanged. Brave supports up to 10 pages of 20 results per query (the CLI/MCP limit remains 100). |
+| `CHUNKHOUND_WEBSEARCH_BRAVE_API_KEY` | Brave Search API subscription key. Required with `brave`; missing/invalid keys and rate limits produce explicit errors, not empty results. |
 
 ### Fixed Constants
 
