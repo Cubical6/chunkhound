@@ -934,7 +934,11 @@ async def websearch_impl(
         Markdown research answer plus an optional fetch-warning block.
     """
     from chunkhound.mcp_server.common import MCPError
-    from chunkhound.utils.websearch_core import clamp_limit, websearch_timeout
+    from chunkhound.utils.websearch_core import (
+        WebSearchBlockedError,
+        clamp_limit,
+        websearch_timeout,
+    )
     from chunkhound.utils.websearch_pipeline import (
         EmptyWebSearchError,
         NoPagesFetchedError,
@@ -960,6 +964,8 @@ async def websearch_impl(
             previous_query=previous_query,
             timeout_s=timeout_s,
         )
+    except WebSearchBlockedError as e:
+        raise MCPError(str(e)) from e
     except EmptyWebSearchError as e:
         raise MCPError(str(e).split(" — ", 1)[0]) from e
     except urllib.error.HTTPError as e:

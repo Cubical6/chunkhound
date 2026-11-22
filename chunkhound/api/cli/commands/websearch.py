@@ -7,7 +7,7 @@ import sys
 import urllib.error
 
 from chunkhound.core.config.config import Config
-from chunkhound.utils.websearch_core import websearch_timeout
+from chunkhound.utils.websearch_core import WebSearchBlockedError, websearch_timeout
 from chunkhound.utils.websearch_pipeline import (
     EmptyWebSearchError,
     NoPagesFetchedError,
@@ -61,6 +61,9 @@ async def websearch_command(args: argparse.Namespace, config: Config) -> None:
                 failure_callback=_on_query_failure,
                 timeout_s=timeout_s,
             )
+    except WebSearchBlockedError as e:
+        formatter.error(str(e))
+        sys.exit(1)
     except EmptyWebSearchError as e:
         formatter.error(str(e))
         # 10 = empty results (distinct from 1=fetch/research error, 124=timeout).

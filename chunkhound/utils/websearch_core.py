@@ -459,6 +459,10 @@ async def _await_with_page_limit(
         await asyncio.gather(limit, return_exceptions=True)
 
 
+class WebSearchBlockedError(Exception):
+    """DuckDuckGo refused the search with a bot check."""
+
+
 def _fetch(params: dict[str, str]) -> str:
     data = urllib.parse.urlencode(params).encode()
     req = urllib.request.Request(
@@ -467,6 +471,11 @@ def _fetch(params: dict[str, str]) -> str:
         headers={"User-Agent": "Mozilla/5.0"},
     )
     with urllib.request.urlopen(req, timeout=30) as resp:
+        if resp.status == 202:
+            raise WebSearchBlockedError(
+                "Web search blocked: DuckDuckGo returned a bot check "
+                "(HTTP 202); no results were fetched"
+            )
         return _read_bounded(resp).decode()
 
 

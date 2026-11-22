@@ -37,6 +37,26 @@ def providers(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_websearch_command_reports_bot_check(
+    monkeypatch, providers, capsys
+) -> None:
+    response = MagicMock(status=202)
+    response.__enter__.return_value = response
+    monkeypatch.setattr(
+        websearch_core.urllib.request, "urlopen", lambda *a, **kw: response
+    )
+
+    with pytest.raises(SystemExit) as exc:
+        await ws_mod.websearch_command(make_args(), MagicMock())
+
+    captured = capsys.readouterr()
+    assert exc.value.code == 1
+    assert "Web search blocked:" in captured.err
+    assert "HTTP 202" in captured.err
+    assert captured.out == ""
+
+
+@pytest.mark.asyncio
 async def test_websearch_command_runs_research_in_process(
     monkeypatch, providers, capsys
 ) -> None:

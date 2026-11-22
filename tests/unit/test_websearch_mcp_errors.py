@@ -61,6 +61,20 @@ async def test_urlerror_from_search_raises_mcperror(monkeypatch, patched) -> Non
 
 
 @pytest.mark.asyncio
+async def test_bot_check_raises_mcperror(monkeypatch) -> None:
+    response = MagicMock(status=202)
+    response.__enter__.return_value = response
+    monkeypatch.setattr(
+        websearch_core.urllib.request, "urlopen", lambda *a, **kw: response
+    )
+    monkeypatch.setattr(
+        websearch_expansion, "expand_web_queries", AsyncMock(return_value=["query"])
+    )
+    with pytest.raises(MCPError, match="Web search blocked:.*HTTP 202"):
+        await invoke()
+
+
+@pytest.mark.asyncio
 async def test_empty_results_raises_mcperror(monkeypatch, patched) -> None:
     monkeypatch.setattr(websearch_core, "search_multi", AsyncMock(return_value=[]))
 
