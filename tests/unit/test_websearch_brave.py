@@ -31,6 +31,15 @@ def isolated_provider(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
 
     clock.monotonic = lambda: clock.now
     clock.sleep = Mock(side_effect=sleep)
+
+    class ClockEvent(threading.Event):
+        def wait(self, timeout: float | None = None) -> bool:
+            assert timeout is not None
+            if not self.is_set():
+                clock.sleep(timeout)
+            return self.is_set()
+
+    monkeypatch.setattr(core, "threading", SimpleNamespace(Event=ClockEvent))
     monkeypatch.setattr(core, "time", clock)
     monkeypatch.setattr(core, "_brave_next_request_at", 0.0)
     return clock
@@ -121,7 +130,10 @@ def test_brave_pagination_bounds(
 
 
 @pytest.mark.asyncio
-async def test_default_provider_remains_duckduckgo(monkeypatch):
+@pytest.mark.parametrize("provider", [None, ""])
+async def test_default_provider_remains_duckduckgo(monkeypatch, provider):
+    if provider is not None:
+        monkeypatch.setenv("CHUNKHOUND_WEBSEARCH_PROVIDER", provider)
     calls = []
 
     def urlopen(request, **kwargs):
@@ -138,8 +150,107 @@ async def test_default_provider_remains_duckduckgo(monkeypatch):
 @pytest.mark.asyncio
 async def test_unknown_provider_is_explicit(monkeypatch):
     monkeypatch.setenv("CHUNKHOUND_WEBSEARCH_PROVIDER", "unsupported")
-    with pytest.raises(core.WebSearchError, match="CHUNKHOUND_WEBSEARCH_PROVIDER"):
+    with pytest.raises(
+        core.WebSearchConfigError, match="CHUNKHOUND_WEBSEARCH_PROVIDER"
+    ):
         await core.search_multi(["q"], 5)
+
+
+@pytest.mark.asyncio
+async def test_brave_query_failure_keeps_successful_results(monkeypatch):
+    monkeypatch.setenv("CHUNKHOUND_WEBSEARCH_PROVIDER", "brave")
+    monkeypatch.setenv("CHUNKHOUND_WEBSEARCH_BRAVE_API_KEY", "test-key")
+    responses = [
+        page(0, 1, False),
+        urllib.error.HTTPError("", 503, "unavailable", Message(), BytesIO()),
+        page(1, 1, False),
+    ]
+    monkeypatch.setattr(core.urllib.request, "urlopen", Mock(side_effect=responses))
+    failures = Mock()
+
+    rows = await core.search_multi(
+        ["first", "fails", "last"], 5, failure_callback=failures
+    )
+
+    assert [url for _, url, _ in rows] == [
+        "https://example.com/0",
+        "https://example.com/1",
+    ]
+    query, error = failures.call_args.args
+    assert query == "fails"
+    assert isinstance(error, core.WebSearchError)
+    assert "HTTP 503" in str(error)
+    assert failures.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_brave_all_queries_failing_reraises_first_error(monkeypatch):
+    monkeypatch.setenv("CHUNKHOUND_WEBSEARCH_PROVIDER", "brave")
+    monkeypatch.setenv("CHUNKHOUND_WEBSEARCH_BRAVE_API_KEY", "test-key")
+    responses = [
+        urllib.error.HTTPError("", status, "failure", Message(), BytesIO())
+        for status in (503, 422)
+    ]
+    monkeypatch.setattr(core.urllib.request, "urlopen", Mock(side_effect=responses))
+    failures = Mock()
+
+    with pytest.raises(core.WebSearchError, match="HTTP 503") as error:
+        await core.search_multi(["first", "second"], 5, failure_callback=failures)
+
+    assert [item.args[0] for item in failures.call_args_list] == ["first", "second"]
+    assert error.value is failures.call_args_list[0].args[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [None, 401, 403])
+async def test_brave_credentials_fail_immediately(monkeypatch, status):
+    monkeypatch.setenv("CHUNKHOUND_WEBSEARCH_PROVIDER", "brave")
+    if status is not None:
+        monkeypatch.setenv("CHUNKHOUND_WEBSEARCH_BRAVE_API_KEY", "test-key")
+    urlopen = Mock(
+        side_effect=urllib.error.HTTPError("", status, "auth", Message(), BytesIO())
+        if status is not None
+        else AssertionError("missing credentials must not reach HTTP")
+    )
+    monkeypatch.setattr(core.urllib.request, "urlopen", urlopen)
+    failures = Mock()
+
+    with pytest.raises(
+        core.WebSearchConfigError, match="CHUNKHOUND_WEBSEARCH_BRAVE_API_KEY"
+    ):
+        await core.search_multi(["first", "second"], 5, failure_callback=failures)
+
+    failures.assert_not_called()
+    assert urlopen.call_count == (0 if status is None else 1)
+
+
+def test_brave_skips_malformed_rows_and_keeps_valid_results(monkeypatch):
+    monkeypatch.setenv("CHUNKHOUND_WEBSEARCH_BRAVE_API_KEY", "test-key")
+    body = {
+        "web": {
+            "results": [
+                {"title": "No URL"},
+                {"url": "https://["},
+                {"url": "https://example.com/untitled"},
+                {
+                    "url": "https://example.com/highlighted",
+                    "title": "<strong>R&amp;D</strong> &lt;3",
+                    "description": "<em>Search</em> &amp; learn",
+                },
+            ]
+        }
+    }
+    monkeypatch.setattr(
+        core.urllib.request,
+        "urlopen",
+        Mock(side_effect=[page(0, 1), Response(json.dumps(body).encode())]),
+    )
+
+    assert core.search_brave("q", 5) == [
+        ("Title 0", "https://example.com/0", "Snippet 0"),
+        ("", "https://example.com/untitled", ""),
+        ("R&D <3", "https://example.com/highlighted", "Search & learn"),
+    ]
 
 
 def test_cancelled_brave_search_makes_no_request(monkeypatch):
@@ -150,6 +261,26 @@ def test_cancelled_brave_search_makes_no_request(monkeypatch):
         core.urllib.request, "urlopen", lambda *a, **kw: pytest.fail("HTTP")
     )
     assert core.search_brave("q", cancel_event=cancel) == []
+
+
+def test_brave_cancellation_interrupts_pacing(monkeypatch, isolated_provider):
+    monkeypatch.setenv("CHUNKHOUND_WEBSEARCH_BRAVE_API_KEY", "test-key")
+    urlopen = Mock(return_value=page(0, 1))
+    monkeypatch.setattr(core.urllib.request, "urlopen", urlopen)
+    cancel = threading.Event()
+    wait = cancel.wait
+
+    def cancel_while_waiting(timeout):
+        cancel.set()
+        return wait(timeout)
+
+    monkeypatch.setattr(cancel, "wait", cancel_while_waiting)
+
+    assert core.search_brave("q", 5, cancel_event=cancel) == [
+        ("Title 0", "https://example.com/0", "Snippet 0")
+    ]
+    assert urlopen.call_count == 1
+    isolated_provider.sleep.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -219,7 +350,8 @@ async def test_brave_failures_are_explicit_on_both_surfaces(
 
 
 @pytest.mark.parametrize(
-    "reset,delay", [("2, 1419704", 2.0), (None, 1.0), ("bad", 1.0)]
+    "reset,delay",
+    [("2, 1419704", 2.0), ("86400, 1419704", 3.0), (None, 1.0), ("bad", 1.0)],
 )
 def test_brave_pacing_is_shared_across_queries(
     monkeypatch: pytest.MonkeyPatch,

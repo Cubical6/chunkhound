@@ -7,7 +7,12 @@ import sys
 import urllib.error
 
 from chunkhound.core.config.config import Config
-from chunkhound.utils.websearch_core import WebSearchError, websearch_timeout
+from chunkhound.utils.websearch_core import (
+    WebSearchError,
+    WebSearchQueryError,
+    websearch_provider,
+    websearch_timeout,
+)
 from chunkhound.utils.websearch_pipeline import (
     EmptyWebSearchError,
     NoPagesFetchedError,
@@ -21,7 +26,7 @@ from ..utils.tree_progress import TreeProgressDisplay
 
 
 async def websearch_command(args: argparse.Namespace, config: Config) -> None:
-    """Fetch DuckDuckGo results for the given query."""
+    """Search the web and research the results for the given query."""
     # Empty-string → None coercion at the surface boundary, so every
     # downstream consumer sees the two-valued "real string or None" contract.
     previous_query = args.previous_query or None
@@ -36,9 +41,11 @@ async def websearch_command(args: argparse.Namespace, config: Config) -> None:
     def _warning_to_stderr(message: str) -> None:
         print(f"[WARN] {message}", file=sys.stderr)
 
-    def _on_query_failure(q: str, e: urllib.error.URLError) -> None:
+    def _on_query_failure(q: str, e: WebSearchQueryError) -> None:
+        detail = e.reason if isinstance(e, urllib.error.URLError) else e
         _warning_to_stderr(
-            f"DDG query failed ({q!r}): {e.reason}; continuing with remaining queries"
+            f"{websearch_provider()} query failed ({q!r}): {detail}; "
+            "continuing with remaining queries"
         )
 
     def _progress_to_stderr(message: str) -> None:

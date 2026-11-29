@@ -3,17 +3,20 @@
 from __future__ import annotations
 
 import asyncio
-import urllib.error
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from typing import Any
 
-from chunkhound.utils.websearch_core import websearch_timeout
+from chunkhound.utils.websearch_core import (
+    WebSearchQueryError,
+    websearch_provider,
+    websearch_timeout,
+)
 
 _DISCOVERY_TIMEOUT_CAP_SECONDS = 60.0
 
 
 class EmptyWebSearchError(Exception):
-    """DuckDuckGo returned no rows."""
+    """The search provider returned no rows."""
 
 
 class NoPagesFetchedError(Exception):
@@ -25,7 +28,7 @@ class WebSearchTimeoutError(TimeoutError):
 
 
 def websearch_discovery_timeout(total: float) -> float:
-    """Cap time spent on query expansion + DDG so it cannot consume research."""
+    """Cap discovery time so it cannot consume the research budget."""
     return min(_DISCOVERY_TIMEOUT_CAP_SECONDS, max(0.0, total / 4.0))
 
 
@@ -85,12 +88,12 @@ async def run_websearch(
     previous_query: str | None = None,
     progress_callback: Callable[[str], None] | None = None,
     progress: Any = None,
-    failure_callback: Callable[[str, urllib.error.URLError], None] | None = None,
+    failure_callback: Callable[[str, WebSearchQueryError], None] | None = None,
     timeout_s: float | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
     """Expand, search, fetch, and research under one response deadline.
 
-    Discovery (expansion + DuckDuckGo) is capped at a quarter of the total,
+    Discovery (expansion + provider search) is capped at a quarter of the total,
     at most 60s. Fetch overlaps research under whatever time remains. Research
     stays on the same task as the page async generator: wrapping only
     research in wait_for moves iteration to a child task and hangs on 3.10.
@@ -132,9 +135,12 @@ async def run_websearch(
             await _cancel_and_wait(discovery_task, deadline=deadline)
 
         if not results:
-            raise EmptyWebSearchError(
-                f"No results found for {query!r} — DDG HTML structure may have changed"
+            hint = (
+                "Brave Search returned no web results; try a broader query"
+                if websearch_provider() == "brave"
+                else "DDG HTML structure may have changed"
             )
+            raise EmptyWebSearchError(f"No results found for {query!r} — {hint}")
         if progress_callback is not None:
             progress_callback(f"Found {len(results)} results, fetching content...")
 

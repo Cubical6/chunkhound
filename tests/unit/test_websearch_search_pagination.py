@@ -429,9 +429,9 @@ def test_search_multi_does_not_log_when_callback_provided(monkeypatch) -> None:
 
     log_messages: list[str] = []
     sink_id = logger.add(lambda m: log_messages.append(str(m)), level="WARNING")
-    seen: list[tuple[str, urllib.error.URLError]] = []
+    seen: list[tuple[str, ws_mod.WebSearchQueryError]] = []
 
-    def _cb(q: str, e: urllib.error.URLError) -> None:
+    def _cb(q: str, e: ws_mod.WebSearchQueryError) -> None:
         seen.append((q, e))
 
     try:
@@ -442,7 +442,7 @@ def test_search_multi_does_not_log_when_callback_provided(monkeypatch) -> None:
         logger.remove(sink_id)
 
     assert [q for q, _ in seen] == ["q1"]
-    assert not any("DDG query failed" in m for m in log_messages)
+    assert not any("query failed" in m for m in log_messages)
 
 
 def test_search_multi_reraises_first_error_when_all_fail(monkeypatch) -> None:
