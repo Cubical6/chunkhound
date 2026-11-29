@@ -34,10 +34,14 @@ from chunkhound.providers.embeddings.shared_utils import (
     apply_client_side_truncation,
     build_dimension_request_param,
     build_runtime_supported_dimensions,
+    ensure_vector_count,
+    require_non_blank_queries,
     validate_embedding_dims,
     validate_positive_output_dims,
     validate_runtime_output_dims_config,
 )
+
+from chunkhound.utils.hashing import compute_embedding_space_identity
 
 from .batch_utils import handle_token_limit_error
 
@@ -372,6 +376,7 @@ class OpenAIEmbeddingProvider:
             rerank_ssl_verify if rerank_ssl_verify is not None else ssl_verify
         )
         self._max_concurrent_batches = max_concurrent_batches
+        self._embedding_space_generation = 0
 
         # Validate rerank configuration at initialization (fail-fast)
         # Match config validation logic: check if reranking is enabled
@@ -928,8 +933,21 @@ class OpenAIEmbeddingProvider:
 
     @property
     def base_url(self) -> str:
-        """Base URL for API requests."""
+        """Base URL for non-Azure API requests."""
         return self._base_url or "https://api.openai.com/v1"
+
+    @property
+    def embedding_space_identity(self) -> str:
+        """Opaque identity for the configured OpenAI-compatible model space."""
+        return compute_embedding_space_identity(
+            "openai-v2",
+            str(self._embedding_space_generation),
+            self._azure_endpoint or self.base_url,
+            self._azure_deployment or "",
+            self._api_version or "",
+            self._api_key or "",
+            str(self._client_side_truncation),
+        )
 
     @property
     def timeout(self) -> int:
@@ -1062,6 +1080,15 @@ class OpenAIEmbeddingProvider:
 
             raise
 
+    async def embed_query(self, texts: list[str]) -> list[list[float]]:
+        """Generate embeddings for search queries.
+
+        OpenAI-compatible embedding APIs take no query/document input type, so
+        queries are embedded exactly like documents.
+        """
+        require_non_blank_queries(texts)
+        return await self.embed(texts)
+
     async def embed_single(self, text: str) -> list[float]:
         """Generate embedding for a single text."""
         embeddings = await self.embed([text])
@@ -1079,6 +1106,7 @@ class OpenAIEmbeddingProvider:
         current_batch: list[str] = []
         current_tokens = 0
         token_limit = self.get_model_token_limit() - 100  # Safety margin
+        expected_vectors = 0
 
         for text in texts:
             # Handle individual texts that exceed token limit
@@ -1093,6 +1121,7 @@ class OpenAIEmbeddingProvider:
 
                 # Split oversized text and process chunks
                 chunks = self.chunk_text_by_tokens(text, token_limit)
+                expected_vectors += len(chunks)
                 for chunk in chunks:
                     chunk_embedding = await self._embed_batch_internal([chunk])
                     all_embeddings.extend(chunk_embedding)
@@ -1108,12 +1137,16 @@ class OpenAIEmbeddingProvider:
 
             current_batch.append(text)
             current_tokens += text_tokens
+            expected_vectors += 1
 
         # Process remaining batch
         if current_batch:
             batch_embeddings = await self._embed_batch_internal(current_batch)
             all_embeddings.extend(batch_embeddings)
 
+        # Oversized texts are split into several API inputs, so compare against
+        # the number of inputs actually sent rather than len(texts).
+        ensure_vector_count(all_embeddings, range(expected_vectors))
         return all_embeddings
 
     async def embed_streaming(self, texts: list[str]) -> AsyncIterator[list[float]]:
@@ -1297,6 +1330,16 @@ class OpenAIEmbeddingProvider:
                             "input length exceeds" in error_message
                             and "context length" in error_message
                         )
+                        # llama.cpp: https://github.com/ggml-org/llama.cpp/blob/ac8e1694d837b11ed0aab944a6a2eee34b9c4d80/tools/server/server-context.cpp#L4083
+                        or (
+                            "exceeds the available context size" in error_message
+                            and "tokens" in error_message
+                        )
+                        # llama.cpp: https://github.com/ggml-org/llama.cpp/blob/ac8e1694d837b11ed0aab944a6a2eee34b9c4d80/tools/server/server-context.cpp#L4074
+                        or (
+                            "is larger than the max context size" in error_message
+                            and "tokens" in error_message
+                        )
                     ):
                         total_tokens = self.estimate_batch_tokens(texts)
                         token_limit = (
@@ -1451,6 +1494,15 @@ class OpenAIEmbeddingProvider:
 
     def update_config(self, **kwargs: Any) -> None:
         """Update provider configuration."""
+        identity_keys = {
+            "api_key",
+            "base_url",
+            "model",
+            "output_dims",
+            "client_side_truncation",
+        }
+        if identity_keys & kwargs.keys():
+            self._embedding_space_generation += 1
         next_model = kwargs.get("model", self._model)
         next_base_url = kwargs.get("base_url", self._base_url)
         next_output_dims = self._output_dims

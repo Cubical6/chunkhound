@@ -3,7 +3,7 @@
 import asyncio
 import os
 from collections.abc import AsyncIterator, Sequence
-from typing import Any, TypedDict, cast
+from typing import Any, Literal, TypedDict, cast
 
 import httpx
 from loguru import logger
@@ -21,14 +21,18 @@ from chunkhound.core.utils.voyageai_utils import (
     is_official_voyageai_endpoint,
 )
 from chunkhound.interfaces.embedding_provider import EmbeddingConfig, RerankResult
+from chunkhound.utils.hashing import compute_embedding_space_identity
 
 from .shared_utils import (
     apply_client_side_truncation,
     build_dimension_request_param,
     build_runtime_supported_dimensions,
     chunk_text_by_words,
+    embed_preserving_positions,
+    ensure_vector_count,
     get_dimensions_for_model,
     get_usage_stats_dict,
+    require_non_blank_queries,
     validate_embedding_dims,
     validate_positive_output_dims,
     validate_runtime_output_dims_config,
@@ -67,6 +71,10 @@ class VoyageModelConfig(TypedDict):
 # from this map are not Cohere-style: TEI sends no limit at all, and "auto"
 # probes Cohere-style only when a rerank_model is configured.
 _RERANK_LIMIT_PARAM = {"voyage": "top_k", "cohere": "top_n"}
+
+# Voyage's embed `input_type`. Indexed chunks are embedded as "document" and
+# search queries as "query"; the two are embedded asymmetrically.
+VoyageInputType = Literal["query", "document"]
 
 
 # Official VoyageAI model configuration based on API documentation
@@ -332,6 +340,7 @@ class VoyageAIEmbeddingProvider:
         self._model_config = model_config
         self._rerank_batch_size = rerank_batch_size
         self._discovered_native_dims: int | None = None
+        self._embedding_space_generation = 0
 
         self._output_dims = validate_positive_output_dims(output_dims, model=model)
         self._client_side_truncation = client_side_truncation
@@ -400,6 +409,17 @@ class VoyageAIEmbeddingProvider:
     def base_url(self) -> str:
         """Base URL for API requests."""
         return self._base_url or OFFICIAL_VOYAGEAI_BASE_V1
+
+    @property
+    def embedding_space_identity(self) -> str:
+        """Opaque identity for the configured VoyageAI-compatible model space."""
+        return compute_embedding_space_identity(
+            "voyageai-v2",
+            str(self._embedding_space_generation),
+            self.base_url,
+            self._api_key or "",
+            str(self._client_side_truncation),
+        )
 
     @staticmethod
     def _resolve_http_verify_setting(
@@ -516,28 +536,54 @@ class VoyageAIEmbeddingProvider:
 
         Internally sub-batches to self._batch_size so that custom endpoints
         (e.g. Azure ML) are never overwhelmed by a single oversized request.
+        Texts are embedded as documents (what gets indexed).
         """
+        return await self._embed_as(texts, "document")
+
+    async def embed_query(self, texts: list[str]) -> list[list[float]]:
+        """Embed search queries with input_type="query".
+
+        Voyage models embed queries and documents asymmetrically; a query
+        embedded as a document ranks as a document-vs-document match against
+        the indexed chunks. Callers reach this through
+        ``EmbeddingProvider.embed_query``.
+        """
+        require_non_blank_queries(texts)
+        return await self._embed_as(texts, "query")
+
+    async def _embed_as(
+        self, texts: list[str], input_type: VoyageInputType
+    ) -> list[list[float]]:
         if not texts:
             return []
 
-        validated_texts = validate_text_input(texts)
-        if not validated_texts:
-            return []
+        return await embed_preserving_positions(
+            texts,
+            lambda non_blank: self._embed_non_blank(non_blank, input_type),
+            fallback_dims=self.dims,
+        )
 
+    async def _embed_non_blank(
+        self, texts: list[str], input_type: VoyageInputType
+    ) -> list[list[float]]:
         # Sub-batch when input exceeds batch_size (protects custom/low-throughput endpoints)
-        if len(validated_texts) > self._batch_size:
+        if len(texts) > self._batch_size:
             all_embeddings: list[list[float]] = []
-            for i in range(0, len(validated_texts), self._batch_size):
-                sub_batch = validated_texts[i : i + self._batch_size]
-                all_embeddings.extend(await self._embed_single_batch(sub_batch))
+            for i in range(0, len(texts), self._batch_size):
+                sub_batch = texts[i : i + self._batch_size]
+                all_embeddings.extend(
+                    await self._embed_single_batch(sub_batch, input_type)
+                )
             return all_embeddings
 
-        return await self._embed_single_batch(validated_texts)
+        return await self._embed_single_batch(texts, input_type)
 
-    async def _embed_single_batch(self, texts: list[str]) -> list[list[float]]:
+    async def _embed_single_batch(
+        self, texts: list[str], input_type: VoyageInputType
+    ) -> list[list[float]]:
         """Send one batch to the API with retry logic."""
         async with self._embed_semaphore:
-            return await self._embed_single_batch_locked(texts)
+            return await self._embed_single_batch_locked(texts, input_type)
 
     def _validate_output_dims_config_for(
         self,
@@ -610,7 +656,9 @@ class VoyageAIEmbeddingProvider:
                 f"for model {self._model}"
             )
 
-    async def _embed_single_batch_locked(self, texts: list[str]) -> list[list[float]]:
+    async def _embed_single_batch_locked(
+        self, texts: list[str], input_type: VoyageInputType
+    ) -> list[list[float]]:
         """Inner embed implementation, called while holding the semaphore."""
         # Retry loop for transient network errors
         for attempt in range(self._retry_attempts):
@@ -618,7 +666,7 @@ class VoyageAIEmbeddingProvider:
                 embed_kwargs: dict[str, Any] = {
                     "texts": texts,
                     "model": self._model,
-                    "input_type": "document",
+                    "input_type": input_type,
                     "truncation": True,
                 }
                 output_dims = validate_runtime_output_dims_config(
@@ -733,6 +781,16 @@ class VoyageAIEmbeddingProvider:
         if not texts:
             return []
 
+        return await embed_preserving_positions(
+            texts,
+            lambda non_blank: self._embed_non_blank_batches(non_blank, batch_size),
+            fallback_dims=self.dims,
+        )
+
+    async def _embed_non_blank_batches(
+        self, texts: list[str], batch_size: int | None
+    ) -> list[list[float]]:
+        """Batch non-blank texts before padding the complete logical batch."""
         effective_batch_size = batch_size or self._batch_size
         max_tokens_per_batch = self._model_config["max_tokens_per_batch"]
 
@@ -757,6 +815,7 @@ class VoyageAIEmbeddingProvider:
         if current_batch:
             all_embeddings.extend(await self.embed(current_batch))
 
+        ensure_vector_count(all_embeddings, texts)
         return all_embeddings
 
     async def embed_streaming(self, texts: list[str]) -> AsyncIterator[list[float]]:
@@ -851,6 +910,9 @@ class VoyageAIEmbeddingProvider:
 
     def update_config(self, **kwargs: Any) -> None:
         """Update provider configuration."""
+        identity_keys = {"model", "output_dims", "client_side_truncation"}
+        if identity_keys & kwargs.keys():
+            self._embedding_space_generation += 1
         next_model = kwargs.get("model", self._model)
         next_is_known_model = next_model in VOYAGE_MODEL_CONFIG
         next_model_config = VOYAGE_MODEL_CONFIG.get(

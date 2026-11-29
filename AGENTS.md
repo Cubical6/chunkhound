@@ -1,5 +1,11 @@
 # ChunkHound LLM Context
 
+## FORK_RULES
+This checkout is the `Cubical6/chunkhound` fork of `chunkhound/chunkhound`.
+Read `FORK.md` before any git, GitHub or release action, and before designing a fix or feature.
+`FORK.md` overrides VERSION_MANAGEMENT below and `RELEASING.md`: in the fork, NEVER run `scripts/update_version.py`, NEVER create or push tags, NEVER write to upstream.
+ALWAYS add an entry to `CHANGELOG.fork.md` for a user-visible change; NEVER edit `CHANGELOG.md`.
+
 ## PROJECT_IDENTITY
 ChunkHound: Semantic and regex search tool for codebases with MCP integration
 Built: 100% by AI agents - NO human-written code
@@ -41,22 +47,28 @@ git_hash:   uv run chunkhound search "<query>" --commit-hash <hash>
 ```
 
 ## VERSION_MANAGEMENT
-Dynamic versioning via hatch-vcs - version derived from git tags.
+Stable, beta, and RC versions use hatch-vcs and are derived from Git tags.
+Automatic alpha versions are tagless and CI-owned. From the latest published
+`chunkhound` stable `X.Y.Z`, CI starts the `X.(Y+1).0` alpha line; from the
+latest published alpha, CI keeps that exact core. CI increments only `aN`
+across both published packages. NEVER create alpha tags or use `scripts/update_version.py`
+for alpha releases.
 
 ```bash
-# Create release
+# Create stable release tag
 uv run scripts/update_version.py 4.1.0
 
-# Create pre-release
+# Create beta or RC tag
 uv run scripts/update_version.py 4.1.0b1
 uv run scripts/update_version.py 4.1.0rc1
 
-# Bump version
+# Bump tagged versions
 uv run scripts/update_version.py --bump minor      # v4.0.1 → v4.1.0
 uv run scripts/update_version.py --bump minor b1   # v4.0.1 → v4.1.0b1
 ```
 
-NEVER manually edit version strings - ALWAYS create git tags instead.
+NEVER manually edit version strings. Use Git tags for stable/beta/RC releases;
+let CI allocate automatic alpha versions without tags.
 
 ## RUST_RULES
 **NEVER:**

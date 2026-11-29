@@ -19,7 +19,7 @@ import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import duckdb
 from loguru import logger
@@ -40,6 +40,7 @@ from chunkhound.providers.database.duckdb.embedding_repository import (
 )
 from chunkhound.providers.database.duckdb.file_repository import DuckDBFileRepository
 from chunkhound.utils.logging_guard import log_if_not_mcp
+from chunkhound.utils.mtime import clamp_mtime
 from chunkhound.providers.database.like_utils import escape_like_pattern
 from chunkhound.providers.database.serial_database_provider import (
     SerialDatabaseProvider,
@@ -50,6 +51,7 @@ from chunkhound.providers.database.serial_executor import (
     DatabaseTemporarilyUnavailableError,
     _executor_local,
 )
+from chunkhound.utils.path_filter import normalize_path_filter
 from chunkhound.utils.windows_constants import (
     IS_WINDOWS,
     WINDOWS_FILE_HANDLE_DELAY,
@@ -103,6 +105,16 @@ from chunkhound.providers.database.duckdb.schema_constants import (
     VALID_CATALOGS,
     is_hnsw_index,
 )
+
+
+def _guarded_cosine_sql(metric: Literal["similarity", "distance"], dims: int) -> str:
+    """Return SQL scoring stored vector ``e.embedding`` against a ``?`` query vector.
+
+    DuckDB's cosine functions raise on a vector with NULL elements, which is how
+    a NaN vector is stored. TRY() turns that into a NULL score instead, so one
+    malformed vector never fails a whole query; callers must drop NULL scores.
+    """
+    return f"TRY(array_cosine_{metric}(e.embedding, ?::FLOAT[{dims}]))"
 
 
 class DuckDBTransactionConflictError(RuntimeError):
@@ -636,6 +648,9 @@ class DuckDBProvider(SerialDatabaseProvider):
         finally:
             # Close connection
             conn.close()
+            # Closing aborts any open transaction; a stale True would make
+            # later in-op transactional checks skip their own BEGIN/COMMIT.
+            state["transaction_active"] = False
             # Clear thread-local connection
             if hasattr(_executor_local, "connection"):
                 delattr(_executor_local, "connection")
@@ -1446,6 +1461,8 @@ class DuckDBProvider(SerialDatabaseProvider):
             _atomic_replace(backup_path, db_path)
         _unlink_compacted(compacted_path)
         restored_conn = self._create_connection()
+        # A fresh connection has no active transaction.
+        state["transaction_active"] = False
         # Assign immediately so _close_live_compaction_connections() can
         # close it if a later step (schema/index creation) raises.
         _executor_local.connection = restored_conn
@@ -2890,7 +2907,7 @@ class DuckDBProvider(SerialDatabaseProvider):
                     if hasattr(file, "extension")
                     else Path(file.path).suffix,
                     file.size_bytes if hasattr(file, "size_bytes") else None,
-                    file.mtime if hasattr(file, "mtime") else None,
+                    clamp_mtime(file.mtime) if hasattr(file, "mtime") else None,
                     getattr(file, "content_hash", None),
                     file.language.value if file.language else None,
                 ],
@@ -3022,7 +3039,7 @@ class DuckDBProvider(SerialDatabaseProvider):
 
         if mtime is not None:
             updates.append("modified_time = to_timestamp(?)")
-            params.append(mtime)
+            params.append(clamp_mtime(mtime))
 
         if content_hash is not None:
             updates.append("content_hash = ?")
@@ -3037,6 +3054,34 @@ class DuckDBProvider(SerialDatabaseProvider):
             query = f"UPDATE files SET {', '.join(updates)} WHERE id = ?"
             params.append(file_id)
             conn.execute(query, params)
+
+    def _executor_refresh_file_mtimes(
+        self,
+        conn: Any,
+        state: dict[str, Any],
+        entries: list[tuple[str, float, str]],
+    ) -> int:
+        """Executor method for refresh_file_mtimes - runs in DB thread.
+
+        One statement for the whole batch. Leaves updated_at and skip_reason
+        alone: the row's content was confirmed, not re-indexed.
+        """
+        paths = [e[0] for e in entries]
+        mtimes = [clamp_mtime(float(e[1])) for e in entries]
+        hashes = [e[2] for e in entries]
+        row = conn.execute(
+            """
+            UPDATE files SET modified_time = to_timestamp(v.mtime)
+            FROM (
+                SELECT unnest(?::VARCHAR[]) AS path,
+                       unnest(?::DOUBLE[]) AS mtime,
+                       unnest(?::VARCHAR[]) AS h
+            ) v
+            WHERE files.path = v.path AND files.content_hash = v.h
+            """,
+            [paths, mtimes, hashes],
+        ).fetchone()
+        return int(row[0]) if row else 0
 
     def record_skipped_file(
         self,
@@ -3088,7 +3133,16 @@ class DuckDBProvider(SerialDatabaseProvider):
                 skip_reason = EXCLUDED.skip_reason,
                 updated_at = now()  -- CURRENT_TIMESTAMP parses as a column name in ON CONFLICT SET; use now() instead
             """,
-            [path, name, extension, size, mtime, content_hash, language, skip_reason],
+            [
+                path,
+                name,
+                extension,
+                size,
+                clamp_mtime(mtime),
+                content_hash,
+                language,
+                skip_reason,
+            ],
         )
 
     def delete_file_completely(self, file_path: str) -> bool:
@@ -3875,38 +3929,7 @@ class DuckDBProvider(SerialDatabaseProvider):
         Raises:
             ValueError: If path contains dangerous patterns
         """
-        if path_filter is None:
-            return None
-
-        # Remove leading/trailing whitespace
-        normalized = path_filter.strip()
-
-        if not normalized:
-            return None
-
-        # Security checks - prevent directory traversal
-        dangerous_patterns = ["..", "~", "*", "?", "[", "]", "\0", "\n", "\r"]
-        for pattern in dangerous_patterns:
-            if pattern in normalized:
-                raise ValueError(f"Path filter contains forbidden pattern: {pattern}")
-
-        # Normalize path separators to forward slashes
-        normalized = normalized.replace("\\", "/")
-
-        # Remove leading slashes to ensure relative paths
-        normalized = normalized.lstrip("/")
-
-        # Ensure trailing slash for directory patterns.
-        # A file extension is a dot that appears AFTER the first character.
-        # Leading-dot names without a second dot (.github, .env) are directories.
-        # Leading-dot names with an extension (.eslintrc.js, .babelrc.js) are files.
-        if normalized and not normalized.endswith("/"):
-            last = normalized.split("/")[-1]
-            has_file_extension = "." in last[1:]
-            if not has_file_extension:
-                normalized += "/"
-
-        return normalized
+        return normalize_path_filter(path_filter)
 
     @staticmethod
     def _build_path_like_pattern(normalized_path: str) -> str:
@@ -3997,68 +4020,126 @@ class DuckDBProvider(SerialDatabaseProvider):
                     WITH (metric = 'cosine')
                 """)
 
-            # Build query with dimension-specific table
-            query = f"""
-                SELECT
-                    c.id as chunk_id,
-                    c.symbol,
-                    c.code,
-                    c.chunk_type,
-                    c.start_line,
-                    c.end_line,
-                    f.path as file_path,
-                    f.language,
-                    array_cosine_similarity(e.embedding, ?::FLOAT[{query_dims}]) as similarity,
-                    c.metadata
-                FROM {table_name} e
-                JOIN chunks c ON e.chunk_id = c.id
-                JOIN files f ON c.file_id = f.id
-                WHERE e.provider = ? AND e.model = ?
-            """
-
-            params: list[Any] = [query_embedding, provider, model]
+            # Both shapes score into (chunk_id, similarity), so no vector passes
+            # through the chunk/file joins, and fetch chunk rows for the page only.
+            # - Path-scoped: find the eligible chunk ids (chunk and file present,
+            #   path matches), then score only their embeddings, so a narrow
+            #   filter scores its own chunks rather than the whole corpus.
+            # - Unscoped: score every embedding, then join to drop any whose
+            #   chunk or file is gone. Finding eligible ids first here makes
+            #   DuckDB hash the embeddings side, vectors included, which is as
+            #   slow as joining before scoring (measured 376 vs 140 ms at
+            #   14k x 1024-dim vectors).
+            # TRY() turns a malformed stored vector (NULL elements, which a NaN
+            # vector is stored as) into a NULL score that is skipped, so one bad
+            # row, in scope or not, never fails the whole search.
+            # The ORDER BY/LIMIT never sit over a bare scan of the embeddings
+            # table, so DuckDB's VSS optimizer cannot rewrite this into an
+            # approximate HNSW index scan.
+            # candidates is MATERIALIZED: the page and the total both read it, so
+            # every embedding is scored once and the total counts exactly the rows
+            # the pages can return.
+            similarity = (
+                f"TRY(array_cosine_similarity(e.embedding, ?::FLOAT[{query_dims}]))"
+            )
+            params: list[Any] = []
 
             path_like: str | None = None
             if normalized_path is not None:
                 path_like = self._build_path_like_pattern(normalized_path)
 
-            if threshold is not None:
-                query += f" AND array_cosine_similarity(e.embedding, ?::FLOAT[{query_dims}]) >= ?"
-                params.append(query_embedding)
-                params.append(threshold)
-
             if path_like is not None:
-                query += " AND CONCAT('/', f.path) LIKE ? ESCAPE '\\'"
                 # Prepend / so %/repo_a/% only matches repo_a as a complete directory component.
-                params.append(path_like)
+                params.extend([path_like, query_embedding, provider, model])
+                ranked = f"""
+                eligible AS (
+                    SELECT c.id AS chunk_id
+                    FROM chunks c
+                    JOIN files f ON c.file_id = f.id
+                    WHERE CONCAT('/', f.path) LIKE ? ESCAPE '\\'
+                ),
+                candidates AS MATERIALIZED (
+                    SELECT e.chunk_id, {similarity} AS similarity
+                    FROM {table_name} e
+                    SEMI JOIN eligible ON e.chunk_id = eligible.chunk_id
+                    WHERE e.provider = ? AND e.model = ?
+                )"""
+            else:
+                params.extend([query_embedding, provider, model])
+                ranked = f"""
+                scored AS (
+                    SELECT e.chunk_id, {similarity} AS similarity
+                    FROM {table_name} e
+                    WHERE e.provider = ? AND e.model = ?
+                ),
+                candidates AS MATERIALIZED (
+                    SELECT scored.chunk_id, scored.similarity
+                    FROM scored
+                    JOIN chunks c ON scored.chunk_id = c.id
+                    JOIN files f ON c.file_id = f.id
+                )"""
 
-            # Get total count for pagination
-            # Build count query separately to avoid string replacement issues
-            count_query = f"""
-                SELECT COUNT(*)
-                FROM {table_name} e
-                JOIN chunks c ON e.chunk_id = c.id
-                JOIN files f ON c.file_id = f.id
-                WHERE e.provider = ? AND e.model = ?
+            # NULL scores and scores under the threshold sit at the end of the
+            # ordering, so filtering them after the page returns the same rows as
+            # filtering before it. Before it, DuckDB pushes the filter down into
+            # the embeddings scan, which scores every row there first.
+            # The total applies the same filter to the same candidates, so it is
+            # exactly the number of results a caller can page through.
+            keep = "similarity IS NOT NULL"
+            keep_params: list[Any] = []
+            if threshold is not None:
+                keep += " AND similarity >= ?"
+                keep_params.append(threshold)
+
+            # total always yields one row, and the LEFT JOIN keeps it when the
+            # page is empty, so a page past the end still reports the total.
+            query = f"""
+                WITH {ranked},
+                total AS (
+                    SELECT COUNT(*) AS total_count
+                    FROM candidates
+                    WHERE {keep}
+                ),
+                page AS (
+                    SELECT chunk_id, similarity
+                    FROM candidates
+                    ORDER BY similarity DESC NULLS LAST
+                    LIMIT ? OFFSET ?
+                ),
+                kept AS (
+                    SELECT chunk_id, similarity
+                    FROM page
+                    WHERE {keep}
+                ),
+                hits AS (
+                    SELECT
+                        c.id as chunk_id,
+                        c.symbol,
+                        c.code,
+                        c.chunk_type,
+                        c.start_line,
+                        c.end_line,
+                        f.path as file_path,
+                        f.language,
+                        kept.similarity,
+                        c.metadata
+                    FROM kept
+                    JOIN chunks c ON kept.chunk_id = c.id
+                    JOIN files f ON c.file_id = f.id
+                )
+                SELECT total.total_count, hits.*
+                FROM total
+                LEFT JOIN hits ON TRUE
+                ORDER BY hits.similarity DESC
             """
 
-            count_params = [provider, model]
-
-            if threshold is not None:
-                count_query += f" AND array_cosine_similarity(e.embedding, ?::FLOAT[{query_dims}]) >= ?"
-                count_params.extend([query_embedding, threshold])
-
-            if path_like is not None:
-                count_query += " AND CONCAT('/', f.path) LIKE ? ESCAPE '\\'"
-                # Directory-boundary-anchored match, consistent with main query
-                count_params.append(path_like)
-
-            total_count = conn.execute(count_query, count_params).fetchone()[0]
-
-            query += " ORDER BY similarity DESC LIMIT ? OFFSET ?"
+            params.extend(keep_params)
             params.extend([page_size, offset])
+            params.extend(keep_params)
 
-            results = conn.execute(query, params).fetchall()
+            rows = conn.execute(query, params).fetchall()
+            total_count = rows[0][0]
+            results = [row[1:] for row in rows if row[1] is not None]
 
             result_list = [
                 {
@@ -4233,13 +4314,14 @@ class DuckDBProvider(SerialDatabaseProvider):
         placeholders = ", ".join(["?"] * len(chunk_ids))
         query = f"""
             SELECT e.chunk_id,
-                   array_cosine_similarity(e.embedding, ?::FLOAT[{dims}]) as similarity
+                   {_guarded_cosine_sql("similarity", dims)} as similarity
             FROM {table_name} e
             WHERE e.chunk_id IN ({placeholders})
               AND e.provider = ? AND e.model = ?
         """
         rows = conn.execute(query, [query_embedding, *chunk_ids, provider, model]).fetchall()
-        return {int(row[0]): float(row[1]) for row in rows}
+        # A chunk whose vector cannot be scored is left out, like one with none.
+        return {int(row[0]): float(row[1]) for row in rows if row[1] is not None}
 
     def find_similar_chunks(
         self,
@@ -4341,8 +4423,6 @@ class DuckDBProvider(SerialDatabaseProvider):
                 )
                 return []
 
-            embedding_type = f"FLOAT[{dims}]"
-
             # Use the embedding to find similar chunks
             similarity_metric = "cosine"  # Default for semantic search
             threshold_condition = (
@@ -4369,7 +4449,7 @@ class DuckDBProvider(SerialDatabaseProvider):
                     f.path as file_path,
                     f.language,
                     c.metadata,
-                    array_cosine_distance(e.embedding, ?::{embedding_type}) as distance
+                    {_guarded_cosine_sql("distance", dims)} as distance
                 FROM {table_name} e
                 JOIN chunks c ON e.chunk_id = c.id
                 JOIN files f ON c.file_id = f.id
@@ -4378,7 +4458,7 @@ class DuckDBProvider(SerialDatabaseProvider):
                 AND c.id != ?
                 {path_condition}
                 {threshold_condition}
-                ORDER BY distance ASC
+                ORDER BY distance ASC NULLS LAST
                 LIMIT ?
             """
 
@@ -4386,7 +4466,8 @@ class DuckDBProvider(SerialDatabaseProvider):
 
             results = conn.execute(query, params).fetchall()
 
-            # Format results
+            # Unscoreable vectors sort last, so dropping them after the LIMIT
+            # keeps the same rows as filtering first, without scoring twice.
             result_list = [
                 {
                     "chunk_id": result[0],
@@ -4401,6 +4482,7 @@ class DuckDBProvider(SerialDatabaseProvider):
                     "score": 1.0 - result[9],  # Convert distance to similarity score
                 }
                 for result in results
+                if result[9] is not None
             ]
 
             return result_list
@@ -4448,7 +4530,6 @@ class DuckDBProvider(SerialDatabaseProvider):
             # Detect dimensions from query embedding (reuse pattern from search_semantic)
             query_dims = len(query_embedding)
             table_name = f"embeddings_{query_dims}"
-            embedding_type = f"FLOAT[{query_dims}]"
 
             # Check if table exists for these dimensions (reuse existing validation pattern)
             if not self._executor_table_exists(conn, state, table_name):
@@ -4484,7 +4565,7 @@ class DuckDBProvider(SerialDatabaseProvider):
                     c.end_line,
                     f.path as file_path,
                     f.language,
-                    array_cosine_distance(e.embedding, ?::{embedding_type}) as distance
+                    {_guarded_cosine_sql("distance", query_dims)} as distance
                 FROM {table_name} e
                 JOIN chunks c ON e.chunk_id = c.id
                 JOIN files f ON c.file_id = f.id
@@ -4492,13 +4573,14 @@ class DuckDBProvider(SerialDatabaseProvider):
                 AND e.model = ?
                 {path_condition}
                 {threshold_condition}
-                ORDER BY distance ASC
+                ORDER BY distance ASC NULLS LAST
                 LIMIT ?
             """
 
             results = conn.execute(query, query_params).fetchall()
 
-            # Format results
+            # Unscoreable vectors sort last, so dropping them after the LIMIT
+            # keeps the same rows as filtering first, without scoring twice.
             result_list = [
                 {
                     "chunk_id": result[0],
@@ -4512,6 +4594,7 @@ class DuckDBProvider(SerialDatabaseProvider):
                     "score": 1.0 - result[8],  # Convert distance to similarity score
                 }
                 for result in results
+                if result[8] is not None
             ]
 
             return result_list
@@ -4766,8 +4849,10 @@ class DuckDBProvider(SerialDatabaseProvider):
         self, conn: Any, state: dict[str, Any], force_checkpoint: bool
     ) -> None:
         """Executor method for commit_transaction - runs in DB thread."""
-        conn.execute("COMMIT")
-        state["transaction_active"] = False
+        try:
+            conn.execute("COMMIT")
+        finally:
+            state["transaction_active"] = False
         if force_checkpoint:
             conn.execute("CHECKPOINT")
 

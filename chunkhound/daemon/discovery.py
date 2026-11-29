@@ -27,6 +27,7 @@ from typing import Any
 from loguru import logger
 
 from chunkhound.utils.atomic_write import write_json_atomically
+from chunkhound.utils.python_command import python_module_command
 
 from .process import pid_alive
 
@@ -1067,9 +1068,7 @@ class DaemonDiscovery:
         startup_socket_path = socket_path or self._select_startup_ipc_address()
 
         cmd = [
-            sys.executable,
-            "-m",
-            "chunkhound.api.cli.main",
+            *python_module_command("chunkhound.api.cli.main"),
             "_daemon",
             "--project-dir",
             str(self._project_dir),
@@ -1091,8 +1090,7 @@ class DaemonDiscovery:
         # stdio. The daemon writes to a log file, not to a client —
         # inheriting that flag would silence log_if_not_mcp call sites in
         # duckdb / realtime / compaction code paths, exactly where
-        # diagnostics matter. Mirrors the scrub pattern used for the
-        # _quickresearch subprocess in chunkhound.mcp_server.tools.
+        # diagnostics matter. 
         env.pop("CHUNKHOUND_MCP_MODE", None)
 
         # Route daemon stdout/stderr to a log file so startup failures are

@@ -46,6 +46,12 @@ def _manager_provider(
         ("orcarouter", "max_tokens", OutputLimitCapability.SUPPORTED),
         ("requesty", "max_tokens", OutputLimitCapability.SUPPORTED),
         ("api-route", "max_tokens", OutputLimitCapability.UNKNOWN),
+        ("obscurify-ai", "max_tokens", OutputLimitCapability.UNKNOWN),
+        ("atlascloud", "max_tokens", OutputLimitCapability.UNKNOWN),
+        ("runcrate", "max_tokens", OutputLimitCapability.UNKNOWN),
+        ("cheapaimodel", "max_tokens", OutputLimitCapability.UNKNOWN),
+        ("uberllm", "max_tokens", OutputLimitCapability.UNKNOWN),
+        ("aigrow", "max_tokens", OutputLimitCapability.UNKNOWN),
     ],
 )
 async def test_canonical_builtin_provider_managed_request_respects_cap_policy(
@@ -96,6 +102,12 @@ async def test_canonical_builtin_provider_managed_request_respects_cap_policy(
         ("requesty", "max_tokens"),
         ("api-route", "max_tokens"),
         ("opper", "max_tokens"),
+        ("obscurify-ai", "max_tokens"),
+        ("atlascloud", "max_tokens"),
+        ("runcrate", "max_tokens"),
+        ("cheapaimodel", "max_tokens"),
+        ("uberllm", "max_tokens"),
+        ("aigrow", "max_tokens"),
     ],
 )
 async def test_custom_builtin_endpoint_uses_fallback_cap(
