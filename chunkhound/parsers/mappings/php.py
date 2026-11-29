@@ -210,14 +210,24 @@ class PHPMapping(BaseMapping):
             """
 
         elif concept == UniversalConcept.IMPORT:
-            # Braced namespaces are containers for code, not import declarations.
-            # Only file-scoped namespaces (without a body) are safe to capture.
+            # A braced namespace contributes only its header, not its body.
             return """
             (namespace_use_declaration) @definition
 
             (namespace_definition
                 name: (namespace_name) @namespace_name
                 !body
+            ) @definition
+
+            (namespace_definition
+                name: (namespace_name) @namespace_name @chunk_end
+                body: (_)
+            ) @definition
+
+            (namespace_definition
+                "namespace" @chunk_end
+                !name
+                body: (_)
             ) @definition
             """
 
@@ -307,11 +317,10 @@ class PHPMapping(BaseMapping):
             elif "definition" in captures:
                 node = captures["definition"]
                 line = node.start_point[0] + 1
-                text = self.get_node_text(node, source).strip()
-                if "use " in text:
-                    return f"use_line_{line}"
-                elif "namespace " in text:
+                if node.type == "namespace_definition":
                     return f"namespace_line_{line}"
+                if "use " in self.get_node_text(node, source):
+                    return f"use_line_{line}"
             return "unnamed_import"
 
         # For STRUCTURE or any unknown concept
@@ -337,6 +346,9 @@ class PHPMapping(BaseMapping):
             return self.get_node_text(node, source)
         elif "definition" in captures:
             node = captures["definition"]
+            if concept == UniversalConcept.IMPORT and "chunk_end" in captures:
+                end = captures["chunk_end"].end_byte
+                return content[node.start_byte : end].decode("utf-8")
             return self.get_node_text(node, source)
         elif captures:
             # Use the first available capture
@@ -455,6 +467,8 @@ class PHPMapping(BaseMapping):
                     metadata["import_type"] = "use"
                 elif import_node.type == "namespace_definition":
                     metadata["import_type"] = "namespace"
+                    if "chunk_end" in captures:
+                        metadata["prevent_merge_across_concepts"] = True
 
                 if "namespace_name" in captures:
                     ns_node = captures["namespace_name"]

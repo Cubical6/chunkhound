@@ -7,7 +7,7 @@ from chunkhound.parsers.parser_factory import ParserFactory
 
 
 @pytest.mark.parametrize(
-    ("source", "import_ranges", "import_code", "body_code"),
+    ("source", "import_ranges", "import_code", "import_metadata", "body_code"),
     [
         pytest.param(
             r"""<?php
@@ -25,6 +25,7 @@ class C {
 """,
             [(2, 4)],
             ["namespace App\\X;\nuse App\\A;\nuse App\\B;"],
+            [("namespace", r"App\X")],
             ["return new A();", "return new B();"],
             id="file-scoped-namespace",
         ),
@@ -43,10 +44,47 @@ namespace App\X {
     }
 }
 """,
-            [(3, 4)],
-            ["use App\\A;\nuse App\\B;"],
+            [(2, 2), (3, 4)],
+            [r"namespace App\X", "use App\\A;\nuse App\\B;"],
+            [("namespace", r"App\X"), ("use", None)],
             ["return new A();", "return new B();"],
             id="braced-namespace",
+        ),
+        pytest.param(
+            r"""<?php
+namespace App\X {
+    use App\A;
+    function first() { return new A(); }
+}
+namespace
+App\Y {
+    use App\B;
+    function second() { return new B(); }
+}
+""",
+            [(2, 2), (3, 3), (6, 7), (8, 8)],
+            [r"namespace App\X", r"use App\A;", "namespace\nApp\\Y", r"use App\B;"],
+            [
+                ("namespace", r"App\X"),
+                ("use", None),
+                ("namespace", r"App\Y"),
+                ("use", None),
+            ],
+            ["return new A();", "return new B();"],
+            id="two-braced-namespaces",
+        ),
+        pytest.param(
+            r"""<?php
+namespace {
+    use App\A;
+    function globalFunction() { return new A(); }
+}
+""",
+            [(2, 2), (3, 3)],
+            ["namespace", r"use App\A;"],
+            [("namespace", None), ("use", None)],
+            ["return new A();"],
+            id="braced-global-namespace",
         ),
         pytest.param(
             r"""<?php
@@ -67,6 +105,7 @@ class C {
                 "namespace App\\X;\nuse App\\{\n    A, B\n};\n"
                 "use function App\\calculate;\nuse const App\\LIMIT;"
             ],
+            [("namespace", r"App\X")],
             ["return calculate(LIMIT);"],
             id="grouped-function-and-const-imports",
         ),
@@ -86,13 +125,14 @@ class C {
 """,
             [(2, 3)],
             ["namespace App\\X;\nuse App\\SharedTrait;"],
+            [("namespace", r"App\X")],
             ["use SharedTrait;", "use ($x)", "return $x + 1;", "return $callback();"],
             id="trait-and-closure-use-are-code",
         ),
     ],
 )
 def test_php_import_chunks_exclude_code_bodies(
-    tmp_path, source, import_ranges, import_code, body_code
+    tmp_path, source, import_ranges, import_code, import_metadata, body_code
 ):
     # parse_file is the factory-created parser entry point used by indexing.
     path = tmp_path / "imports.php"
@@ -104,13 +144,10 @@ def test_php_import_chunks_exclude_code_bodies(
     code_chunks = [chunk for chunk in chunks if chunk.chunk_type != ChunkType.IMPORT]
     assert [(chunk.start_line, chunk.end_line) for chunk in imports] == import_ranges
     assert [chunk.code for chunk in imports] == import_code
-    for chunk in imports:
-        # Reported ranges must describe the actual source, not a namespace body
-        # whose end line was overwritten while merging neighboring imports.
-        lines = source.splitlines()[chunk.start_line - 1 : chunk.end_line]
-        assert [line.strip() for line in chunk.code.splitlines()] == [
-            line.strip() for line in lines
-        ]
+    for chunk, (import_type, namespace) in zip(imports, import_metadata, strict=True):
+        assert chunk.metadata is not None
+        assert chunk.metadata.get("import_type") == import_type
+        assert chunk.metadata.get("namespace") == namespace
     for body in body_code:
         assert not any(body in chunk.code for chunk in imports)
         assert any(body in chunk.code for chunk in code_chunks)

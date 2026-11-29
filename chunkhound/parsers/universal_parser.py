@@ -618,6 +618,14 @@ class UniversalParser:
         if not current_group:
             return True
 
+        last_chunk = current_group[-1]
+        # Respect standalone imports in this grouping pass as well as the greedy pass.
+        if candidate.concept == UniversalConcept.IMPORT and any(
+            chunk.metadata.get("prevent_merge_across_concepts")
+            for chunk in (last_chunk, candidate)
+        ):
+            return False
+
         # Calculate combined size
         total_content = (
             "\n".join(chunk.content for chunk in current_group)
@@ -638,7 +646,6 @@ class UniversalParser:
             return False
 
         # Check line proximity (chunks should be close to each other)
-        last_chunk = current_group[-1]
         line_gap = candidate.start_line - last_chunk.end_line
 
         if line_gap > 5:  # Allow small gaps for related code
