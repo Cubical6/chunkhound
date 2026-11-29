@@ -3466,6 +3466,43 @@ def test_non_cosine_hnsw_metric_survives_index_rebuild(
         db.disconnect()
 
 
+def test_compaction_rollback_preserves_hnsw_name_and_metric(
+    populated_db: DuckDBProvider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = populated_db
+    if "idx_hnsw_16" not in _fetch_index_names(db.db_path):
+        pytest.skip("DuckDB HNSW indexes are unavailable in this environment")
+
+    index_name = "custom_ip_idx"
+    db.execute_query("DROP INDEX idx_hnsw_16")
+    db.execute_query(
+        f"CREATE INDEX {index_name} ON embeddings_16 USING HNSW (embedding) "
+        "WITH (metric = 'ip')"
+    )
+    # Rollback must also leave populated tables without HNSW unindexed.
+    _seed_embedding_dims_3_without_indexes(db)
+
+    original_create = db._create_connection
+    fail_reconnect = True
+
+    def _fail_first_reconnect() -> Any:
+        nonlocal fail_reconnect
+        if fail_reconnect:
+            fail_reconnect = False
+            raise RuntimeError("simulated post-swap reconnection failure")
+        return original_create()
+
+    with monkeypatch.context() as fault:
+        fault.setattr(db, "_create_connection", _fail_first_reconnect)
+        with pytest.raises(
+            RuntimeError, match="simulated post-swap reconnection failure"
+        ):
+            db.compact_database()
+
+    indexes = db.get_existing_vector_indexes()
+    assert [(i["index_name"], i["metric"]) for i in indexes] == [(index_name, "ip")]
+
+
 @pytest.mark.parametrize("metric", ["l2sq", "ip"])
 @pytest.mark.parametrize("custom_name", [True, False], ids=["encoded", "standard"])
 @pytest.mark.parametrize("pragma_failure", ["error", "no_row"])

@@ -1441,7 +1441,7 @@ class DuckDBProvider(SerialDatabaseProvider):
         db_path: Path,
         state: dict[str, Any],
         *,
-        had_hnsw: bool = False,
+        original_indexes: list[dict[str, Any]],
     ) -> None:
         """Restore original DB from backup after a compaction failure."""
         if not db_path or not backup_path:
@@ -1471,8 +1471,10 @@ class DuckDBProvider(SerialDatabaseProvider):
         # Restore HNSW only if the backup DB had it.  During batch CLI
         # indexing the backup won't have HNSW (dropped at start), so
         # intermediate compaction failures won't recreate it.
-        if had_hnsw:
-            self._executor_ensure_all_hnsw_indexes(restored_conn, state)
+        for index_info in original_indexes:
+            self._executor_recreate_vector_index_from_info(
+                restored_conn, state, index_info
+            )
         self._connection_manager.connection = (
             self._create_connection_manager_connection()
         )
@@ -1520,8 +1522,11 @@ class DuckDBProvider(SerialDatabaseProvider):
             log_if_not_mcp("error", f"Compaction failed: {e}")
             try:
                 self._compact_restore(
-                    backup_path, compacted_path, db_path, state,
-                    had_hnsw=bool(original_indexes),
+                    backup_path,
+                    compacted_path,
+                    db_path,
+                    state,
+                    original_indexes=original_indexes,
                 )
             except Exception as restore_err:
                 log_if_not_mcp(
