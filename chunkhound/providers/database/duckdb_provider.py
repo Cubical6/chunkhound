@@ -104,6 +104,7 @@ from chunkhound.providers.database.duckdb.schema_constants import (
     CANONICAL_TABLE_NAMES,
     HNSW_REBUILD_COLUMNS,
     HNSW_REBUILD_TABLE,
+    duckdb_identifier_key,
     has_hnsw_rebuild_journal,
     hnsw_index_names,
 )
@@ -1264,7 +1265,8 @@ class DuckDBProvider(SerialDatabaseProvider):
             ).fetchone()[0]
             emb_rows = tgt_conn.execute(
                 "SELECT table_name FROM information_schema.tables "
-                f"WHERE {_embedding_tables_where_clause(catalog='src')}"
+                f"WHERE {_embedding_tables_where_clause(catalog='src')} "
+                "AND table_type = 'BASE TABLE'"
             ).fetchall()
             max_embedding_id = 0
             for (tname,) in emb_rows:
@@ -1284,7 +1286,7 @@ class DuckDBProvider(SerialDatabaseProvider):
             pending_rebuild = tgt_conn.execute(
                 "SELECT 1 FROM information_schema.tables "
                 "WHERE table_catalog = 'src' AND table_schema = 'main' "
-                "AND table_name = ?",
+                "AND table_type = 'BASE TABLE' AND lower(table_name) = ?",
                 [HNSW_REBUILD_TABLE],
             ).fetchone()
             if pending_rebuild:
@@ -1316,7 +1318,8 @@ class DuckDBProvider(SerialDatabaseProvider):
 
             emb_tables = tgt_conn.execute(
                 "SELECT table_name FROM information_schema.tables "
-                f"WHERE {_embedding_tables_where_clause(catalog='src')}"
+                f"WHERE {_embedding_tables_where_clause(catalog='src')} "
+                "AND table_type = 'BASE TABLE'"
             ).fetchall()
 
             for (tname,) in emb_tables:
@@ -1342,7 +1345,11 @@ class DuckDBProvider(SerialDatabaseProvider):
                 "SELECT table_name FROM information_schema.tables "
                 "WHERE table_catalog='src' AND table_type='BASE TABLE'"
             ).fetchall()
-            dropped_tables = sorted(tname for (tname,) in all_src if tname not in known)
+            known_keys = {duckdb_identifier_key(name) for name in known}
+            dropped_tables = sorted(
+                tname for (tname,) in all_src
+                if duckdb_identifier_key(tname) not in known_keys
+            )
             if dropped_tables:
                 msg = (
                     "DuckDB compaction dropped non-ChunkHound tables by design: "
@@ -1389,16 +1396,10 @@ class DuckDBProvider(SerialDatabaseProvider):
             staged_conn.execute("LOAD vss")
             staged_conn.execute("SET hnsw_enable_experimental_persistence = true")
             self._executor_create_indexes(staged_conn, state)
-            if original_indexes:
-                self._executor_recreate_hnsw_indexes(
-                    staged_conn, state, original_indexes
-                )
-                pending_tables = {
-                    table for _, table, _ in self._executor_pending_hnsw_rebuild(
-                        staged_conn
-                    )
-                }
-                self._executor_create_missing_hnsw_indexes(staged_conn, pending_tables)
+            if original_indexes or has_hnsw_rebuild_journal(staged_conn):
+                self._executor_stage_hnsw_descriptors(staged_conn, original_indexes)
+                self._validate_hnsw_journal_for_compaction(staged_conn)
+                self._executor_ensure_all_hnsw_indexes(staged_conn, state)
             staged_conn.execute("CHECKPOINT")
         finally:
             staged_conn.close()
@@ -1503,6 +1504,7 @@ class DuckDBProvider(SerialDatabaseProvider):
         original_indexes: list[dict[str, Any]] | None = None
         prepared = False
         try:
+            self._validate_hnsw_journal_for_compaction(conn)
             original_indexes = self._executor_get_existing_vector_indexes(conn, state)
             original_size = self._compact_prepare(
                 conn, state, db_path, backup_path, compacted_path
@@ -2132,9 +2134,11 @@ class DuckDBProvider(SerialDatabaseProvider):
         """
         try:
             row = conn.execute(
-                "SELECT metric FROM pragma_hnsw_index_info() WHERE index_name = ? "
-                "AND catalog_name = current_database() LIMIT 1",
-                [index_name],
+                "SELECT metric FROM pragma_hnsw_index_info() "
+                "WHERE catalog_name = current_database() AND "
+                "translate(index_name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', "
+                "'abcdefghijklmnopqrstuvwxyz') = ? LIMIT 1",
+                [duckdb_identifier_key(index_name)],
             ).fetchone()
         except duckdb.Error as error:
             cause: Exception = error
@@ -2154,7 +2158,7 @@ class DuckDBProvider(SerialDatabaseProvider):
         # Standard idx_hnsw_<dims> and arbitrary names do not encode a metric.
         match = re.fullmatch(
             r"hnsw_[A-Za-z_][A-Za-z0-9_]*_[A-Za-z_][A-Za-z0-9_]*_[0-9]+_([a-z0-9]+)",
-            index_name,
+            duckdb_identifier_key(index_name),
         )
         encoded = match.group(1) if match and allow_name_fallback else None
         if encoded is not None and encoded in self._SUPPORTED_HNSW_METRICS:
@@ -2256,55 +2260,79 @@ class DuckDBProvider(SerialDatabaseProvider):
                 "Cannot drop HNSW indexes in a transaction"
             )
         indexes = self._executor_get_existing_vector_indexes(conn, state)
-        if indexes:
-            self._executor_drop_hnsw_indexes_durably(conn, state, indexes)
+        dropped = self._executor_drop_hnsw_indexes_durably(conn, state, indexes)
+        if dropped:
             conn.execute("CHECKPOINT")
-            logger.info(f"Dropped {len(indexes)} HNSW index(es) before bulk indexing")
+            logger.info(f"Dropped {len(dropped)} HNSW index(es) before bulk indexing")
 
     def _executor_drop_hnsw_indexes_durably(
         self, conn: Any, state: dict[str, Any], indexes: list[dict[str, Any]]
-    ) -> None:
+    ) -> list[dict[str, Any]]:
         """Journal and drop atomically, joining the mutation transaction if any."""
         if not indexes:
-            return
+            return []
         owns_transaction = not state.get("transaction_active", False)
         if owns_transaction:
             self._executor_begin_transaction(conn, state)
         try:
-            conn.execute(
-                f"CREATE TABLE IF NOT EXISTS {HNSW_REBUILD_TABLE} "
-                f"({HNSW_REBUILD_COLUMNS})"
+            dropped = self._executor_stage_hnsw_descriptors(
+                conn, indexes, skip_blocked=True
             )
-            pending = {
-                name: (table, metric)
-                for name, table, metric in self._executor_pending_hnsw_rebuild(conn)
-            }
-            missing = []
-            for index in indexes:
-                name, table = index["index_name"], index["table_name"]
-                if name not in pending:
-                    missing.append((name, table, index["metric"]))
-                elif pending[name][0] != table:
-                    raise DatabaseError(
-                        operation="journal HNSW drop",
-                        reason=f"Pending index {name!r} belongs to a different table",
-                    )
-                else:
-                    # An interrupted rebuild can leave both the journal and a live
-                    # index. The saved descriptor remains authoritative.
-                    index["metric"] = self._normalize_hnsw_metric(pending[name][1])
-            if missing:
-                conn.executemany(
-                    f"INSERT INTO {HNSW_REBUILD_TABLE} VALUES (?, ?, ?)", missing
-                )
-            for idx in indexes:
+            for idx in dropped:
                 self._executor_drop_vector_index_by_name(conn, idx["index_name"])
             if owns_transaction:
                 self._executor_commit_transaction(conn, state, False)
+            return dropped
         except Exception:
             if owns_transaction:
                 self._executor_rollback_transaction(conn, state)
             raise
+
+    def _executor_stage_hnsw_descriptors(
+        self, conn: Any, indexes: list[dict[str, Any]], *, skip_blocked: bool = False
+    ) -> list[dict[str, Any]]:
+        """Stage live descriptors without replacing authoritative journal rows."""
+        if not indexes:
+            return []
+        conn.execute(
+            f"CREATE TABLE IF NOT EXISTS {HNSW_REBUILD_TABLE} "
+            f"({HNSW_REBUILD_COLUMNS})"
+        )
+        pending = self._executor_pending_hnsw_rebuild(conn, prune_duplicates=True)
+        missing = []
+        staged = []
+        for index in indexes:
+            name, table, metric = (
+                index["index_name"], index["table_name"], index["metric"]
+            )
+            saved = pending.get(duckdb_identifier_key(name))
+            journal_name = name
+            if not saved:
+                missing.append((name, table, metric))
+            else:
+                journal_name, journal_table, journal_metric = saved
+                try:
+                    if duckdb_identifier_key(journal_table) != duckdb_identifier_key(
+                        table
+                    ):
+                        raise ValueError(
+                            f"Pending index {name!r} belongs to a different table"
+                        )
+                    metric = self._normalize_hnsw_metric(journal_metric)
+                except ValueError as error:
+                    if skip_blocked:
+                        logger.warning(f"Keeping HNSW index {name!r} in place: {error}")
+                        continue
+                    raise DatabaseError(
+                        operation="stage HNSW rebuild",
+                        reason=f"Cannot stage index {name!r}: {error}",
+                    ) from error
+            staged.append({**index, "metric": metric, "journal_name": journal_name})
+        if missing:
+            conn.executemany(
+                f"INSERT INTO {HNSW_REBUILD_TABLE} VALUES (?, ?, ?)", missing
+            )
+        return staged
 
     def _executor_recreate_hnsw_indexes(
         self, conn: Any, state: dict[str, Any], indexes: list[dict[str, Any]]
@@ -2319,7 +2347,8 @@ class DuckDBProvider(SerialDatabaseProvider):
         conn.execute("CHECKPOINT")
         if not indexes:
             return
-        names = [index["index_name"] for index in indexes]
+        # Match the exact stored primary keys, not the live identifier spellings.
+        names = [index["journal_name"] for index in indexes]
         if conn.execute(
             f"SELECT 1 FROM {HNSW_REBUILD_TABLE} "
             "WHERE index_name NOT IN (SELECT unnest(?::VARCHAR[])) LIMIT 1",
@@ -2334,13 +2363,65 @@ class DuckDBProvider(SerialDatabaseProvider):
         else:
             conn.execute(f"DROP TABLE {HNSW_REBUILD_TABLE}")
 
-    def _executor_pending_hnsw_rebuild(self, conn: Any) -> list[tuple[str, str, str]]:
+    def _executor_pending_hnsw_rebuild(
+        self, conn: Any, *, prune_duplicates: bool = False
+    ) -> dict[str, tuple[str, str, str]]:
         if not has_hnsw_rebuild_journal(conn):
-            return []
+            return {}
         rows: list[tuple[str, str, str]] = conn.execute(
-            f"SELECT index_name, table_name, metric FROM {HNSW_REBUILD_TABLE}"
+            f"SELECT index_name, table_name, metric FROM {HNSW_REBUILD_TABLE} "
+            "ORDER BY index_name"
         ).fetchall()
-        return rows
+        pending: dict[str, tuple[str, str, str]] = {}
+        duplicates = []
+        for row in rows:
+            name, table, metric = row
+            key = duckdb_identifier_key(name)
+            first = pending.get(key)
+            if first is None:
+                pending[key] = row
+            elif prune_duplicates:
+                kept_name, kept_table, kept_metric = first
+                logger.warning(
+                    f"Discarding duplicate HNSW journal row {name!r} on {table!r} "
+                    f"(metric {metric!r}); keeping {kept_name!r} on {kept_table!r} "
+                    f"(metric {kept_metric!r})"
+                )
+                duplicates.append(name)
+        if duplicates:
+            conn.execute(
+                f"DELETE FROM {HNSW_REBUILD_TABLE} "
+                "WHERE index_name IN (SELECT unnest(?::VARCHAR[]))",
+                [duplicates],
+            )
+        return pending
+
+    def _validate_hnsw_journal_for_compaction(self, conn: Any) -> None:
+        pending = self._executor_pending_hnsw_rebuild(conn)
+        if not pending:
+            return
+        tables = {
+            duckdb_identifier_key(table)
+            for table in self._executor_hnsw_embedding_tables(conn)
+        }
+        live = {
+            (duckdb_identifier_key(name), duckdb_identifier_key(table))
+            for name, table in hnsw_index_names(conn)
+        }
+        taken = self._executor_taken_index_names(conn)
+        for name_key, (name, table, metric) in pending.items():
+            table_key = duckdb_identifier_key(table)
+            if table_key not in tables:
+                continue
+            try:
+                self._normalize_hnsw_metric(metric)
+                if name_key in taken and (name_key, table_key) not in live:
+                    raise ValueError("name is in use")
+            except ValueError as error:
+                raise DatabaseError(
+                    operation="compact HNSW journal",
+                    reason=f"Pending HNSW index {name!r} is blocked: {error}",
+                ) from error
 
     def _executor_ensure_all_hnsw_indexes(
         self, conn: Any, state: dict[str, Any]
@@ -2350,14 +2431,27 @@ class DuckDBProvider(SerialDatabaseProvider):
             raise DuckDBTransactionConflictError(
                 "Cannot rebuild HNSW indexes in a transaction"
             )
-        pending = self._executor_pending_hnsw_rebuild(conn)
-        tables = set(self._executor_hnsw_embedding_tables(conn)) if pending else set()
-        live = set(hnsw_index_names(conn)) if pending else set()
-        taken = self._executor_taken_index_names(conn) if pending else set()
+        journal_exists = has_hnsw_rebuild_journal(conn)
+        pending = self._executor_pending_hnsw_rebuild(conn, prune_duplicates=True)
+        tables: set[str] = set()
+        live: set[tuple[str, str]] = set()
+        taken: set[str] = set()
+        if pending:
+            tables = {
+                duckdb_identifier_key(table)
+                for table in self._executor_hnsw_embedding_tables(conn)
+            }
+            live = {
+                (duckdb_identifier_key(name), duckdb_identifier_key(table))
+                for name, table in hnsw_index_names(conn)
+            }
+            taken = self._executor_taken_index_names(conn)
         deferred_names: list[str] = []
         deferred_tables: set[str] = set()
-        for name, table, metric in pending:
-            if table not in tables:
+        for name_key, (name, table, metric) in pending.items():
+            table_key = duckdb_identifier_key(table)
+            key = (name_key, table_key)
+            if table_key not in tables:
                 logger.warning(
                     f"Discarding pending HNSW index {name!r}: {table!r} is gone"
                 )
@@ -2367,14 +2461,14 @@ class DuckDBProvider(SerialDatabaseProvider):
             except ValueError as error:
                 logger.warning(f"Leaving HNSW index {name!r} pending: {error}")
                 deferred_names.append(name)
-                deferred_tables.add(table)
+                deferred_tables.add(table_key)
                 continue
-            if (name, table) not in live and name.lower() in taken:
+            if key not in live and name_key in taken:
                 logger.warning(f"Leaving HNSW index {name!r} pending: name is in use")
                 deferred_names.append(name)
-                deferred_tables.add(table)
+                deferred_tables.add(table_key)
                 continue
-            if (name, table) in live:
+            if key in live:
                 try:
                     live_metric = self._extract_hnsw_metric(
                         conn, name, allow_name_fallback=False
@@ -2382,26 +2476,28 @@ class DuckDBProvider(SerialDatabaseProvider):
                 except DatabaseError as error:
                     logger.warning(f"Cannot verify live HNSW index {name!r}: {error}")
                     live_metric = None
-                if live_metric != metric:
-                    logger.warning(
-                        f"Restoring journaled metric {metric!r} for {name!r}"
-                    )
-                    self._executor_drop_vector_index_by_name(conn, name)
+                if live_metric == metric:
+                    continue
+                logger.warning(f"Restoring journaled metric {metric!r} for {name!r}")
+                self._executor_drop_vector_index_by_name(conn, name)
             self._executor_recreate_vector_index_from_info(
                 conn, state, {"index_name": name, "table_name": table, "metric": metric}
             )
-            taken.add(name.lower())
-        created = self._executor_create_missing_hnsw_indexes(conn, deferred_tables)
-        if pending or created:
+            taken.add(name_key)
+        created = self._executor_create_missing_hnsw_indexes(
+            conn, deferred_tables, deferred_names
+        )
+        if journal_exists or created:
             # Persist VSS indexes before discarding the descriptors.
             conn.execute("CHECKPOINT")
         if deferred_names:
+            # These are exact row keys; legacy journals can contain case variants.
             conn.execute(
                 f"DELETE FROM {HNSW_REBUILD_TABLE} "
                 "WHERE index_name NOT IN (SELECT unnest(?::VARCHAR[]))",
                 [deferred_names],
             )
-        elif pending:
+        elif journal_exists:
             conn.execute(f"DROP TABLE {HNSW_REBUILD_TABLE}")
 
     def _executor_hnsw_embedding_tables(self, conn: Any) -> list[str]:
@@ -2415,22 +2511,21 @@ class DuckDBProvider(SerialDatabaseProvider):
 
     def _executor_taken_index_names(self, conn: Any) -> set[str]:
         rows = conn.execute(
-            "SELECT lower(index_name) FROM duckdb_indexes() "
+            "SELECT index_name FROM duckdb_indexes() "
             "WHERE database_name = current_database() AND schema_name = 'main'"
         ).fetchall()
-        return {name for (name,) in rows}
+        return {duckdb_identifier_key(name) for (name,) in rows}
 
     def _executor_create_missing_hnsw_indexes(
-        self, conn: Any, excluded_tables: set[str] | None = None
+        self, conn: Any, deferred_tables: set[str], deferred_names: list[str]
     ) -> int:
-        indexed = {table for _, table in hnsw_index_names(conn)}
-        indexed.update(excluded_tables or ())
+        indexed = {duckdb_identifier_key(table) for _, table in hnsw_index_names(conn)}
+        indexed.update(deferred_tables)
         taken = self._executor_taken_index_names(conn)
-        pending = self._executor_pending_hnsw_rebuild(conn)
-        taken.update(name.lower() for name, _, _ in pending)
+        taken.update(duckdb_identifier_key(name) for name in deferred_names)
         created = 0
         for table_name in self._executor_hnsw_embedding_tables(conn):
-            if table_name in indexed:
+            if duckdb_identifier_key(table_name) in indexed:
                 continue
             quoted_table = self._quote_duckdb_identifier(table_name)
             if not conn.execute(f"SELECT 1 FROM {quoted_table} LIMIT 1").fetchone():
@@ -2460,7 +2555,11 @@ class DuckDBProvider(SerialDatabaseProvider):
         table_name = str(index_info["table_name"])
         index_name = str(index_info["index_name"])
         metric = self._normalize_hnsw_metric(str(index_info["metric"]))
-        if (index_name, table_name) in hnsw_index_names(conn, table_name):
+        index_key = duckdb_identifier_key(index_name)
+        if any(
+            duckdb_identifier_key(name) == index_key
+            for name, _ in hnsw_index_names(conn, table_name)
+        ):
             # Already present on the untouched backup or from an earlier replay.
             return
 
@@ -2697,9 +2796,11 @@ class DuckDBProvider(SerialDatabaseProvider):
         original_indexes: list[dict[str, Any]],
     ) -> None:
         """Restore file delete targets and HNSW indexes after a failed mutation."""
-        original_names = {info["index_name"] for info in original_indexes}
+        original_names = {
+            duckdb_identifier_key(info["index_name"]) for info in original_indexes
+        }
         for name, _ in hnsw_index_names(conn):
-            if name in original_names:
+            if duckdb_identifier_key(name) in original_names:
                 self._executor_drop_vector_index_by_name(conn, name)
 
         # A failed DELETE can leave some of the snapshot intact (e.g. a file
@@ -2747,12 +2848,10 @@ class DuckDBProvider(SerialDatabaseProvider):
                 conn.execute("SET preserve_insertion_order = false")
 
             if existing_indexes:
-                logger.info(
-                    f"Dropping {len(existing_indexes)} HNSW indexes for {mutation_label}"
+                dropped_indexes = self._executor_drop_hnsw_indexes_durably(
+                    conn, state, existing_indexes
                 )
-                self._executor_drop_hnsw_indexes_durably(conn, state, existing_indexes)
-                dropped_indexes = existing_indexes
-                if not transactional:
+                if dropped_indexes and not transactional:
                     conn.execute("CHECKPOINT")
 
             mutation_started = True
@@ -2764,9 +2863,10 @@ class DuckDBProvider(SerialDatabaseProvider):
             if transactional:
                 self._executor_commit_transaction(conn, state, False)
 
-            if existing_indexes:
+            if dropped_indexes:
                 logger.info(
-                    f"Recreating {len(existing_indexes)} HNSW indexes after {mutation_label}"
+                    f"Recreating {len(dropped_indexes)} HNSW indexes "
+                    f"after {mutation_label}"
                 )
                 self._executor_recreate_hnsw_indexes(conn, state, dropped_indexes)
 

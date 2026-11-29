@@ -2,7 +2,9 @@ use std::path::PathBuf;
 
 use duckdb::Connection;
 
-use super::hnsw::{ensure_hnsw_indexes, stage_rebuild_journal, HnswIndexInfo};
+use super::hnsw::{
+    ensure_hnsw_indexes, stage_rebuild_journal, validate_journal_for_compaction, HnswIndexInfo,
+};
 use super::DuckDbHnswBackend;
 use crate::db::DbBackend;
 use crate::error::DbError;
@@ -91,8 +93,9 @@ impl DuckDbHnswBackend {
         let emb_tables: Vec<String> = import_conn
             .prepare(
                 "SELECT table_name FROM information_schema.tables \
-                 WHERE table_catalog = 'src' \
-                 AND table_name SIMILAR TO 'embeddings_[0-9]+'",
+                 WHERE table_catalog = 'src' AND table_schema = 'main' \
+                 AND table_type = 'BASE TABLE' \
+                 AND lower(table_name) SIMILAR TO 'embeddings_[0-9]+'",
             )?
             .query_map([], |row| row.get::<_, String>(0))?
             .filter_map(|r| r.ok())
@@ -153,6 +156,7 @@ impl DuckDbHnswBackend {
         // --- Copy embedding tables ---
         for tname in &emb_tables {
             let dims: u32 = tname
+                .to_ascii_lowercase()
                 .strip_prefix("embeddings_")
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(0);
@@ -183,6 +187,7 @@ impl DuckDbHnswBackend {
         // the original file and any pending bulk descriptors recoverable.
         stage_rebuild_journal(&import_conn, indexes)?;
         import_conn.execute_batch("DETACH src")?;
+        validate_journal_for_compaction(&import_conn)?;
         ensure_hnsw_indexes(&import_conn, self.has_vss)?;
         import_conn.execute_batch("CHECKPOINT")?;
         drop(import_conn);
@@ -351,8 +356,14 @@ pub(super) fn run_compaction(backend: &mut DuckDbHnswBackend) -> Result<(), DbEr
     // 3-phase atomic EXPORT/IMPORT compaction (Phase 0).
     // Falls back to CHECKPOINT-only if EXPORT/IMPORT is unavailable
     // (e.g. DuckDB build without Parquet support).
-    let indexes = DuckDbHnswBackend::discover_hnsw_indexes(backend.conn_or_err()?)?;
+    let conn = backend.conn_or_err()?;
+    validate_journal_for_compaction(conn)?;
+    let indexes = DuckDbHnswBackend::discover_hnsw_indexes(conn)?;
     if let Err(e) = backend.run_attach_copy_compaction(&indexes) {
+        if matches!(e, DbError::HnswRebuildBlocked { .. }) {
+            backend.reopen_after_compaction_failure()?;
+            return Err(e);
+        }
         log::warn!(
             "compaction: EXPORT/IMPORT failed ({}), falling back to CHECKPOINT",
             e

@@ -166,8 +166,9 @@ impl DuckDbHnswBackend {
     ) -> Result<Vec<(String, u32)>, DbError> {
         let mut stmt = conn.prepare(
             "SELECT table_name FROM information_schema.tables
-             WHERE table_schema = 'main'
-             AND table_name SIMILAR TO 'embeddings_[0-9]+'",
+             WHERE table_schema = 'main' AND table_catalog = current_database()
+             AND table_type = 'BASE TABLE'
+             AND lower(table_name) SIMILAR TO 'embeddings_[0-9]+'",
         )?;
         let names: Vec<String> = stmt
             .query_map([], |row| row.get::<_, String>(0))?
@@ -176,7 +177,11 @@ impl DuckDbHnswBackend {
         let result = names
             .into_iter()
             .filter_map(|name| {
-                let dims: u32 = name.strip_prefix("embeddings_")?.parse().ok()?;
+                let dims: u32 = name
+                    .to_ascii_lowercase()
+                    .strip_prefix("embeddings_")?
+                    .parse()
+                    .ok()?;
                 Some((name, dims))
             })
             .collect();
