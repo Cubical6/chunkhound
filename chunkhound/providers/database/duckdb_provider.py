@@ -518,6 +518,8 @@ class DuckDBProvider(SerialDatabaseProvider):
             # Migrate legacy embeddings table if needed
             self._executor_migrate_legacy_embeddings_table(conn, state)
 
+            # Explicit open is a recovery boundary. In-run compaction replaces
+            # handles directly; the Rust handoff does not use Python bookends.
             if has_hnsw_rebuild_journal(conn):
                 self._executor_ensure_all_hnsw_indexes(conn, state)
 
@@ -2116,7 +2118,9 @@ class DuckDBProvider(SerialDatabaseProvider):
             f"{normalized_metric}"
         )
 
-    def _extract_hnsw_metric(self, conn: Any, index_name: str) -> str:
+    def _extract_hnsw_metric(
+        self, conn: Any, index_name: str, *, allow_name_fallback: bool = True
+    ) -> str:
         """Return HNSW similarity metric from ``pragma_hnsw_index_info()``.
 
         DuckDB strips the ``WITH (metric = '...')`` clause from
@@ -2128,7 +2132,8 @@ class DuckDBProvider(SerialDatabaseProvider):
         """
         try:
             row = conn.execute(
-                "SELECT metric FROM pragma_hnsw_index_info() WHERE index_name = ? LIMIT 1",
+                "SELECT metric FROM pragma_hnsw_index_info() WHERE index_name = ? "
+                "AND catalog_name = current_database() LIMIT 1",
                 [index_name],
             ).fetchone()
         except duckdb.Error as error:
@@ -2151,8 +2156,9 @@ class DuckDBProvider(SerialDatabaseProvider):
             r"hnsw_[A-Za-z_][A-Za-z0-9_]*_[A-Za-z_][A-Za-z0-9_]*_[0-9]+_([a-z0-9]+)",
             index_name,
         )
-        if match and match.group(1) in self._SUPPORTED_HNSW_METRICS:
-            metric = self._normalize_hnsw_metric(match.group(1))
+        encoded = match.group(1) if match and allow_name_fallback else None
+        if encoded is not None and encoded in self._SUPPORTED_HNSW_METRICS:
+            metric = self._normalize_hnsw_metric(encoded)
             logger.warning(
                 f"Could not query HNSW metric for {index_name}: {cause}; "
                 f"using name-encoded metric {metric}"
@@ -2269,10 +2275,28 @@ class DuckDBProvider(SerialDatabaseProvider):
                 f"CREATE TABLE IF NOT EXISTS {HNSW_REBUILD_TABLE} "
                 f"({HNSW_REBUILD_COLUMNS})"
             )
-            conn.executemany(
-                f"INSERT INTO {HNSW_REBUILD_TABLE} VALUES (?, ?, ?)",
-                [(i["index_name"], i["table_name"], i["metric"]) for i in indexes],
-            )
+            pending = {
+                name: (table, metric)
+                for name, table, metric in self._executor_pending_hnsw_rebuild(conn)
+            }
+            missing = []
+            for index in indexes:
+                name, table = index["index_name"], index["table_name"]
+                if name not in pending:
+                    missing.append((name, table, index["metric"]))
+                elif pending[name][0] != table:
+                    raise DatabaseError(
+                        operation="journal HNSW drop",
+                        reason=f"Pending index {name!r} belongs to a different table",
+                    )
+                else:
+                    # An interrupted rebuild can leave both the journal and a live
+                    # index. The saved descriptor remains authoritative.
+                    index["metric"] = self._normalize_hnsw_metric(pending[name][1])
+            if missing:
+                conn.executemany(
+                    f"INSERT INTO {HNSW_REBUILD_TABLE} VALUES (?, ?, ?)", missing
+                )
             for idx in indexes:
                 self._executor_drop_vector_index_by_name(conn, idx["index_name"])
             if owns_transaction:
@@ -2327,30 +2351,85 @@ class DuckDBProvider(SerialDatabaseProvider):
                 "Cannot rebuild HNSW indexes in a transaction"
             )
         pending = self._executor_pending_hnsw_rebuild(conn)
+        tables = set(self._executor_hnsw_embedding_tables(conn)) if pending else set()
+        live = set(hnsw_index_names(conn)) if pending else set()
+        taken = self._executor_taken_index_names(conn) if pending else set()
+        deferred_names: list[str] = []
+        deferred_tables: set[str] = set()
         for name, table, metric in pending:
+            if table not in tables:
+                logger.warning(
+                    f"Discarding pending HNSW index {name!r}: {table!r} is gone"
+                )
+                continue
+            try:
+                metric = self._normalize_hnsw_metric(metric)
+            except ValueError as error:
+                logger.warning(f"Leaving HNSW index {name!r} pending: {error}")
+                deferred_names.append(name)
+                deferred_tables.add(table)
+                continue
+            if (name, table) not in live and name.lower() in taken:
+                logger.warning(f"Leaving HNSW index {name!r} pending: name is in use")
+                deferred_names.append(name)
+                deferred_tables.add(table)
+                continue
+            if (name, table) in live:
+                try:
+                    live_metric = self._extract_hnsw_metric(
+                        conn, name, allow_name_fallback=False
+                    )
+                except DatabaseError as error:
+                    logger.warning(f"Cannot verify live HNSW index {name!r}: {error}")
+                    live_metric = None
+                if live_metric != metric:
+                    logger.warning(
+                        f"Restoring journaled metric {metric!r} for {name!r}"
+                    )
+                    self._executor_drop_vector_index_by_name(conn, name)
             self._executor_recreate_vector_index_from_info(
                 conn, state, {"index_name": name, "table_name": table, "metric": metric}
             )
-        created = self._executor_create_missing_hnsw_indexes(conn)
+            taken.add(name.lower())
+        created = self._executor_create_missing_hnsw_indexes(conn, deferred_tables)
         if pending or created:
-            # Persist VSS indexes before discarding the descriptors. If interrupted,
-            # the next ensure/reopen can repeat recovery without dropping anything.
+            # Persist VSS indexes before discarding the descriptors.
             conn.execute("CHECKPOINT")
-        if pending:
+        if deferred_names:
+            conn.execute(
+                f"DELETE FROM {HNSW_REBUILD_TABLE} "
+                "WHERE index_name NOT IN (SELECT unnest(?::VARCHAR[]))",
+                [deferred_names],
+            )
+        elif pending:
             conn.execute(f"DROP TABLE {HNSW_REBUILD_TABLE}")
+
+    def _executor_hnsw_embedding_tables(self, conn: Any) -> list[str]:
+        rows = conn.execute(
+            "SELECT table_name FROM information_schema.tables "
+            f"WHERE {_embedding_tables_where_clause()} "
+            "AND table_catalog = current_database() AND table_type = 'BASE TABLE' "
+            "ORDER BY table_name"
+        ).fetchall()
+        return [table for (table,) in rows]
+
+    def _executor_taken_index_names(self, conn: Any) -> set[str]:
+        rows = conn.execute(
+            "SELECT lower(index_name) FROM duckdb_indexes() "
+            "WHERE database_name = current_database() AND schema_name = 'main'"
+        ).fetchall()
+        return {name for (name,) in rows}
 
     def _executor_create_missing_hnsw_indexes(
         self, conn: Any, excluded_tables: set[str] | None = None
     ) -> int:
         indexed = {table for _, table in hnsw_index_names(conn)}
         indexed.update(excluded_tables or ())
-        tables = conn.execute(
-            "SELECT table_name FROM information_schema.tables "
-            f"WHERE {_embedding_tables_where_clause()} "
-            "AND table_catalog = current_database()"
-        ).fetchall()
+        taken = self._executor_taken_index_names(conn)
+        pending = self._executor_pending_hnsw_rebuild(conn)
+        taken.update(name.lower() for name, _, _ in pending)
         created = 0
-        for (table_name,) in tables:
+        for table_name in self._executor_hnsw_embedding_tables(conn):
             if table_name in indexed:
                 continue
             quoted_table = self._quote_duckdb_identifier(table_name)
@@ -2359,9 +2438,15 @@ class DuckDBProvider(SerialDatabaseProvider):
             dims = _embedding_dims_from_table_name(table_name)
             if dims is None:
                 continue
-            hnsw_name = _embedding_hnsw_index_name(dims)
+            base = _embedding_hnsw_index_name(dims)
+            name = base
+            suffix = 0
+            while name in taken:
+                suffix += 1
+                name = f"{base}_{suffix}"
+            taken.add(name)
             conn.execute(f"""
-                CREATE INDEX {hnsw_name} ON {quoted_table}
+                CREATE INDEX {name} ON {quoted_table}
                 USING HNSW (embedding)
                 WITH (metric = 'cosine')
             """)

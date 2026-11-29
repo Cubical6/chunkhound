@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use duckdb::{params_from_iter, Connection};
 
@@ -52,7 +52,7 @@ impl DuckDbHnswBackend {
         Self::hnsw_index_names(conn)?
             .into_iter()
             .map(|(index_name, table_name)| {
-                let metric = Self::extract_hnsw_metric(conn, &index_name)?;
+                let metric = Self::extract_hnsw_metric(conn, &index_name, true)?;
                 Ok(HnswIndexInfo {
                     index_name,
                     table_name,
@@ -68,9 +68,14 @@ impl DuckDbHnswBackend {
     /// so the CREATE INDEX DDL alone cannot tell us the metric a dropped index used.
     /// Mirrors `_extract_hnsw_metric` in `duckdb_provider.py` — must be called while
     /// the index still exists (i.e. before it is dropped for a rebuild).
-    fn extract_hnsw_metric(conn: &Connection, index_name: &str) -> Result<String, DbError> {
+    fn extract_hnsw_metric(
+        conn: &Connection,
+        index_name: &str,
+        allow_name_fallback: bool,
+    ) -> Result<String, DbError> {
         match conn.query_row(
-            "SELECT metric FROM pragma_hnsw_index_info() WHERE index_name = ? LIMIT 1",
+            "SELECT metric FROM pragma_hnsw_index_info() WHERE index_name = ?
+             AND catalog_name = current_database() LIMIT 1",
             [index_name],
             |row| row.get::<_, Option<String>>(0),
         ) {
@@ -84,7 +89,8 @@ impl DuckDbHnswBackend {
                 Ok(metric)
             }
             Err(error) => {
-                if let Some(metric) = name_encoded_metric(index_name) {
+                let encoded = name_encoded_metric(index_name);
+                if let Some(metric) = encoded.filter(|_| allow_name_fallback) {
                     log::warn!("Could not read metric for {index_name:?}: {error}; using name-encoded {metric}");
                     return Ok(metric.to_owned());
                 }
@@ -141,11 +147,46 @@ fn journal_exists(conn: &Connection, catalog: &str) -> Result<bool, DbError> {
     )?)
 }
 
+fn read_descriptors(conn: &Connection) -> Result<Vec<HnswIndexInfo>, DbError> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT index_name, table_name, metric FROM {REBUILD_TABLE}"
+    ))?;
+    let rows = stmt.query_map([], |row| {
+        Ok(HnswIndexInfo {
+            index_name: row.get(0)?,
+            table_name: row.get(1)?,
+            metric: row.get(2)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
 fn save_descriptors(conn: &Connection, indexes: &[HnswIndexInfo]) -> Result<(), DbError> {
-    if !indexes.is_empty() {
-        conn.execute_batch(CREATE_REBUILD_TABLE)?;
-        let values = vec!["(?, ?, ?)"; indexes.len()].join(", ");
-        let params = indexes
+    if indexes.is_empty() {
+        return Ok(());
+    }
+    conn.execute_batch(CREATE_REBUILD_TABLE)?;
+    let pending: HashMap<_, _> = read_descriptors(conn)?
+        .into_iter()
+        .map(|idx| (idx.index_name, (idx.table_name, idx.metric)))
+        .collect();
+    let mut missing = Vec::new();
+    for idx in indexes {
+        if let Some((table, metric)) = pending.get(&idx.index_name) {
+            if table != &idx.table_name {
+                return Err(DbError::Other(format!(
+                    "Pending HNSW index {:?} belongs to another table",
+                    idx.index_name
+                )));
+            }
+            validate_metric(&idx.index_name, metric)?;
+        } else {
+            missing.push(idx);
+        }
+    }
+    if !missing.is_empty() {
+        let values = vec!["(?, ?, ?)"; missing.len()].join(", ");
+        let params = missing
             .iter()
             .flat_map(|idx| [&idx.index_name, &idx.table_name, &idx.metric]);
         conn.execute(
@@ -210,33 +251,29 @@ pub(super) fn ensure_hnsw_indexes(conn: &Connection, has_vss: bool) -> Result<()
     let catalog: String = conn.query_row("SELECT current_database()", [], |row| row.get(0))?;
     let pending = journal_exists(conn, &catalog)?;
     if !has_vss {
-        return if pending {
-            Err(DbError::Other(
-                "VSS is required to recover pending HNSW indexes".into(),
-            ))
-        } else {
-            Ok(())
-        };
+        if pending {
+            log::warn!("Pending HNSW rebuild deferred until VSS is available");
+        }
+        return Ok(());
     }
     let indexes = if pending {
-        let mut stmt = conn.prepare(&format!(
-            "SELECT index_name, table_name, metric FROM {REBUILD_TABLE}"
-        ))?;
-        let rows = stmt.query_map([], |row| {
-            Ok(HnswIndexInfo {
-                index_name: row.get(0)?,
-                table_name: row.get(1)?,
-                metric: row.get(2)?,
-            })
-        })?;
-        rows.collect::<Result<Vec<_>, _>>()?
+        read_descriptors(conn)?
     } else {
         Vec::new()
     };
     let mut live: HashSet<_> = DuckDbHnswBackend::hnsw_index_names(conn)?
         .into_iter()
         .collect();
-    let tables = DuckDbHnswBackend::discover_embedding_tables(conn)?;
+    let mut tables = DuckDbHnswBackend::discover_embedding_tables(conn)?;
+    tables.sort_unstable();
+    let existing: HashSet<_> = tables.iter().map(|(name, _)| name.as_str()).collect();
+    let mut names = conn.prepare(
+        "SELECT lower(index_name) FROM duckdb_indexes()
+         WHERE database_name = current_database() AND schema_name = 'main'",
+    )?;
+    let mut taken: HashSet<String> = names
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
     // DuckDB VSS HNSW builds can be CPU-intensive.  Increase the thread
     // count and disable any internal timeout so large tables don't fail.
     let _ = conn.execute_batch("SET threads = 8");
@@ -246,29 +283,59 @@ pub(super) fn ensure_hnsw_indexes(conn: &Connection, has_vss: bool) -> Result<()
     // compete with a concurrently-running embed thread pool.
     let build_result: Result<(), DbError> = (|| {
         let mut created = false;
+        let mut deferred = Vec::new();
+        let mut indexed_tables = HashSet::new();
         for idx in indexes {
-            validate_metric(&idx.index_name, &idx.metric)?;
-            if !live.contains(&(idx.index_name.clone(), idx.table_name.clone())) {
-                let name = quote_identifier(&idx.index_name);
-                let table = quote_identifier(&idx.table_name);
-                let metric = idx.metric;
-                conn.execute_batch(&format!(
-                    "CREATE INDEX {name} ON {table} USING HNSW (embedding) WITH (metric = '{metric}')"
-                ))?;
-                live.insert((idx.index_name, idx.table_name));
-                created = true;
+            let HnswIndexInfo {
+                index_name,
+                table_name,
+                metric,
+            } = idx;
+            if !existing.contains(table_name.as_str()) {
+                log::warn!(
+                    "Discarding pending HNSW index {:?}: table {:?} is gone",
+                    index_name,
+                    table_name
+                );
+                continue;
             }
+            if let Err(error) = validate_metric(&index_name, &metric) {
+                log::warn!("Leaving HNSW index {index_name:?} pending: {error}");
+                deferred.push(index_name);
+                indexed_tables.insert(table_name);
+                continue;
+            }
+            let name = quote_identifier(&index_name);
+            let key = index_name.to_lowercase();
+            if live.contains(&(index_name.clone(), table_name.clone())) {
+                match DuckDbHnswBackend::extract_hnsw_metric(conn, &index_name, false) {
+                    Ok(actual) if actual == metric => continue,
+                    Ok(_) => (),
+                    Err(error) => {
+                        log::warn!("Cannot verify live HNSW index {name}: {error}");
+                    }
+                }
+                log::warn!("Restoring journaled metric {metric:?} for {name}");
+                conn.execute_batch(&format!("DROP INDEX {name}"))?;
+            } else if taken.contains(&key) {
+                log::warn!("Leaving HNSW index {name} pending: name is in use");
+                deferred.push(index_name);
+                indexed_tables.insert(table_name);
+                continue;
+            }
+            let table = quote_identifier(&table_name);
+            conn.execute_batch(&format!(
+                "CREATE INDEX {name} ON {table} USING HNSW (embedding) \
+                 WITH (metric = '{metric}')"
+            ))?;
+            taken.insert(key);
+            live.insert((index_name, table_name));
+            created = true;
         }
-        let indexed_tables: HashSet<_> = live.into_iter().map(|(_, table)| table).collect();
-        let mut names = conn.prepare(
-            "SELECT lower(index_name) FROM duckdb_indexes()
-             WHERE database_name = current_database() AND schema_name = 'main'",
-        )?;
-        let mut taken: HashSet<String> = names
-            .query_map([], |row| row.get(0))?
-            .collect::<Result<_, _>>()?;
-        for (table, dims) in tables {
-            if !indexed_tables.contains(&table) {
+        indexed_tables.extend(live.into_iter().map(|(_, table)| table));
+        taken.extend(deferred.iter().map(|name| name.to_lowercase()));
+        for (table, dims) in &tables {
+            if !indexed_tables.contains(table) {
                 let base = format!("idx_hnsw_{dims}");
                 let mut name = base.clone();
                 let mut suffix = 0;
@@ -277,7 +344,7 @@ pub(super) fn ensure_hnsw_indexes(conn: &Connection, has_vss: bool) -> Result<()
                     name = format!("{base}_{suffix}");
                 }
                 let name = quote_identifier(&name);
-                let table = quote_identifier(&table);
+                let table = quote_identifier(table);
                 conn.execute_batch(&format!(
                     "CREATE INDEX {name} ON {table} USING HNSW (embedding) WITH (metric = 'cosine')"
                 ))?;
@@ -287,7 +354,12 @@ pub(super) fn ensure_hnsw_indexes(conn: &Connection, has_vss: bool) -> Result<()
         if created || pending {
             conn.execute_batch("CHECKPOINT")?;
         }
-        if pending {
+        if !deferred.is_empty() {
+            let params = vec!["?"; deferred.len()].join(", ");
+            let table = REBUILD_TABLE;
+            let sql = format!("DELETE FROM {table} WHERE index_name NOT IN ({params})");
+            conn.execute(&sql, params_from_iter(&deferred))?;
+        } else if pending {
             conn.execute_batch(&format!("DROP TABLE {REBUILD_TABLE}"))?;
         }
         Ok(())
@@ -350,6 +422,54 @@ mod hnsw_tests {
             after[0].metric, "l2sq",
             "ensure_all_hnsw_indexes must preserve the original non-cosine metric"
         );
+    }
+
+    #[test]
+    fn compaction_recovers_valid_journal_with_live_and_stale_entries() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("journal.db").to_string_lossy().into_owned();
+        let config = super::super::test_support::config(db_path);
+        let mut backend = DuckDbHnswBackend::new(config);
+        backend.open().expect("open");
+        if !backend.has_vss {
+            eprintln!("VSS extension unavailable, skipping");
+            return;
+        }
+        let conn = backend.conn_or_err().expect("conn");
+        for dims in [3, 4] {
+            DuckDbHnswBackend::ensure_embedding_table_dims(conn, dims).expect("table");
+        }
+        conn.execute_batch(
+            "CREATE INDEX idx_hnsw_3 ON embeddings_3 USING HNSW (embedding)
+                 WITH (metric = 'ip');
+             CREATE INDEX idx_hnsw_4 ON embeddings_4 USING HNSW (embedding);
+             CREATE TABLE discarded_by_compaction (id INTEGER)",
+        )
+        .expect("create indexes");
+        backend.drop_all_hnsw_indexes().expect("drop indexes");
+        let conn = backend.conn_or_err().expect("conn");
+        conn.execute_batch(
+            "CREATE INDEX idx_hnsw_3 ON embeddings_3 USING HNSW (embedding);
+             DROP TABLE embeddings_4",
+        )
+        .expect("recreate wrong metric and retire embeddings_4");
+
+        backend.run_compaction().expect("compact pending journal");
+
+        let conn = backend.conn_or_err().expect("conn");
+        let still_original: bool = conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM duckdb_tables()
+             WHERE table_name = 'discarded_by_compaction')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("check compaction did not fall back");
+        assert!(!still_original);
+        let indexes = DuckDbHnswBackend::discover_hnsw_indexes(conn).expect("discover");
+        assert_eq!(indexes.len(), 1);
+        assert_eq!(indexes[0].index_name, "idx_hnsw_3");
+        assert_eq!(indexes[0].metric, "ip");
     }
 
     #[test]

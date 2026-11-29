@@ -3491,6 +3491,123 @@ def test_compaction_rollback_preserves_hnsw_name_and_metric(
     assert _fetch_scalar(db.db_path, "SELECT COUNT(*) FROM embeddings_3") == 1
 
 
+@pytest.mark.parametrize("drop_again", [False, True], ids=["reopen", "drop-again"])
+def test_pending_metric_wins_over_live_replacement(
+    tmp_path: Path, drop_again: bool
+) -> None:
+    path = tmp_path / "overlap.duckdb"
+    db = DuckDBProvider(path, base_directory=tmp_path)
+    db.connect()
+    try:
+        _seed_embedding_dims_3(db)
+        if "idx_hnsw_3" not in _fetch_index_names(path):
+            pytest.skip("DuckDB HNSW indexes are unavailable in this environment")
+        db.execute_query("DROP INDEX idx_hnsw_3")
+        db.execute_query(
+            "CREATE INDEX idx_hnsw_3 ON embeddings_3 USING HNSW (embedding) "
+            "WITH (metric = 'ip')"
+        )
+        db.drop_all_hnsw_indexes()
+        # A same-named index can be live while the journal still exists.
+        db.execute_query(
+            "CREATE INDEX idx_hnsw_3 ON embeddings_3 USING HNSW (embedding) "
+            "WITH (metric = 'cosine')"
+        )
+        if drop_again:
+            db.drop_all_hnsw_indexes()
+            db.ensure_all_hnsw_indexes()
+        else:
+            db.disconnect()
+            db = DuckDBProvider(path, base_directory=tmp_path)
+            db.connect()
+        assert db.get_existing_vector_indexes()[0]["metric"] == "ip"
+    finally:
+        db.disconnect()
+
+
+def test_open_recovers_replayable_indexes_when_journal_has_stale_rows(
+    populated_db: DuckDBProvider, tmp_path: Path
+) -> None:
+    db = populated_db
+    _seed_embedding_dims_3(db)
+    if "idx_hnsw_3" not in _fetch_index_names(db.db_path):
+        pytest.skip("DuckDB HNSW indexes are unavailable in this environment")
+    db.drop_all_hnsw_indexes()
+    db.execute_query("DROP TABLE embeddings_16")
+    db.execute_query(
+        "INSERT INTO chunkhound_hnsw_rebuild VALUES ('unknown', 'embeddings_3', 'bad')"
+    )
+    path = db.db_path
+    db.disconnect()
+    reopened = DuckDBProvider(path, base_directory=tmp_path)
+    reopened.connect()
+    try:
+        assert [i["index_name"] for i in reopened.get_existing_vector_indexes()] == [
+            "idx_hnsw_3"
+        ]
+        assert reopened.get_stats()["embeddings"] == 1
+        remaining = reopened.execute_query(
+            "SELECT index_name FROM chunkhound_hnsw_rebuild"
+        )
+        assert remaining == [{"index_name": "unknown"}]
+    finally:
+        reopened.disconnect()
+
+
+def test_hnsw_metric_discovery_uses_current_catalog(
+    file_backed_db: DuckDBProvider,
+) -> None:
+    db = file_backed_db
+    _seed_embedding_dims_3(db)
+    if "idx_hnsw_3" not in _fetch_index_names(db.db_path):
+        pytest.skip("DuckDB HNSW indexes are unavailable in this environment")
+    catalog = db.execute_query("SELECT current_database() AS name")[0]["name"]
+    db.execute_query("ATTACH ':memory:' AS hnsw_other")
+    try:
+        db.execute_query("USE hnsw_other")
+        db.execute_query("CREATE TABLE embeddings_3 (embedding FLOAT[3])")
+        db.execute_query(
+            "CREATE INDEX idx_hnsw_3 ON embeddings_3 USING HNSW (embedding) "
+            "WITH (metric = 'ip')"
+        )
+        assert db.get_existing_vector_indexes()[0]["metric"] == "ip"
+        db.execute_query(f'USE "{catalog}"')
+        assert db.get_existing_vector_indexes()[0]["metric"] == "cosine"
+    finally:
+        db.execute_query(f'USE "{catalog}"')
+        db.execute_query("DETACH hnsw_other")
+
+
+def test_ensure_hnsw_chooses_free_suffix(file_backed_db: DuckDBProvider) -> None:
+    db = file_backed_db
+    _, chunk_id = _seed_embedding_dims_3(db)
+    if "idx_hnsw_3" not in _fetch_index_names(db.db_path):
+        pytest.skip("DuckDB HNSW indexes are unavailable in this environment")
+    db.execute_query("DROP INDEX idx_hnsw_3")
+    db.execute_query(
+        "CREATE INDEX IDX_HNSW_4 ON embeddings_3 USING HNSW (embedding) "
+        "WITH (metric = 'ip')"
+    )
+    db.execute_query("CREATE INDEX idx_hnsw_4_1 ON files (size)")
+    db.execute_query(_create_embedding_table_sql(4))
+    db.execute_query(
+        "INSERT INTO embeddings_4 (chunk_id, provider, model, embedding) "
+        "VALUES (?, 'test', 'mini', [0.1, 0.2, 0.3, 0.4])",
+        [chunk_id],
+    )
+
+    db.ensure_all_hnsw_indexes()
+
+    indexes = db.get_existing_vector_indexes()
+    by_table = {
+        i["table_name"]: (i["index_name"].lower(), i["metric"]) for i in indexes
+    }
+    assert by_table == {
+        "embeddings_3": ("idx_hnsw_4", "ip"),
+        "embeddings_4": ("idx_hnsw_4_2", "cosine"),
+    }
+
+
 def _fake_metric_pragma(
     db: DuckDBProvider, monkeypatch: pytest.MonkeyPatch, result: str = "error"
 ) -> None:
@@ -3512,7 +3629,9 @@ def _fake_metric_pragma(
     monkeypatch.setattr(
         db,
         "_extract_hnsw_metric",
-        lambda conn, name: extract_metric(MetricConnection(conn), name),
+        lambda conn, name, **kwargs: extract_metric(
+            MetricConnection(conn), name, **kwargs
+        ),
     )
 
 
