@@ -19,7 +19,7 @@ from chunkhound.providers.database.duckdb.schema_constants import (
     _embedding_unique_index_name,
     fallback_embedding_tables,
     has_hnsw_rebuild_journal,
-    is_hnsw_index,
+    hnsw_index_names,
 )
 
 
@@ -134,18 +134,6 @@ class DuckDBEmbeddingRepository:
             [table_name, index_name],
         ).fetchone()
         return result is not None
-
-    def _has_hnsw_index(self, conn: Any, table_name: str) -> bool:
-        """Check index presence without requiring a metric."""
-        rows = conn.execute(
-            "SELECT index_name, sql "
-            "FROM duckdb_indexes() "
-            f"WHERE {_embedding_indexes_where_clause()} "
-            "AND table_name = ? "
-            "ORDER BY index_name",
-            [table_name],
-        ).fetchall()
-        return any(is_hnsw_index(name, sql) for name, sql in rows)
 
     def _get_fallback_duplicate_row_ids(self, conn: Any, table_name: str) -> list[int]:
         """Return duplicate row ids that block the unique upsert contract."""
@@ -445,9 +433,8 @@ class DuckDBEmbeddingRepository:
                 self._provider_instance, "get_existing_vector_indexes"
             ):
                 try:
-                    dropped_indexes = self._provider_instance.get_existing_vector_indexes(
-                        table_name
-                    )
+                    get_indexes = self._provider_instance.get_existing_vector_indexes
+                    dropped_indexes = get_indexes(table_name)
                 except DatabaseError as error:
                     if error.operation != "read HNSW metric":
                         raise
@@ -542,7 +529,7 @@ class DuckDBEmbeddingRepository:
                     self._provider_instance, "get_existing_vector_indexes"
                 ):
                     dims = first_embedding["dims"]
-                    if not self._has_hnsw_index(
+                    if not hnsw_index_names(
                         conn, table_name
                     ) and not has_hnsw_rebuild_journal(conn):
                         logger.warning(

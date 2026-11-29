@@ -114,11 +114,13 @@ fn name_encoded_metric(name: &str) -> Option<&str> {
     let (identity, dims) = prefix.rsplit_once('_')?;
     let identifier = |value: &str| {
         value.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-            && value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
     };
-    let builder_name = identity.match_indices('_').any(|(offset, _)| {
-        identifier(&identity[..offset]) && identifier(&identity[offset + 1..])
-    });
+    let builder_name = identity
+        .match_indices('_')
+        .any(|(offset, _)| identifier(&identity[..offset]) && identifier(&identity[offset + 1..]));
     (builder_name
         && !dims.is_empty()
         && dims.bytes().all(|b| b.is_ascii_digit())
@@ -155,7 +157,8 @@ fn save_descriptors(conn: &Connection, indexes: &[HnswIndexInfo]) -> Result<(), 
 }
 
 pub(super) fn stage_rebuild_journal(
-    conn: &Connection, indexes: &[HnswIndexInfo],
+    conn: &Connection,
+    indexes: &[HnswIndexInfo],
 ) -> Result<(), DbError> {
     if journal_exists(conn, "src")? {
         conn.execute_batch(CREATE_REBUILD_TABLE)?;
@@ -184,7 +187,9 @@ pub(super) fn drop_all_hnsw_indexes(backend: &mut DuckDbHnswBackend) -> Result<(
     for idx in &indexes {
         #[cfg(test)]
         if fail_at == Some(idx.index_name.as_str()) {
-            return Err(DbError::Other("simulated mid-loop HNSW drop failure".into()));
+            return Err(DbError::Other(
+                "simulated mid-loop HNSW drop failure".into(),
+            ));
         }
         tx.execute(
             &format!("DROP INDEX {}", quote_identifier(&idx.index_name)),
@@ -255,11 +260,26 @@ pub(super) fn ensure_hnsw_indexes(conn: &Connection, has_vss: bool) -> Result<()
             }
         }
         let indexed_tables: HashSet<_> = live.into_iter().map(|(_, table)| table).collect();
+        let mut names = conn.prepare(
+            "SELECT lower(index_name) FROM duckdb_indexes()
+             WHERE database_name = current_database() AND schema_name = 'main'",
+        )?;
+        let mut taken: HashSet<String> = names
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
         for (table, dims) in tables {
             if !indexed_tables.contains(&table) {
+                let base = format!("idx_hnsw_{dims}");
+                let mut name = base.clone();
+                let mut suffix = 0;
+                while !taken.insert(name.clone()) {
+                    suffix += 1;
+                    name = format!("{base}_{suffix}");
+                }
+                let name = quote_identifier(&name);
                 let table = quote_identifier(&table);
                 conn.execute_batch(&format!(
-                    "CREATE INDEX idx_hnsw_{dims} ON {table} USING HNSW (embedding) WITH (metric = 'cosine')"
+                    "CREATE INDEX {name} ON {table} USING HNSW (embedding) WITH (metric = 'cosine')"
                 ))?;
                 created = true;
             }
@@ -330,6 +350,44 @@ mod hnsw_tests {
             after[0].metric, "l2sq",
             "ensure_all_hnsw_indexes must preserve the original non-cosine metric"
         );
+    }
+
+    #[test]
+    fn open_preserves_custom_index_when_default_name_is_taken() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp
+            .path()
+            .join("collision.db")
+            .to_string_lossy()
+            .into_owned();
+        let config = || super::super::test_support::config(db_path.clone());
+        let mut backend = DuckDbHnswBackend::new(config());
+        backend.open().expect("open");
+        if !backend.has_vss {
+            eprintln!("VSS extension unavailable, skipping");
+            return;
+        }
+        let conn = backend.conn_or_err().expect("conn");
+        DuckDbHnswBackend::ensure_embedding_table_dims(conn, 3).expect("create embeddings_3");
+        DuckDbHnswBackend::ensure_embedding_table_dims(conn, 4).expect("create embeddings_4");
+        conn.execute_batch(
+            "CREATE INDEX IDX_HNSW_4 ON embeddings_3 USING HNSW (embedding) WITH (metric = 'ip')",
+        )
+        .expect("create custom index");
+        backend.close().expect("close");
+
+        let mut backend = DuckDbHnswBackend::new(config());
+        backend.open().expect("reopen with colliding default name");
+        let indexes =
+            DuckDbHnswBackend::discover_hnsw_indexes(backend.conn_or_err().expect("conn"))
+                .expect("discover indexes");
+        assert_eq!(indexes.len(), 2);
+        assert!(indexes.iter().any(|idx| {
+            idx.table_name == "embeddings_3" && idx.index_name == "IDX_HNSW_4" && idx.metric == "ip"
+        }));
+        assert!(indexes
+            .iter()
+            .any(|idx| { idx.table_name == "embeddings_4" && idx.metric == "cosine" }));
     }
 
     #[test]

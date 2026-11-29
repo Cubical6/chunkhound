@@ -1329,11 +1329,14 @@ class TestHNSWCatalogAwareContracts:
 
             if reopen:
                 db.disconnect()
-                db = DuckDBProvider(tmp_path / "custom_drop.duckdb", base_directory=tmp_path)
+                db = DuckDBProvider(
+                    tmp_path / "custom_drop.duckdb", base_directory=tmp_path
+                )
                 db.connect()
             else:
                 db.ensure_all_hnsw_indexes()
-            assert [(i["index_name"], i["metric"]) for i in db.get_existing_vector_indexes()] == [
+            indexes = db.get_existing_vector_indexes()
+            assert [(i["index_name"], i["metric"]) for i in indexes] == [
                 ("alt_live_idx", "ip")
             ]
             assert _fetch_scalar(db.db_path, "SELECT COUNT(*) FROM embeddings_3") == 1
@@ -3463,7 +3466,7 @@ def test_compaction_rollback_preserves_hnsw_name_and_metric(
         f"CREATE INDEX {index_name} ON embeddings_16 USING HNSW (embedding) "
         "WITH (metric = 'ip')"
     )
-    # As on success, rollback indexes populated tables that had no HNSW.
+    # Unlike successful compaction, rollback must leave this table unindexed.
     _seed_embedding_dims_3_without_indexes(db)
 
     original_create = db._create_connection
@@ -3484,10 +3487,8 @@ def test_compaction_rollback_preserves_hnsw_name_and_metric(
             db.compact_database()
 
     indexes = db.get_existing_vector_indexes()
-    assert {i["index_name"]: i["metric"] for i in indexes} == {
-        index_name: "ip",
-        "idx_hnsw_3": "cosine",
-    }
+    assert {i["index_name"]: i["metric"] for i in indexes} == {index_name: "ip"}
+    assert _fetch_scalar(db.db_path, "SELECT COUNT(*) FROM embeddings_3") == 1
 
 
 def _fake_metric_pragma(
@@ -3509,7 +3510,9 @@ def _fake_metric_pragma(
             return SimpleNamespace(fetchone=lambda: row)
 
     monkeypatch.setattr(
-        db, "_extract_hnsw_metric", lambda conn, name: extract_metric(MetricConnection(conn), name)
+        db,
+        "_extract_hnsw_metric",
+        lambda conn, name: extract_metric(MetricConnection(conn), name),
     )
 
 
@@ -3517,28 +3520,83 @@ def test_file_delete_rollback_restores_rows_without_metric_pragma(
     file_backed_db: DuckDBProvider, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     db = file_backed_db
-    file_id, chunk_id = _seed_embedding_dims_3(db)
-    original_indexes = db.get_existing_vector_indexes()
-    if not original_indexes:
+    _, chunk_id = _seed_embedding_dims_3(db)
+    if "idx_hnsw_3" not in _fetch_index_names(db.db_path):
         pytest.skip("DuckDB HNSW indexes are unavailable in this environment")
-    snapshot = db._execute_in_db_thread_sync("snapshot_file_delete_targets", [file_id])
-
-    # Reproduce the rollback entry state: data deletion committed and an
-    # index already back (a later rebuild/checkpoint can still fail).
     db.execute_query("DROP INDEX idx_hnsw_3")
-    db.execute_query("DELETE FROM embeddings_3 WHERE chunk_id = ?", [chunk_id])
-    db.execute_query("DELETE FROM chunks WHERE id = ?", [chunk_id])
-    db.execute_query("DELETE FROM files WHERE id = ?", [file_id])
-    db.execute_query("CREATE INDEX idx_hnsw_3 ON embeddings_3 USING HNSW (embedding)")
+    db.execute_query(
+        "CREATE INDEX idx_hnsw_3 ON embeddings_3 USING HNSW (embedding) "
+        "WITH (metric = 'ip')"
+    )
+    original_indexes = db.get_existing_vector_indexes()
+    recreate = db._executor_recreate_vector_index_from_info
 
     with monkeypatch.context() as fault:
-        _fake_metric_pragma(db, fault)
-        db._execute_in_db_thread_sync("restore_file_delete_targets", snapshot, original_indexes)
+
+        def fail_after_create(conn: Any, state: dict, index_info: dict) -> None:
+            # Fail after a real index rebuild, while rollback still has to
+            # deal with a live index whose metric can no longer be queried.
+            recreate(conn, state, index_info)
+            fault.setattr(db, "_executor_recreate_vector_index_from_info", recreate)
+            _fake_metric_pragma(db, fault)
+            raise duckdb.IOException("index rebuild interrupted after CREATE")
+
+        fault.setattr(
+            db, "_executor_recreate_vector_index_from_info", fail_after_create
+        )
+        with pytest.raises(duckdb.IOException, match="rebuild interrupted"):
+            db.delete_files_batch(["dims3.py"])
 
     assert db.get_file_by_path("dims3.py") is not None
-    assert _fetch_scalar(db.db_path, f"SELECT id FROM chunks WHERE id = {chunk_id}") == chunk_id
+    assert db.execute_query("SELECT id FROM chunks WHERE id = ?", [chunk_id])
     assert _fetch_scalar(db.db_path, "SELECT COUNT(*) FROM embeddings_3") == 1
     assert db.get_existing_vector_indexes() == original_indexes
+    # A later delete can journal the same index again after successful rollback.
+    assert db.delete_files_batch(["dims3.py"]) == 1
+
+
+@pytest.mark.parametrize("operation", ["delete_chunks", "delete_files"])
+def test_interrupted_delete_rebuild_recovers_exact_index_on_reopen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    db_path = tmp_path / "interrupted_delete.duckdb"
+    db = DuckDBProvider(db_path, base_directory=tmp_path)
+    db.connect()
+    try:
+        _, chunk_id = _seed_embedding_dims_3(db)
+        _seed_embedding_dims_3(db, "survivor.py")
+        if "idx_hnsw_3" not in _fetch_index_names(db_path):
+            pytest.skip("DuckDB HNSW indexes are unavailable in this environment")
+        db.execute_query("DROP INDEX idx_hnsw_3")
+        db.execute_query(
+            "CREATE INDEX custom_ip ON embeddings_3 USING HNSW (embedding) "
+            "WITH (metric = 'ip')"
+        )
+        original_indexes = db.get_existing_vector_indexes()
+
+        def unavailable(*args: Any) -> None:
+            raise duckdb.IOException("cannot rebuild index until reopen")
+
+        with monkeypatch.context() as fault:
+            fault.setattr(db, "_executor_recreate_vector_index_from_info", unavailable)
+            error = RuntimeError if operation == "delete_files" else duckdb.IOException
+            with pytest.raises(error, match="cannot rebuild index until reopen"):
+                if operation == "delete_files":
+                    db.delete_files_batch(["dims3.py"])
+                else:
+                    db.delete_chunks_batch([chunk_id])
+        assert db.get_existing_vector_indexes() == []
+    finally:
+        db.disconnect()
+
+    reopened = DuckDBProvider(db_path, base_directory=tmp_path)
+    reopened.connect()
+    try:
+        assert reopened.get_existing_vector_indexes() == original_indexes
+        expected = 2 if operation == "delete_files" else 1
+        assert _fetch_scalar(db_path, "SELECT COUNT(*) FROM embeddings_3") == expected
+    finally:
+        reopened.disconnect()
 
 
 def test_large_repository_embedding_batch_keeps_index_when_metric_pragma_fails(
@@ -3550,7 +3608,8 @@ def test_large_repository_embedding_batch_keeps_index_when_metric_pragma_fails(
         pytest.skip("DuckDB HNSW indexes are unavailable in this environment")
     db.execute_query("DROP INDEX idx_hnsw_3")
     db.execute_query(
-        "CREATE INDEX custom_ip ON embeddings_3 USING HNSW (embedding) WITH (metric = 'ip')"
+        "CREATE INDEX custom_ip ON embeddings_3 USING HNSW (embedding) "
+        "WITH (metric = 'ip')"
     )
     payload = [
         {"chunk_id": chunk_id, "provider": "test", "model": f"batch-{i}",
@@ -3563,15 +3622,14 @@ def test_large_repository_embedding_batch_keeps_index_when_metric_pragma_fails(
         assert db._embedding_repository.insert_embeddings_batch(payload) == len(payload)
 
     assert _fetch_scalar(db.db_path, "SELECT COUNT(*) FROM embeddings_3") == 101
-    assert [(i["index_name"], i["metric"]) for i in db.get_existing_vector_indexes()] == [
-        ("custom_ip", "ip")
-    ]
+    indexes = db.get_existing_vector_indexes()
+    assert [(i["index_name"], i["metric"]) for i in indexes] == [("custom_ip", "ip")]
 
 
 @pytest.mark.parametrize("metric", ["l2sq", "ip"])
 @pytest.mark.parametrize("custom_name", [True, False], ids=["encoded", "standard"])
 @pytest.mark.parametrize("pragma_failure", ["error", "no_row", "unsupported"])
-@pytest.mark.parametrize("operation", ["delete", "compact"])
+@pytest.mark.parametrize("operation", ["delete_chunks", "delete_files", "compact"])
 def test_unreadable_non_cosine_metric_never_silently_changes_on_rebuild(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -3602,30 +3660,31 @@ def test_unreadable_non_cosine_metric_never_silently_changes_on_rebuild(
         can_rebuild = custom_name and pragma_failure != "unsupported"
         with monkeypatch.context() as patch:
             _fake_metric_pragma(db, patch, pragma_failure)
-            if can_rebuild:
-                if operation == "compact":
-                    db.compact_database()
-                else:
-                    db.delete_chunks_batch([chunk_id])
+            if operation == "delete_chunks":
+                db.delete_chunks_batch([chunk_id])
+            elif operation == "delete_files":
+                assert db.delete_files_batch(["dims3.py"]) == 1
+            elif can_rebuild:
+                db.compact_database()
             else:
                 cause = {
                     "error": "pragma unavailable",
                     "no_row": "no row",
                     "unsupported": "Unsupported HNSW metric",
                 }[pragma_failure]
-                with pytest.raises(DatabaseError, match=f"{index_name}.*{cause}"):
-                    if operation == "compact":
-                        db.compact_database()
-                    else:
-                        db.delete_chunks_batch([chunk_id])
+                with pytest.raises(
+                    DatabaseError, match=f"{index_name}.*{cause}"
+                ) as exc:
+                    db.compact_database()
+                assert exc.value.operation == "read HNSW metric"
 
         indexes = db.get_existing_vector_indexes()
         assert [(i["index_name"], i["metric"]) for i in indexes] == [
             (index_name, metric)
         ]
-        expected_chunks = 1 if can_rebuild and operation == "delete" else 2
-        assert (
-            _fetch_scalar(db.db_path, "SELECT COUNT(*) FROM chunks") == expected_chunks
-        )
+        expected = 2 if operation == "compact" else 1
+        assert _fetch_scalar(db.db_path, "SELECT COUNT(*) FROM chunks") == expected
+        embedding_count = _fetch_scalar(db.db_path, "SELECT COUNT(*) FROM embeddings_3")
+        assert embedding_count == expected
     finally:
         db.disconnect()

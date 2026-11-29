@@ -105,7 +105,7 @@ from chunkhound.providers.database.duckdb.schema_constants import (
     HNSW_REBUILD_COLUMNS,
     HNSW_REBUILD_TABLE,
     has_hnsw_rebuild_journal,
-    is_hnsw_index,
+    hnsw_index_names,
 )
 
 
@@ -1291,7 +1291,8 @@ class DuckDBProvider(SerialDatabaseProvider):
                 )
                 tgt_conn.execute(
                     f"INSERT INTO {HNSW_REBUILD_TABLE} "
-                    f"SELECT index_name, table_name, metric FROM src.{HNSW_REBUILD_TABLE}"
+                    "SELECT index_name, table_name, metric "
+                    f"FROM src.{HNSW_REBUILD_TABLE}"
                 )
 
             tgt_conn.execute(
@@ -1386,7 +1387,16 @@ class DuckDBProvider(SerialDatabaseProvider):
             staged_conn.execute("LOAD vss")
             staged_conn.execute("SET hnsw_enable_experimental_persistence = true")
             self._executor_create_indexes(staged_conn, state)
-            self._compact_restore_hnsw(staged_conn, state, original_indexes)
+            if original_indexes:
+                self._executor_recreate_hnsw_indexes(
+                    staged_conn, state, original_indexes
+                )
+                pending_tables = {
+                    table for _, table, _ in self._executor_pending_hnsw_rebuild(
+                        staged_conn
+                    )
+                }
+                self._executor_create_missing_hnsw_indexes(staged_conn, pending_tables)
             staged_conn.execute("CHECKPOINT")
         finally:
             staged_conn.close()
@@ -1417,17 +1427,6 @@ class DuckDBProvider(SerialDatabaseProvider):
         )
         backup_path.unlink(missing_ok=True)
         return compacted_size
-
-    def _compact_restore_hnsw(
-        self, conn: Any, state: dict[str, Any], original_indexes: list[dict[str, Any]]
-    ) -> None:
-        if not original_indexes:
-            # No HNSW before compaction, including during bulk indexing.
-            return
-        for index_info in original_indexes:
-            self._executor_recreate_vector_index_from_info(conn, state, index_info)
-        pending_tables = {row[1] for row in self._executor_pending_hnsw_rebuild(conn)}
-        self._executor_create_missing_hnsw_indexes(conn, pending_tables)
 
     def _close_live_compaction_connections(self) -> None:
         """Close any live handles before filesystem-level restore/swap work."""
@@ -1475,7 +1474,7 @@ class DuckDBProvider(SerialDatabaseProvider):
         self._connection_manager.connection = (
             self._create_connection_manager_connection()
         )
-        self._compact_restore_hnsw(restored_conn, state, original_indexes)
+        self._executor_recreate_hnsw_indexes(restored_conn, state, original_indexes)
         restored_conn.execute("CHECKPOINT")
 
     def _executor_compact_database(self, conn: Any, state: dict[str, Any]) -> int:
@@ -2141,7 +2140,9 @@ class DuckDBProvider(SerialDatabaseProvider):
                 except ValueError as error:
                     raise DatabaseError(
                         operation="read HNSW metric",
-                        reason=f"Cannot determine metric for index {index_name!r}: {error}",
+                        reason=(
+                            f"Cannot determine metric for index {index_name!r}: {error}"
+                        ),
                     ) from error
             cause = RuntimeError("pragma_hnsw_index_info() returned no row")
 
@@ -2188,7 +2189,9 @@ class DuckDBProvider(SerialDatabaseProvider):
         self, table_name: str | None = None
     ) -> list[dict[str, Any]]:
         """Get HNSW descriptors, optionally scoped to one embedding table."""
-        return self._execute_in_db_thread_sync("get_existing_vector_indexes", table_name)
+        return self._execute_in_db_thread_sync(
+            "get_existing_vector_indexes", table_name
+        )
 
     def drop_all_hnsw_indexes(self) -> None:
         """Save and drop live HNSW indexes before bulk indexing."""
@@ -2206,27 +2209,12 @@ class DuckDBProvider(SerialDatabaseProvider):
         """Rebuild indexes on the serial DB executor without the sync timeout."""
         await self._execute_in_db_thread("ensure_all_hnsw_indexes")
 
-    def _executor_hnsw_index_names(
-        self, conn: Any, table_name: str | None = None
-    ) -> list[tuple[str, str]]:
-        """Read (index name, table name) pairs without consulting VSS metrics."""
-        results = conn.execute(
-            "SELECT index_name, table_name, sql FROM duckdb_indexes() "
-            f"WHERE {_embedding_indexes_where_clause()} "
-            "AND database_name = current_database() "
-            + ("AND table_name = ?" if table_name is not None else ""),
-            [table_name] if table_name is not None else [],
-        ).fetchall()
-        return [
-            (name, table) for name, table, sql in results if is_hnsw_index(name, sql)
-        ]
-
     def _executor_get_existing_vector_indexes(
         self, conn: Any, state: dict[str, Any], table_name: str | None = None
     ) -> list[dict[str, Any]]:
         """Read complete descriptors before an operation that needs to rebuild."""
         indexes = []
-        for name, table in self._executor_hnsw_index_names(conn, table_name):
+        for name, table in hnsw_index_names(conn, table_name):
             provider: str | None = None
             model: str | None = None
             if name.startswith("hnsw_"):
@@ -2253,47 +2241,91 @@ class DuckDBProvider(SerialDatabaseProvider):
 
     def _executor_hnsw_index_exists(self, conn: Any, table_name: str) -> bool:
         """Check for any live HNSW index without reading a metric."""
-        return bool(self._executor_hnsw_index_names(conn, table_name))
+        return bool(hnsw_index_names(conn, table_name))
 
     def _executor_drop_all_hnsw_indexes(self, conn: Any, state: dict[str, Any]) -> None:
         """Journal exact descriptors and drop indexes in the same transaction."""
         if state.get("transaction_active", False):
-            raise DuckDBTransactionConflictError("Cannot drop HNSW indexes in a transaction")
+            raise DuckDBTransactionConflictError(
+                "Cannot drop HNSW indexes in a transaction"
+            )
         indexes = self._executor_get_existing_vector_indexes(conn, state)
+        if indexes:
+            self._executor_drop_hnsw_indexes_durably(conn, state, indexes)
+            conn.execute("CHECKPOINT")
+            logger.info(f"Dropped {len(indexes)} HNSW index(es) before bulk indexing")
+
+    def _executor_drop_hnsw_indexes_durably(
+        self, conn: Any, state: dict[str, Any], indexes: list[dict[str, Any]]
+    ) -> None:
+        """Journal and drop atomically, joining the mutation transaction if any."""
         if not indexes:
             return
-
-        self._executor_begin_transaction(conn, state)
+        owns_transaction = not state.get("transaction_active", False)
+        if owns_transaction:
+            self._executor_begin_transaction(conn, state)
         try:
             conn.execute(
-                f"CREATE TABLE IF NOT EXISTS {HNSW_REBUILD_TABLE} ({HNSW_REBUILD_COLUMNS})"
+                f"CREATE TABLE IF NOT EXISTS {HNSW_REBUILD_TABLE} "
+                f"({HNSW_REBUILD_COLUMNS})"
             )
             conn.executemany(
                 f"INSERT INTO {HNSW_REBUILD_TABLE} VALUES (?, ?, ?)",
-                [(idx["index_name"], idx["table_name"], idx["metric"]) for idx in indexes],
+                [(i["index_name"], i["table_name"], i["metric"]) for i in indexes],
             )
             for idx in indexes:
                 self._executor_drop_vector_index_by_name(conn, idx["index_name"])
-            self._executor_commit_transaction(conn, state, False)
+            if owns_transaction:
+                self._executor_commit_transaction(conn, state, False)
         except Exception:
-            self._executor_rollback_transaction(conn, state)
+            if owns_transaction:
+                self._executor_rollback_transaction(conn, state)
             raise
+
+    def _executor_recreate_hnsw_indexes(
+        self, conn: Any, state: dict[str, Any], indexes: list[dict[str, Any]]
+    ) -> None:
+        for index_info in indexes:
+            self._executor_recreate_vector_index_from_info(conn, state, index_info)
+
+    def _executor_finish_guarded_hnsw_rebuild(
+        self, conn: Any, indexes: list[dict[str, Any]]
+    ) -> None:
+        # Persist the rebuilt indexes before forgetting their descriptors.
         conn.execute("CHECKPOINT")
-        logger.info(f"Dropped {len(indexes)} HNSW index(es) before bulk indexing")
+        if not indexes:
+            return
+        names = [index["index_name"] for index in indexes]
+        if conn.execute(
+            f"SELECT 1 FROM {HNSW_REBUILD_TABLE} "
+            "WHERE index_name NOT IN (SELECT unnest(?::VARCHAR[])) LIMIT 1",
+            [names],
+        ).fetchone():
+            # Leave descriptors from other rebuilds, such as the bulk bookend.
+            conn.execute(
+                f"DELETE FROM {HNSW_REBUILD_TABLE} "
+                "WHERE index_name IN (SELECT unnest(?::VARCHAR[]))",
+                [names],
+            )
+        else:
+            conn.execute(f"DROP TABLE {HNSW_REBUILD_TABLE}")
 
     def _executor_pending_hnsw_rebuild(self, conn: Any) -> list[tuple[str, str, str]]:
         if not has_hnsw_rebuild_journal(conn):
             return []
-        return conn.execute(
+        rows: list[tuple[str, str, str]] = conn.execute(
             f"SELECT index_name, table_name, metric FROM {HNSW_REBUILD_TABLE}"
         ).fetchall()
+        return rows
 
     def _executor_ensure_all_hnsw_indexes(
         self, conn: Any, state: dict[str, Any]
     ) -> None:
         """Replay durable bulk drops, then index any remaining populated tables."""
         if state.get("transaction_active", False):
-            raise DuckDBTransactionConflictError("Cannot rebuild HNSW indexes in a transaction")
+            raise DuckDBTransactionConflictError(
+                "Cannot rebuild HNSW indexes in a transaction"
+            )
         pending = self._executor_pending_hnsw_rebuild(conn)
         for name, table, metric in pending:
             self._executor_recreate_vector_index_from_info(
@@ -2310,7 +2342,8 @@ class DuckDBProvider(SerialDatabaseProvider):
     def _executor_create_missing_hnsw_indexes(
         self, conn: Any, excluded_tables: set[str] | None = None
     ) -> int:
-        indexed = {table for _, table in self._executor_hnsw_index_names(conn)}
+        indexed = {table for _, table in hnsw_index_names(conn)}
+        indexed.update(excluded_tables or ())
         tables = conn.execute(
             "SELECT table_name FROM information_schema.tables "
             f"WHERE {_embedding_tables_where_clause()} "
@@ -2318,7 +2351,7 @@ class DuckDBProvider(SerialDatabaseProvider):
         ).fetchall()
         created = 0
         for (table_name,) in tables:
-            if table_name in indexed or (excluded_tables and table_name in excluded_tables):
+            if table_name in indexed:
                 continue
             quoted_table = self._quote_duckdb_identifier(table_name)
             if not conn.execute(f"SELECT 1 FROM {quoted_table} LIMIT 1").fetchone():
@@ -2342,7 +2375,7 @@ class DuckDBProvider(SerialDatabaseProvider):
         table_name = str(index_info["table_name"])
         index_name = str(index_info["index_name"])
         metric = self._normalize_hnsw_metric(str(index_info["metric"]))
-        if (index_name, table_name) in self._executor_hnsw_index_names(conn, table_name):
+        if (index_name, table_name) in hnsw_index_names(conn, table_name):
             # Already present on the untouched backup or from an earlier replay.
             return
 
@@ -2580,7 +2613,7 @@ class DuckDBProvider(SerialDatabaseProvider):
     ) -> None:
         """Restore file delete targets and HNSW indexes after a failed mutation."""
         original_names = {info["index_name"] for info in original_indexes}
-        for name, _ in self._executor_hnsw_index_names(conn):
+        for name, _ in hnsw_index_names(conn):
             if name in original_names:
                 self._executor_drop_vector_index_by_name(conn, name)
 
@@ -2592,11 +2625,7 @@ class DuckDBProvider(SerialDatabaseProvider):
         for table_name, rows in snapshot["embedding_rows_by_table"].items():
             self._executor_insert_row_dicts(conn, table_name, rows)
 
-        for index_info in original_indexes:
-            self._executor_recreate_vector_index_from_info(conn, state, index_info)
-
-        if not state.get("transaction_active", False):
-            conn.execute("CHECKPOINT")
+        self._executor_recreate_hnsw_indexes(conn, state, original_indexes)
 
     def _executor_run_hnsw_guarded_mutation(
         self,
@@ -2615,8 +2644,16 @@ class DuckDBProvider(SerialDatabaseProvider):
                 f"{mutation_label} cannot run while another DuckDB transaction is active"
             )
 
-        existing_indexes = self._executor_get_existing_vector_indexes(conn, state)
-        indexes_recreated = False
+        try:
+            existing_indexes = self._executor_get_existing_vector_indexes(conn, state)
+        except DatabaseError as error:
+            if error.operation != "read HNSW metric":
+                raise
+            logger.warning(f"{mutation_label}: keeping HNSW indexes in place: {error}")
+            existing_indexes = []
+
+        dropped_indexes: list[dict[str, Any]] = []
+        mutation_started = False
 
         try:
             if transactional:
@@ -2628,11 +2665,12 @@ class DuckDBProvider(SerialDatabaseProvider):
                 logger.info(
                     f"Dropping {len(existing_indexes)} HNSW indexes for {mutation_label}"
                 )
-                for index_info in existing_indexes:
-                    self._executor_drop_vector_index_by_name(
-                        conn, index_info["index_name"]
-                    )
+                self._executor_drop_hnsw_indexes_durably(conn, state, existing_indexes)
+                dropped_indexes = existing_indexes
+                if not transactional:
+                    conn.execute("CHECKPOINT")
 
+            mutation_started = True
             result = mutation_func()
 
             # Commit data changes before recreating HNSW indexes. DuckDB VSS HNSW indexes
@@ -2645,14 +2683,9 @@ class DuckDBProvider(SerialDatabaseProvider):
                 logger.info(
                     f"Recreating {len(existing_indexes)} HNSW indexes after {mutation_label}"
                 )
-                for index_info in existing_indexes:
-                    self._executor_recreate_vector_index_from_info(
-                        conn, state, index_info
-                    )
-                indexes_recreated = True
+                self._executor_recreate_hnsw_indexes(conn, state, dropped_indexes)
 
-            if not state.get("transaction_active", False):
-                conn.execute("CHECKPOINT")
+            self._executor_finish_guarded_hnsw_rebuild(conn, dropped_indexes)
             logger.info(f"{mutation_label} completed successfully with HNSW safety")
             return result
         except Exception as e:
@@ -2666,9 +2699,10 @@ class DuckDBProvider(SerialDatabaseProvider):
                     raise RuntimeError(
                         f"{mutation_label} failed: {e}; rollback failed: {rollback_error}"
                     ) from rollback_error
-            elif rollback_func is not None:
+            elif rollback_func is not None and mutation_started:
                 try:
-                    rollback_func(existing_indexes)
+                    rollback_func(dropped_indexes)
+                    self._executor_finish_guarded_hnsw_rebuild(conn, dropped_indexes)
                 except Exception as rollback_error:
                     logger.error(
                         f"Failed to restore {mutation_label}: {rollback_error}"
@@ -2676,21 +2710,15 @@ class DuckDBProvider(SerialDatabaseProvider):
                     raise RuntimeError(
                         f"{mutation_label} failed: {e}; rollback failed: {rollback_error}"
                     ) from rollback_error
-            elif existing_indexes and not indexes_recreated:
-                logger.info(
-                    f"Attempting best-effort HNSW index restore after {mutation_label} failure"
-                )
-                for index_info in existing_indexes:
-                    try:
-                        self._executor_recreate_vector_index_from_info(
-                            conn, state, index_info
-                        )
-                    except Exception as recreate_error:
-                        logger.error(
-                            "Failed to restore HNSW index "
-                            f"{index_info['index_name']} after {mutation_label}: "
-                            f"{recreate_error}"
-                        )
+            elif dropped_indexes:
+                try:
+                    self._executor_recreate_hnsw_indexes(conn, state, dropped_indexes)
+                    self._executor_finish_guarded_hnsw_rebuild(conn, dropped_indexes)
+                except Exception as recreate_error:
+                    logger.error(
+                        f"HNSW restore after {mutation_label} failed; "
+                        f"descriptors remain in the journal: {recreate_error}"
+                    )
 
             logger.error(f"{mutation_label} failed: {e}")
             raise

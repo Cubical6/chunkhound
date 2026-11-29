@@ -17,19 +17,23 @@ _SCHEMA_VERSION_TABLE_COLUMNS: str = """\
     description TEXT
 """
 
-# Canonical statically-named tables that compaction must preserve.
-# Embedding tables (embeddings_<dims>) are discovered dynamically from
-# information_schema and are NOT included here.  When adding a new
-# statically-named canonical table, add it here AND update
-# _compact_copy_data in duckdb_provider.py to CREATE + INSERT it.
-# Optional, present only during a bulk HNSW rebuild. Keep this on-disk
-# contract in sync with src/db/duckdb_backend/hnsw.rs.
+# Optional journal for in-progress HNSW rebuilds. Keep this on-disk format
+# in sync with src/db/duckdb_backend/hnsw.rs.
 HNSW_REBUILD_TABLE = "chunkhound_hnsw_rebuild"
 HNSW_REBUILD_COLUMNS = (
-    "index_name VARCHAR PRIMARY KEY, table_name VARCHAR NOT NULL, metric VARCHAR NOT NULL"
+    "index_name VARCHAR PRIMARY KEY, "
+    "table_name VARCHAR NOT NULL, metric VARCHAR NOT NULL"
 )
+
+# Canonical statically-named tables that compaction must preserve.
+# Embedding tables (embeddings_<dims>) are discovered dynamically from
+# information_schema and are NOT included here. When adding a new
+# statically-named canonical table, also update _compact_copy_data to copy it.
 CANONICAL_TABLE_NAMES: set[str] = {
-    "schema_version", "files", "chunks", HNSW_REBUILD_TABLE
+    "schema_version",
+    "files",
+    "chunks",
+    HNSW_REBUILD_TABLE,
 }
 
 
@@ -141,6 +145,20 @@ def is_hnsw_index(index_name: str, create_sql: str | None) -> bool:
     if create_sql and "USING HNSW" in create_sql.upper():
         return True
     return index_name.startswith("hnsw_") or index_name.startswith("idx_hnsw_")
+
+
+def hnsw_index_names(
+    conn: Any, table_name: str | None = None
+) -> list[tuple[str, str]]:
+    """Read (index name, table name) pairs without consulting VSS metrics."""
+    results = conn.execute(
+        "SELECT index_name, table_name, sql FROM duckdb_indexes() "
+        f"WHERE {_embedding_indexes_where_clause()} "
+        "AND database_name = current_database() "
+        + ("AND table_name = ?" if table_name is not None else ""),
+        [table_name] if table_name is not None else [],
+    ).fetchall()
+    return [(name, table) for name, table, sql in results if is_hnsw_index(name, sql)]
 
 
 def fallback_embedding_tables(connection: Any) -> list[str]:
