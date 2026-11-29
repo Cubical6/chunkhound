@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use duckdb::Connection;
 
+use super::hnsw::{ensure_hnsw_indexes, stage_rebuild_journal, HnswIndexInfo};
 use super::DuckDbHnswBackend;
 use crate::db::DbBackend;
 use crate::error::DbError;
@@ -25,11 +26,10 @@ impl DuckDbHnswBackend {
     /// filesystem I/O overhead of EXPORT/IMPORT via Parquet.
     ///
     /// Phase 1: CHECKPOINT + close live connection.
-    /// Phase 2: ATTACH old DB as 'src', CREATE tables + sequences, INSERT
-    ///          SELECT data, DETACH, CHECKPOINT.
-    /// Phase 3: Atomic rename of compacted DB to active path, cleanup,
-    ///          reopen (which also ensures HNSW indexes).
-    fn run_attach_copy_compaction(&mut self) -> Result<(), DbError> {
+    /// Phase 2: ATTACH old DB as 'src', copy data and HNSW descriptors,
+    ///          DETACH, rebuild indexes, CHECKPOINT.
+    /// Phase 3: Atomic rename of compacted DB to active path, cleanup, reopen.
+    fn run_attach_copy_compaction(&mut self, indexes: &[HnswIndexInfo]) -> Result<(), DbError> {
         let db_path = PathBuf::from(&self.config.db_path);
         let compact_path = PathBuf::from(format!("{}.compact", self.config.db_path));
         let old_path = PathBuf::from(format!("{}.old", self.config.db_path));
@@ -67,6 +67,9 @@ impl DuckDbHnswBackend {
 
         // Create fresh DB and attach the old DB as 'src'.
         let import_conn = Connection::open(&compact_path)?;
+        if self.has_vss && !Self::try_load_vss(&import_conn) {
+            return Err(DbError::Other("Could not load VSS for compaction".into()));
+        }
         let attach_sql = format!(
             "ATTACH '{}' AS src",
             old_path.to_string_lossy().replace('\'', "''")
@@ -176,8 +179,11 @@ impl DuckDbHnswBackend {
             Self::ensure_embedding_table_dims(&import_conn, dims)?;
         }
 
-        // DETACH and CHECKPOINT.
+        // Rebuild before publishing the staged file. A failed CREATE leaves
+        // the original file and any pending bulk descriptors recoverable.
+        stage_rebuild_journal(&import_conn, indexes)?;
         import_conn.execute_batch("DETACH src")?;
+        ensure_hnsw_indexes(&import_conn, self.has_vss)?;
         import_conn.execute_batch("CHECKPOINT")?;
         drop(import_conn);
 
@@ -189,7 +195,7 @@ impl DuckDbHnswBackend {
         let _ = std::fs::remove_file(&intent_path);
         Self::remove_db_file_best_effort(&old_path);
 
-        // Reopen — also handles HNSW index creation via ensure_all_hnsw_indexes().
+        // Reopen the fully indexed file.
         self.reopen()?;
         log::info!("compaction: complete");
         Ok(())
@@ -345,7 +351,8 @@ pub(super) fn run_compaction(backend: &mut DuckDbHnswBackend) -> Result<(), DbEr
     // 3-phase atomic EXPORT/IMPORT compaction (Phase 0).
     // Falls back to CHECKPOINT-only if EXPORT/IMPORT is unavailable
     // (e.g. DuckDB build without Parquet support).
-    if let Err(e) = backend.run_attach_copy_compaction() {
+    let indexes = DuckDbHnswBackend::discover_hnsw_indexes(backend.conn_or_err()?)?;
+    if let Err(e) = backend.run_attach_copy_compaction(&indexes) {
         log::warn!(
             "compaction: EXPORT/IMPORT failed ({}), falling back to CHECKPOINT",
             e
@@ -421,9 +428,26 @@ mod compaction_index_restore_tests {
             .write_batch(&super::super::test_support::embedding_batch("a", 8, 10))
             .expect("write");
 
+        let conn = backend.conn_or_err().expect("conn");
+        conn.execute_batch(
+            "DROP INDEX IF EXISTS idx_hnsw_8;
+             CREATE INDEX \"custom-ip\" ON embeddings_8 USING HNSW (embedding) WITH (metric = 'ip')",
+        )
+        .expect("create custom index");
+        let indexes = DuckDbHnswBackend::discover_hnsw_indexes(conn).expect("discover indexes");
         backend
-            .run_attach_copy_compaction()
+            .run_attach_copy_compaction(&indexes)
             .expect("compaction should succeed");
+        let metric: String = backend
+            .conn_or_err()
+            .expect("conn")
+            .query_row(
+                "SELECT metric FROM pragma_hnsw_index_info() WHERE index_name = 'custom-ip'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("custom index survived compaction");
+        assert_eq!(metric, "ip");
 
         let conn = backend.conn_or_err().expect("conn");
 

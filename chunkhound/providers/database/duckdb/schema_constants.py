@@ -22,7 +22,24 @@ _SCHEMA_VERSION_TABLE_COLUMNS: str = """\
 # information_schema and are NOT included here.  When adding a new
 # statically-named canonical table, add it here AND update
 # _compact_copy_data in duckdb_provider.py to CREATE + INSERT it.
-CANONICAL_TABLE_NAMES: set[str] = {"schema_version", "files", "chunks"}
+# Optional, present only during a bulk HNSW rebuild. Keep this on-disk
+# contract in sync with src/db/duckdb_backend/hnsw.rs.
+HNSW_REBUILD_TABLE = "chunkhound_hnsw_rebuild"
+HNSW_REBUILD_COLUMNS = (
+    "index_name VARCHAR PRIMARY KEY, table_name VARCHAR NOT NULL, metric VARCHAR NOT NULL"
+)
+CANONICAL_TABLE_NAMES: set[str] = {
+    "schema_version", "files", "chunks", HNSW_REBUILD_TABLE
+}
+
+
+def has_hnsw_rebuild_journal(conn: Any) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM information_schema.tables "
+        "WHERE table_catalog = current_database() AND table_schema = 'main' "
+        "AND table_name = ?",
+        [HNSW_REBUILD_TABLE],
+    ).fetchone() is not None
 
 
 # ── Files table ─────────────────────────────────────────────────────────
@@ -70,9 +87,7 @@ _DUCKDB_DEFAULT_SCHEMA = "main"
 
 # Catalogs and schemas that the WHERE clause helpers accept.
 # Input validation prevents SQL injection from malformed identifiers.
-# If adding a new catalog or schema, add it here AND update the
-# docstring of _executor_get_existing_vector_indexes_from_catalog
-# in duckdb_provider.py to list valid catalogs explicitly.
+# Add new catalog or schema names here before using them in these helpers.
 VALID_CATALOGS: set[str] = {"main", "src"}
 VALID_SCHEMAS: set[str] = {"main"}
 

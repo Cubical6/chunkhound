@@ -102,7 +102,9 @@ from chunkhound.providers.database.duckdb.schema_constants import (
     _embedding_unique_index_name,
     _embeddings_column_names,
     CANONICAL_TABLE_NAMES,
-    VALID_CATALOGS,
+    HNSW_REBUILD_COLUMNS,
+    HNSW_REBUILD_TABLE,
+    has_hnsw_rebuild_journal,
     is_hnsw_index,
 )
 
@@ -515,6 +517,9 @@ class DuckDBProvider(SerialDatabaseProvider):
 
             # Migrate legacy embeddings table if needed
             self._executor_migrate_legacy_embeddings_table(conn, state)
+
+            if has_hnsw_rebuild_journal(conn):
+                self._executor_ensure_all_hnsw_indexes(conn, state)
 
             logger.info("Database initialization complete in executor thread")
 
@@ -1231,19 +1236,11 @@ class DuckDBProvider(SerialDatabaseProvider):
 
     def _compact_copy_data(
         self, backup_path: Path, compacted_path: Path, state: dict[str, Any]
-    ) -> tuple[list[tuple[str]], list[dict[str, Any]]]:
-        """Step 3: rebuild the compacted DB from ChunkHound-owned canonical tables.
+    ) -> None:
+        """Step 3: copy canonical tables and any pending HNSW rebuild journal.
 
-        Compaction intentionally preserves only the canonical ChunkHound schema:
-        schema_version, files, chunks, and embeddings_*. Unknown tables are
-        dropped by design so the compacted file is a clean ChunkHound-owned DB,
-        not a generic DuckDB passthrough.
-
-        HNSW indexes are NOT created during copy — they are rebuilt eagerly
-        after the atomic swap in ``_compact_finalize`` using the original
-        descriptors, including their verified metrics.
-
-        Returns (embedding_table_names, original_indexes).
+        Unknown tables are dropped by design. Live HNSW indexes are restored
+        from their original descriptors in ``_compact_finalize`` before swap.
         """
         tgt_conn = duckdb.connect(str(compacted_path))
         try:
@@ -1282,13 +1279,20 @@ class DuckDBProvider(SerialDatabaseProvider):
             tgt_conn.execute(f"CREATE TABLE files ({_FILES_TABLE_COLUMNS})")
             tgt_conn.execute(f"CREATE TABLE chunks ({_CHUNKS_TABLE_COLUMNS})")
 
-            # Check whether the source catalog already had HNSW indexes.
-            # Compaction only restores HNSW when the pre-compaction source DB
-            # had one, so a false negative here would silently degrade search.
-            # Treat source-catalog discovery as fatal instead of best-effort.
-            original_indexes = self._executor_get_existing_vector_indexes_from_catalog(
-                tgt_conn, catalog="src", fail_on_error=True
-            )
+            pending_rebuild = tgt_conn.execute(
+                "SELECT 1 FROM information_schema.tables "
+                "WHERE table_catalog = 'src' AND table_schema = 'main' "
+                "AND table_name = ?",
+                [HNSW_REBUILD_TABLE],
+            ).fetchone()
+            if pending_rebuild:
+                tgt_conn.execute(
+                    f"CREATE TABLE {HNSW_REBUILD_TABLE} ({HNSW_REBUILD_COLUMNS})"
+                )
+                tgt_conn.execute(
+                    f"INSERT INTO {HNSW_REBUILD_TABLE} "
+                    f"SELECT index_name, table_name, metric FROM src.{HNSW_REBUILD_TABLE}"
+                )
 
             tgt_conn.execute(
                 f"CREATE TABLE schema_version ({_SCHEMA_VERSION_TABLE_COLUMNS})"
@@ -1363,7 +1367,6 @@ class DuckDBProvider(SerialDatabaseProvider):
                     )
 
             tgt_conn.execute("CHECKPOINT")
-            return emb_tables, original_indexes
         finally:
             tgt_conn.close()
 
@@ -1377,11 +1380,17 @@ class DuckDBProvider(SerialDatabaseProvider):
         original_indexes: list[dict[str, Any]],
         _t0: float,
     ) -> int:
-        """Steps 4-8: atomic swap, reconnect, restore indexes, cleanup.
+        """Finish and checkpoint the staged file before publishing it."""
+        staged_conn = duckdb.connect(str(compacted_path))
+        try:
+            staged_conn.execute("LOAD vss")
+            staged_conn.execute("SET hnsw_enable_experimental_persistence = true")
+            self._executor_create_indexes(staged_conn, state)
+            self._compact_restore_hnsw(staged_conn, state, original_indexes)
+            staged_conn.execute("CHECKPOINT")
+        finally:
+            staged_conn.close()
 
-        Sequences are already seeded with the correct START value in
-        ``_compact_copy_data``, so no reseeding is needed here.
-        """
         # Pre-sleep lets the OS release the file handle before the first
         # rename attempt.  _atomic_replace has exponential-backoff retries,
         # but the pre-sleep avoids entering the retry loop at all.
@@ -1395,16 +1404,6 @@ class DuckDBProvider(SerialDatabaseProvider):
             self._create_connection_manager_connection()
         )
 
-        self._executor_create_indexes(new_conn, state)
-
-        # Only recreate HNSW if the original DB had it before compaction.
-        # During batch CLI indexing, HNSW is dropped at the start (bookends)
-        # and intermediate compactions must not recreate it mid-pipeline.
-        for index_info in original_indexes:
-            self._executor_recreate_vector_index_from_info(new_conn, state, index_info)
-
-        backup_path.unlink(missing_ok=True)
-
         compacted_size = os.path.getsize(db_path)
         reduction = (
             (1.0 - compacted_size / original_size) * 100.0
@@ -1416,7 +1415,19 @@ class DuckDBProvider(SerialDatabaseProvider):
             f"Compaction complete: {original_size:,} → {compacted_size:,} bytes "
             f"({reduction:.1f}% reduction, {time.monotonic() - _t0:.1f}s)",
         )
+        backup_path.unlink(missing_ok=True)
         return compacted_size
+
+    def _compact_restore_hnsw(
+        self, conn: Any, state: dict[str, Any], original_indexes: list[dict[str, Any]]
+    ) -> None:
+        if not original_indexes:
+            # No HNSW before compaction, including during bulk indexing.
+            return
+        for index_info in original_indexes:
+            self._executor_recreate_vector_index_from_info(conn, state, index_info)
+        pending_tables = {row[1] for row in self._executor_pending_hnsw_rebuild(conn)}
+        self._executor_create_missing_hnsw_indexes(conn, pending_tables)
 
     def _close_live_compaction_connections(self) -> None:
         """Close any live handles before filesystem-level restore/swap work."""
@@ -1442,14 +1453,9 @@ class DuckDBProvider(SerialDatabaseProvider):
         state: dict[str, Any],
         *,
         original_indexes: list[dict[str, Any]],
+        prepared: bool,
     ) -> None:
         """Restore original DB from backup after a compaction failure."""
-        if not db_path or not backup_path:
-            log_if_not_mcp(
-                "warning", "Cannot restore: compaction paths not initialized"
-            )
-            _unlink_compacted(compacted_path)
-            return
         self._close_live_compaction_connections()
 
         # Pre-sleep lets the OS release the file handle before the first
@@ -1457,27 +1463,20 @@ class DuckDBProvider(SerialDatabaseProvider):
         # but the pre-sleep avoids entering the retry loop at all.
         if IS_WINDOWS:
             time.sleep(WINDOWS_FILE_HANDLE_DELAY)
-        if backup_path.exists():
+        if backup_path.exists() and (prepared or not db_path.exists()):
             _atomic_replace(backup_path, db_path)
         _unlink_compacted(compacted_path)
         restored_conn = self._create_connection()
         # A fresh connection has no active transaction.
         state["transaction_active"] = False
         # Assign immediately so _close_live_compaction_connections() can
-        # close it if a later step (schema/index creation) raises.
+        # close it if a later step raises.
         _executor_local.connection = restored_conn
-        self._executor_create_schema(restored_conn, state)
-        self._executor_create_indexes(restored_conn, state)
-        # Restore HNSW only if the backup DB had it.  During batch CLI
-        # indexing the backup won't have HNSW (dropped at start), so
-        # intermediate compaction failures won't recreate it.
-        for index_info in original_indexes:
-            self._executor_recreate_vector_index_from_info(
-                restored_conn, state, index_info
-            )
         self._connection_manager.connection = (
             self._create_connection_manager_connection()
         )
+        self._compact_restore_hnsw(restored_conn, state, original_indexes)
+        restored_conn.execute("CHECKPOINT")
 
     def _executor_compact_database(self, conn: Any, state: dict[str, Any]) -> int:
         """Compact the database file via canonical rebuild + atomic swap.
@@ -1499,16 +1498,16 @@ class DuckDBProvider(SerialDatabaseProvider):
         db_path = Path(cast(str, self._connection_manager.db_path))
         backup_path = db_path.with_suffix(db_path.suffix + ".compact_backup")
         compacted_path = db_path.with_suffix(db_path.suffix + ".compact_new")
-        original_size = 0
-        original_indexes: list[dict[str, Any]] = []
 
+        original_indexes: list[dict[str, Any]] | None = None
+        prepared = False
         try:
+            original_indexes = self._executor_get_existing_vector_indexes(conn, state)
             original_size = self._compact_prepare(
                 conn, state, db_path, backup_path, compacted_path
             )
-            _, original_indexes = self._compact_copy_data(
-                backup_path, compacted_path, state
-            )
+            prepared = True
+            self._compact_copy_data(backup_path, compacted_path, state)
             return self._compact_finalize(
                 state,
                 db_path,
@@ -1520,6 +1519,9 @@ class DuckDBProvider(SerialDatabaseProvider):
             )
         except Exception as e:
             log_if_not_mcp("error", f"Compaction failed: {e}")
+            if original_indexes is None:
+                # Discovery failed before we touched the live DB or backup.
+                raise
             try:
                 self._compact_restore(
                     backup_path,
@@ -1527,6 +1529,7 @@ class DuckDBProvider(SerialDatabaseProvider):
                     db_path,
                     state,
                     original_indexes=original_indexes,
+                    prepared=prepared,
                 )
             except Exception as restore_err:
                 log_if_not_mcp(
@@ -2085,9 +2088,6 @@ class DuckDBProvider(SerialDatabaseProvider):
         """Quote an identifier for DuckDB SQL."""
         return f'"{identifier.replace(chr(34), chr(34) * 2)}"'
 
-    def _is_safe_duckdb_identifier(self, identifier: str) -> bool:
-        return bool(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", identifier))
-
     def _sanitize_hnsw_identifier_component(self, value: str) -> str:
         sanitized = re.sub(r"[^A-Za-z0-9_]+", "_", value.strip())
         sanitized = re.sub(r"_+", "_", sanitized).strip("_")
@@ -2123,25 +2123,29 @@ class DuckDBProvider(SerialDatabaseProvider):
         DuckDB strips the ``WITH (metric = '...')`` clause from
         ``duckdb_indexes().sql``, so we cannot recover the metric from
         the CREATE INDEX DDL.  ``pragma_hnsw_index_info()`` returns the
-        live metric regardless. If unavailable, only a builder-format name
-        encoding a supported metric is accepted; otherwise discovery fails.
-        The pragma scans ALL attached catalogs
-        (not just ``main``), so it works correctly during compaction when
-        the backup DB is ATTACHed as ``src``.
+        live metric. If the query fails or has no row, a builder-format name
+        can supply a supported metric, but this fallback is not verified by
+        DuckDB. An unsupported value returned by the pragma is an error.
         """
         try:
             row = conn.execute(
                 "SELECT metric FROM pragma_hnsw_index_info() WHERE index_name = ? LIMIT 1",
                 [index_name],
             ).fetchone()
+        except duckdb.Error as error:
+            cause: Exception = error
+        else:
             if row:
-                return self._normalize_hnsw_metric(str(row[0]))
-            cause: Exception = RuntimeError("pragma_hnsw_index_info() returned no row")
-        except Exception as error:
-            cause = error
+                try:
+                    return self._normalize_hnsw_metric(str(row[0]))
+                except ValueError as error:
+                    raise DatabaseError(
+                        operation="read HNSW metric",
+                        reason=f"Cannot determine metric for index {index_name!r}: {error}",
+                    ) from error
+            cause = RuntimeError("pragma_hnsw_index_info() returned no row")
 
-        # Only builder-format names encode a verified metric. Standard
-        # idx_hnsw_<dims> names (and arbitrary names) carry no such information.
+        # Standard idx_hnsw_<dims> and arbitrary names do not encode a metric.
         match = re.fullmatch(
             r"hnsw_[A-Za-z_][A-Za-z0-9_]*_[A-Za-z_][A-Za-z0-9_]*_[0-9]+_([a-z0-9]+)",
             index_name,
@@ -2180,24 +2184,18 @@ class DuckDBProvider(SerialDatabaseProvider):
             return provider_model, ""
         return None, None
 
-    def get_existing_vector_indexes(self) -> list[dict[str, Any]]:
-        """Get list of existing HNSW vector indexes on all embedding tables."""
-        return self._execute_in_db_thread_sync("get_existing_vector_indexes")
+    def get_existing_vector_indexes(
+        self, table_name: str | None = None
+    ) -> list[dict[str, Any]]:
+        """Get HNSW descriptors, optionally scoped to one embedding table."""
+        return self._execute_in_db_thread_sync("get_existing_vector_indexes", table_name)
 
     def drop_all_hnsw_indexes(self) -> None:
-        """Drop every HNSW index on all embedding tables.
-
-        Called at the start of batch indexing to eliminate per-batch
-        index maintenance overhead.
-        """
+        """Save and drop live HNSW indexes before bulk indexing."""
         self._execute_in_db_thread_sync("drop_all_hnsw_indexes")
 
     def ensure_all_hnsw_indexes(self) -> None:
-        """Ensure canonical HNSW indexes exist on all embedding tables.
-
-        Called at the end of batch indexing / compaction to rebuild HNSW
-        indexes on the clean DB.
-        """
+        """Restore pending HNSW descriptors and index populated, unindexed tables."""
         self._execute_in_db_thread_sync("ensure_all_hnsw_indexes")
 
     async def drop_all_hnsw_indexes_async(self) -> None:
@@ -2208,131 +2206,44 @@ class DuckDBProvider(SerialDatabaseProvider):
         """Rebuild indexes on the serial DB executor without the sync timeout."""
         await self._execute_in_db_thread("ensure_all_hnsw_indexes")
 
+    def _executor_hnsw_index_names(
+        self, conn: Any, table_name: str | None = None
+    ) -> list[tuple[str, str]]:
+        """Read (index name, table name) pairs without consulting VSS metrics."""
+        results = conn.execute(
+            "SELECT index_name, table_name, sql FROM duckdb_indexes() "
+            f"WHERE {_embedding_indexes_where_clause()} "
+            "AND database_name = current_database() "
+            + ("AND table_name = ?" if table_name is not None else ""),
+            [table_name] if table_name is not None else [],
+        ).fetchall()
+        return [
+            (name, table) for name, table, sql in results if is_hnsw_index(name, sql)
+        ]
+
     def _executor_get_existing_vector_indexes(
-        self, conn: Any, state: dict[str, Any]
+        self, conn: Any, state: dict[str, Any], table_name: str | None = None
     ) -> list[dict[str, Any]]:
-        """Executor method for get_existing_vector_indexes - runs in DB thread."""
-        try:
-            results = conn.execute(
-                "SELECT index_name, table_name, sql "
-                "FROM duckdb_indexes() "
-                f"WHERE {_embedding_indexes_where_clause()}"
-            ).fetchall()
-
-            indexes = []
-            for result in results:
-                index_name = result[0]
-                table_name = result[1]
-                create_sql = result[2]
-                if not is_hnsw_index(index_name, create_sql):
-                    continue
-
-                dims = _embedding_dims_from_table_name(table_name)
-                if dims is None:
-                    logger.warning(
-                        f"Could not parse dims from HNSW index {index_name} on {table_name}"
-                    )
-                    continue
-
-                provider: str | None = None
-                model: str | None = None
-                if index_name.startswith("hnsw_"):
-                    provider, model = self._extract_custom_hnsw_identity(index_name)
-                elif index_name.startswith("idx_hnsw_"):
-                    provider = "generic"
-                    model = "generic"
-
-                indexes.append(
-                    {
-                        "index_name": index_name,
-                        "table_name": table_name,
-                        "provider": provider,
-                        "model": model,
-                        "dims": dims,
-                        "metric": self._extract_hnsw_metric(conn, index_name),
-                    }
-                )
-
-            return indexes
-
-        except Exception as e:
-            logger.error(f"Failed to get existing vector indexes: {e}")
-            raise
-
-    def _executor_get_existing_vector_indexes_from_catalog(
-        self,
-        conn: Any,
-        catalog: str = "main",
-        *,
-        fail_on_error: bool = False,
-    ) -> list[dict[str, Any]]:
-        """Return HNSW vector indexes from one DuckDB catalog.
-
-        ``catalog='src'`` is used during compaction after ATTACHing the
-        pre-compaction database. Most callers want best-effort discovery and
-        can fall back to ``[]`` on catalog issues. Compaction cannot: a false
-        negative would skip HNSW restoration, so it passes
-        ``fail_on_error=True``.
-
-        Valid catalogs: ``main``, ``src``, defined in ``VALID_CATALOGS`` in
-        ``schema_constants.py``. If adding a new catalog, add it to that set.
-        """
-        if catalog not in VALID_CATALOGS:
-            raise ValueError(
-                f"Invalid catalog name {catalog!r}; "
-                f"expected one of {sorted(VALID_CATALOGS)}"
+        """Read complete descriptors before an operation that needs to rebuild."""
+        indexes = []
+        for name, table in self._executor_hnsw_index_names(conn, table_name):
+            provider: str | None = None
+            model: str | None = None
+            if name.startswith("hnsw_"):
+                provider, model = self._extract_custom_hnsw_identity(name)
+            elif name.startswith("idx_hnsw_"):
+                provider = model = "generic"
+            indexes.append(
+                {
+                    "index_name": name,
+                    "table_name": table,
+                    "provider": provider,
+                    "model": model,
+                    "dims": _embedding_dims_from_table_name(table),
+                    "metric": self._extract_hnsw_metric(conn, name),
+                }
             )
-        try:
-            results = conn.execute(
-                "SELECT index_name, table_name, sql "
-                "FROM duckdb_indexes() "
-                f"WHERE {_embedding_indexes_where_clause(catalog=catalog)}"
-            ).fetchall()
-
-            indexes = []
-            for result in results:
-                index_name = result[0]
-                table_name = result[1]
-                create_sql = result[2]
-                if not is_hnsw_index(index_name, create_sql):
-                    continue
-
-                dims = _embedding_dims_from_table_name(table_name)
-                if dims is None:
-                    logger.warning(
-                        f"Could not parse dims from HNSW index {index_name} on {table_name}"
-                    )
-                    continue
-
-                provider = None
-                model = None
-                if index_name.startswith("hnsw_"):
-                    provider, model = self._extract_custom_hnsw_identity(index_name)
-                elif index_name.startswith("idx_hnsw_"):
-                    provider = "generic"
-                    model = "generic"
-
-                indexes.append(
-                    {
-                        "index_name": index_name,
-                        "table_name": table_name,
-                        "provider": provider,
-                        "model": model,
-                        "dims": dims,
-                        "metric": self._extract_hnsw_metric(conn, index_name),
-                    }
-                )
-
-            return indexes
-        except DatabaseError:
-            # Unknown metrics must never masquerade as an empty catalog.
-            raise
-        except Exception as e:
-            msg = f"Failed to get existing vector indexes from catalog {catalog}: {e}"
-            if fail_on_error:
-                raise RuntimeError(msg) from e
-            logger.error(msg)
-            return []
+        return indexes
 
     def _executor_drop_vector_index_by_name(self, conn: Any, index_name: str) -> None:
         """Drop a specific HNSW index by its current name."""
@@ -2341,104 +2252,102 @@ class DuckDBProvider(SerialDatabaseProvider):
         )
 
     def _executor_hnsw_index_exists(self, conn: Any, table_name: str) -> bool:
-        """Return True when any HNSW index exists on the given table.
-
-        Uses ``is_hnsw_index()`` instead of name-pattern matching so that
-        custom-named HNSW indexes (e.g. ``alt_live_idx ON embeddings_3 USING HNSW``)
-        are correctly identified.
-        """
-        results = conn.execute(
-            "SELECT index_name, sql "
-            "FROM duckdb_indexes() "
-            f"WHERE {_embedding_indexes_where_clause()} "
-            "AND table_name = ?",
-            [table_name],
-        ).fetchall()
-        for row in results:
-            idx_name = row[0]
-            create_sql = row[1]
-            if is_hnsw_index(idx_name, create_sql):
-                return True
-        return False
+        """Check for any live HNSW index without reading a metric."""
+        return bool(self._executor_hnsw_index_names(conn, table_name))
 
     def _executor_drop_all_hnsw_indexes(self, conn: Any, state: dict[str, Any]) -> None:
-        """Drop every HNSW index on all embedding tables.
-
-        Uses catalog-based detection (reuses ``_executor_get_existing_vector_indexes``)
-        so custom-named HNSW indexes are properly dropped.  Previously the name-pattern
-        filter (``LIKE 'hnsw_%'``) missed indexes like ``alt_live_idx`` that use
-        ``USING HNSW``.
-        """
+        """Journal exact descriptors and drop indexes in the same transaction."""
+        if state.get("transaction_active", False):
+            raise DuckDBTransactionConflictError("Cannot drop HNSW indexes in a transaction")
         indexes = self._executor_get_existing_vector_indexes(conn, state)
-        dropped = 0
-        for idx in indexes:
-            idx_name = str(idx["index_name"])
+        if not indexes:
+            return
+
+        self._executor_begin_transaction(conn, state)
+        try:
             conn.execute(
-                f"DROP INDEX IF EXISTS {self._quote_duckdb_identifier(idx_name)}"
+                f"CREATE TABLE IF NOT EXISTS {HNSW_REBUILD_TABLE} ({HNSW_REBUILD_COLUMNS})"
             )
-            dropped += 1
-        if dropped:
-            logger.info(f"Dropped {dropped} HNSW index(es) before bulk indexing")
+            conn.executemany(
+                f"INSERT INTO {HNSW_REBUILD_TABLE} VALUES (?, ?, ?)",
+                [(idx["index_name"], idx["table_name"], idx["metric"]) for idx in indexes],
+            )
+            for idx in indexes:
+                self._executor_drop_vector_index_by_name(conn, idx["index_name"])
+            self._executor_commit_transaction(conn, state, False)
+        except Exception:
+            self._executor_rollback_transaction(conn, state)
+            raise
+        conn.execute("CHECKPOINT")
+        logger.info(f"Dropped {len(indexes)} HNSW index(es) before bulk indexing")
+
+    def _executor_pending_hnsw_rebuild(self, conn: Any) -> list[tuple[str, str, str]]:
+        if not has_hnsw_rebuild_journal(conn):
+            return []
+        return conn.execute(
+            f"SELECT index_name, table_name, metric FROM {HNSW_REBUILD_TABLE}"
+        ).fetchall()
 
     def _executor_ensure_all_hnsw_indexes(
         self, conn: Any, state: dict[str, Any]
     ) -> None:
-        """Create canonical HNSW indexes on all embedding tables that have data."""
+        """Replay durable bulk drops, then index any remaining populated tables."""
+        if state.get("transaction_active", False):
+            raise DuckDBTransactionConflictError("Cannot rebuild HNSW indexes in a transaction")
+        pending = self._executor_pending_hnsw_rebuild(conn)
+        for name, table, metric in pending:
+            self._executor_recreate_vector_index_from_info(
+                conn, state, {"index_name": name, "table_name": table, "metric": metric}
+            )
+        created = self._executor_create_missing_hnsw_indexes(conn)
+        if pending or created:
+            # Persist VSS indexes before discarding the descriptors. If interrupted,
+            # the next ensure/reopen can repeat recovery without dropping anything.
+            conn.execute("CHECKPOINT")
+        if pending:
+            conn.execute(f"DROP TABLE {HNSW_REBUILD_TABLE}")
+
+    def _executor_create_missing_hnsw_indexes(
+        self, conn: Any, excluded_tables: set[str] | None = None
+    ) -> int:
+        indexed = {table for _, table in self._executor_hnsw_index_names(conn)}
         tables = conn.execute(
             "SELECT table_name FROM information_schema.tables "
-            f"WHERE {_embedding_tables_where_clause()}"
+            f"WHERE {_embedding_tables_where_clause()} "
+            "AND table_catalog = current_database()"
         ).fetchall()
         created = 0
         for (table_name,) in tables:
-            row_count = conn.execute(
-                f"SELECT COUNT(*) FROM {self._quote_duckdb_identifier(table_name)}"
-            ).fetchone()[0]
-            if row_count == 0:
+            if table_name in indexed or (excluded_tables and table_name in excluded_tables):
                 continue
-            if self._executor_hnsw_index_exists(conn, table_name):
+            quoted_table = self._quote_duckdb_identifier(table_name)
+            if not conn.execute(f"SELECT 1 FROM {quoted_table} LIMIT 1").fetchone():
                 continue
             dims = _embedding_dims_from_table_name(table_name)
             if dims is None:
                 continue
             hnsw_name = _embedding_hnsw_index_name(dims)
             conn.execute(f"""
-                CREATE INDEX {hnsw_name} ON {self._quote_duckdb_identifier(table_name)}
+                CREATE INDEX {hnsw_name} ON {quoted_table}
                 USING HNSW (embedding)
                 WITH (metric = 'cosine')
             """)
             created += 1
-        if created:
-            conn.execute("CHECKPOINT")
-            logger.info(f"Created {created} HNSW index(es)")
+        return created
 
     def _executor_recreate_vector_index_from_info(
         self, conn: Any, state: dict[str, Any], index_info: dict[str, Any]
     ) -> None:
         """Recreate one previously discovered HNSW index with its original name."""
         table_name = str(index_info["table_name"])
-        dims = int(index_info["dims"])
-        self._executor_ensure_embedding_table_exists(conn, state, dims)
         index_name = str(index_info["index_name"])
-        if not self._is_safe_duckdb_identifier(index_name):
-            logger.warning(
-                "Skipping HNSW index restore for unsafe identifier "
-                f"{index_name!r} on {table_name}"
-            )
-            return
-
-        try:
-            metric = self._normalize_hnsw_metric(
-                str(index_info.get("metric", "cosine"))
-            )
-        except ValueError as error:
-            logger.warning(
-                "Skipping HNSW index restore for "
-                f"{index_name!r} on {table_name}: {error}"
-            )
+        metric = self._normalize_hnsw_metric(str(index_info["metric"]))
+        if (index_name, table_name) in self._executor_hnsw_index_names(conn, table_name):
+            # Already present on the untouched backup or from an earlier replay.
             return
 
         conn.execute(f"""
-            CREATE INDEX IF NOT EXISTS {self._quote_duckdb_identifier(index_name)}
+            CREATE INDEX {self._quote_duckdb_identifier(index_name)}
             ON {self._quote_duckdb_identifier(table_name)}
             USING HNSW (embedding)
             WITH (metric = '{metric}')
@@ -2473,7 +2382,7 @@ class DuckDBProvider(SerialDatabaseProvider):
     def _executor_insert_row_dicts(
         self, conn: Any, table_name: str, rows: list[dict[str, Any]]
     ) -> None:
-        """Insert a snapshot batch back into a table with one executemany call."""
+        """Restore missing rows from a delete snapshot without touching survivors."""
         if not rows:
             return
 
@@ -2482,7 +2391,7 @@ class DuckDBProvider(SerialDatabaseProvider):
         conn.executemany(
             f"""
             INSERT INTO {table_name} ({", ".join(columns)})
-            VALUES ({placeholders})
+            VALUES ({placeholders}) ON CONFLICT (id) DO NOTHING
             """,
             [[row[column] for column in columns] for row in rows],
         )
@@ -2657,7 +2566,6 @@ class DuckDBProvider(SerialDatabaseProvider):
 
         return {
             "file_rows": file_rows,
-            "file_ids": [int(row["id"]) for row in file_rows],
             "chunk_rows": chunk_rows,
             "chunk_ids": chunk_ids,
             "embedding_rows_by_table": embedding_rows_by_table,
@@ -2671,21 +2579,13 @@ class DuckDBProvider(SerialDatabaseProvider):
         original_indexes: list[dict[str, Any]],
     ) -> None:
         """Restore file delete targets and HNSW indexes after a failed mutation."""
-        current_indexes = self._executor_get_existing_vector_indexes(conn, state)
-        for index_info in current_indexes:
-            self._executor_drop_vector_index_by_name(conn, index_info["index_name"])
+        original_names = {info["index_name"] for info in original_indexes}
+        for name, _ in self._executor_hnsw_index_names(conn):
+            if name in original_names:
+                self._executor_drop_vector_index_by_name(conn, name)
 
-        chunk_ids = snapshot["chunk_ids"]
-        self._executor_delete_embeddings_for_chunk_ids(conn, state, chunk_ids)
-        if chunk_ids:
-            placeholders = ", ".join(["?"] * len(chunk_ids))
-            conn.execute(f"DELETE FROM chunks WHERE id IN ({placeholders})", chunk_ids)
-
-        file_ids = snapshot["file_ids"]
-        if file_ids:
-            placeholders = ", ".join(["?"] * len(file_ids))
-            conn.execute(f"DELETE FROM files WHERE id IN ({placeholders})", file_ids)
-
+        # A failed DELETE can leave some of the snapshot intact (e.g. a file
+        # protected by a foreign key). Do not try to delete those rows again.
         self._executor_insert_row_dicts(conn, "files", snapshot["file_rows"])
         self._executor_insert_row_dicts(conn, "chunks", snapshot["chunk_rows"])
 
@@ -4012,9 +3912,11 @@ class DuckDBProvider(SerialDatabaseProvider):
                     "total": 0,
                 }
 
-            # Lazy HNSW rebuild: crash recovery from a failed/mid-crash indexing run.
-            # DuckDB will brute-force scan without an index — correct but slow.
-            if not self._executor_hnsw_index_exists(conn, table_name):
+            # While bulk indexing is active, let its bookend restore the original
+            # descriptors. A search can still scan the table in the meantime.
+            if not self._executor_hnsw_index_exists(
+                conn, table_name
+            ) and not has_hnsw_rebuild_journal(conn):
                 hnsw_name = _embedding_hnsw_index_name(query_dims)
                 logger.info(
                     f"No HNSW index on {table_name}, rebuilding (crash recovery)"

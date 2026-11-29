@@ -1305,21 +1305,9 @@ class TestEmbeddingTableSelectionContracts:
 class TestHNSWCatalogAwareContracts:
     """Catalog-aware HNSW helpers respect custom names and safe catalogs."""
 
-    def test_get_existing_vector_indexes_from_catalog_rejects_invalid_catalog(
-        self, tmp_path: Path
-    ) -> None:
-        db = DuckDBProvider(tmp_path / "catalog_guard.duckdb", base_directory=tmp_path)
-        db.connect()
-        try:
-            conn = db._connection_manager.connection
-            assert conn is not None
-            with pytest.raises(ValueError, match="Invalid catalog name"):
-                db._executor_get_existing_vector_indexes_from_catalog(conn, "archive")
-        finally:
-            db.disconnect()
-
-    def test_drop_all_hnsw_indexes_drops_custom_named_index(
-        self, tmp_path: Path
+    @pytest.mark.parametrize("reopen", [False, True], ids=["ensure", "reopen"])
+    def test_bulk_bookends_preserve_custom_hnsw_index(
+        self, tmp_path: Path, reopen: bool
     ) -> None:
         db = DuckDBProvider(tmp_path / "custom_drop.duckdb", base_directory=tmp_path)
         db.connect()
@@ -1331,15 +1319,24 @@ class TestHNSWCatalogAwareContracts:
 
             db.execute_query("DROP INDEX IF EXISTS idx_hnsw_3", [])
             db.execute_query(
-                "CREATE INDEX alt_live_idx ON embeddings_3 USING HNSW (embedding)",
-                [],
+                "CREATE INDEX alt_live_idx ON embeddings_3 USING HNSW (embedding) "
+                "WITH (metric = 'ip')"
             )
-
-            assert "alt_live_idx" in _fetch_index_names(db.db_path)
             db.drop_all_hnsw_indexes()
-            remaining_indexes = _fetch_index_names(db.db_path)
-            assert "alt_live_idx" not in remaining_indexes
-            assert "idx_hnsw_3" not in remaining_indexes
+            assert db.get_existing_vector_indexes() == []
+            db.compact_database()
+            assert db.get_existing_vector_indexes() == []
+
+            if reopen:
+                db.disconnect()
+                db = DuckDBProvider(tmp_path / "custom_drop.duckdb", base_directory=tmp_path)
+                db.connect()
+            else:
+                db.ensure_all_hnsw_indexes()
+            assert [(i["index_name"], i["metric"]) for i in db.get_existing_vector_indexes()] == [
+                ("alt_live_idx", "ip")
+            ]
+            assert _fetch_scalar(db.db_path, "SELECT COUNT(*) FROM embeddings_3") == 1
         finally:
             db.disconnect()
 
@@ -1368,7 +1365,7 @@ class TestHNSWCatalogAwareContracts:
         finally:
             db.disconnect()
 
-    def test_compaction_rebuilds_hnsw_when_src_catalog_has_custom_named_index(
+    def test_compaction_preserves_quoted_hnsw_name_and_metric(
         self, tmp_path: Path
     ) -> None:
         db = DuckDBProvider(tmp_path / "src_catalog.duckdb", base_directory=tmp_path)
@@ -1381,45 +1378,16 @@ class TestHNSWCatalogAwareContracts:
 
             db.execute_query("DROP INDEX IF EXISTS idx_hnsw_3", [])
             db.execute_query(
-                "CREATE INDEX alt_live_idx ON embeddings_3 USING HNSW (embedding)",
-                [],
+                'CREATE INDEX "custom ""ip"" index" ON embeddings_3 '
+                "USING HNSW (embedding) WITH (metric = 'ip')"
             )
 
             db.compact_database()
 
-            remaining_indexes = _fetch_index_names(db.db_path)
-            assert "alt_live_idx" in remaining_indexes
-            assert "idx_hnsw_3" not in remaining_indexes
-        finally:
-            db.disconnect()
-
-    def test_compaction_fails_when_src_catalog_hnsw_discovery_fails(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        db = DuckDBProvider(
-            tmp_path / "src_catalog_fail.duckdb", base_directory=tmp_path
-        )
-        db.connect()
-        try:
-            _seed_embedding_dims_3(db)
-            initial_indexes = _fetch_index_names(db.db_path)
-            if "idx_hnsw_3" not in initial_indexes:
-                pytest.skip("DuckDB HNSW indexes are unavailable in this environment")
-
-            def _fail_hnsw_detection(index_name: str, create_sql: str | None) -> bool:
-                raise RuntimeError("simulated src catalog scan failure")
-
-            import chunkhound.providers.database.duckdb_provider as _dp_mod
-
-            monkeypatch.setattr(_dp_mod, "is_hnsw_index", _fail_hnsw_detection)
-
-            with pytest.raises(
-                RuntimeError, match="catalog src|simulated src catalog scan failure"
-            ):
-                db.compact_database()
-
-            assert "idx_hnsw_3" in _fetch_index_names(db.db_path)
-            _assert_db_integrity(db.db_path)
+            indexes = db.get_existing_vector_indexes()
+            assert [(i["index_name"], i["metric"]) for i in indexes] == [
+                ('custom "ip" index', "ip")
+            ]
         finally:
             db.disconnect()
 
@@ -3466,6 +3434,22 @@ def test_non_cosine_hnsw_metric_survives_index_rebuild(
         db.disconnect()
 
 
+def test_compaction_indexes_populated_tables_without_hnsw(
+    populated_db: DuckDBProvider,
+) -> None:
+    db = populated_db
+    if "idx_hnsw_16" not in _fetch_index_names(db.db_path):
+        pytest.skip("DuckDB HNSW indexes are unavailable in this environment")
+    _seed_embedding_dims_3_without_indexes(db)
+
+    db.compact_database()
+
+    assert {i["index_name"]: i["metric"] for i in db.get_existing_vector_indexes()} == {
+        "idx_hnsw_16": "cosine",
+        "idx_hnsw_3": "cosine",
+    }
+
+
 def test_compaction_rollback_preserves_hnsw_name_and_metric(
     populated_db: DuckDBProvider, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3479,7 +3463,7 @@ def test_compaction_rollback_preserves_hnsw_name_and_metric(
         f"CREATE INDEX {index_name} ON embeddings_16 USING HNSW (embedding) "
         "WITH (metric = 'ip')"
     )
-    # Rollback must also leave populated tables without HNSW unindexed.
+    # As on success, rollback indexes populated tables that had no HNSW.
     _seed_embedding_dims_3_without_indexes(db)
 
     original_create = db._create_connection
@@ -3500,12 +3484,93 @@ def test_compaction_rollback_preserves_hnsw_name_and_metric(
             db.compact_database()
 
     indexes = db.get_existing_vector_indexes()
-    assert [(i["index_name"], i["metric"]) for i in indexes] == [(index_name, "ip")]
+    assert {i["index_name"]: i["metric"] for i in indexes} == {
+        index_name: "ip",
+        "idx_hnsw_3": "cosine",
+    }
+
+
+def _fake_metric_pragma(
+    db: DuckDBProvider, monkeypatch: pytest.MonkeyPatch, result: str = "error"
+) -> None:
+    """Keep all DuckDB operations real except the metric query itself."""
+    extract_metric = db._extract_hnsw_metric
+
+    class MetricConnection:
+        def __init__(self, conn: Any) -> None:
+            self.conn = conn
+
+        def execute(self, sql: str, params: Any = None) -> Any:
+            if "pragma_hnsw_index_info()" not in sql:
+                return self.conn.execute(sql, params)
+            if result == "error":
+                raise duckdb.CatalogException("HNSW metric pragma unavailable")
+            row = None if result == "no_row" else ("unexpected_metric",)
+            return SimpleNamespace(fetchone=lambda: row)
+
+    monkeypatch.setattr(
+        db, "_extract_hnsw_metric", lambda conn, name: extract_metric(MetricConnection(conn), name)
+    )
+
+
+def test_file_delete_rollback_restores_rows_without_metric_pragma(
+    file_backed_db: DuckDBProvider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = file_backed_db
+    file_id, chunk_id = _seed_embedding_dims_3(db)
+    original_indexes = db.get_existing_vector_indexes()
+    if not original_indexes:
+        pytest.skip("DuckDB HNSW indexes are unavailable in this environment")
+    snapshot = db._execute_in_db_thread_sync("snapshot_file_delete_targets", [file_id])
+
+    # Reproduce the rollback entry state: data deletion committed and an
+    # index already back (a later rebuild/checkpoint can still fail).
+    db.execute_query("DROP INDEX idx_hnsw_3")
+    db.execute_query("DELETE FROM embeddings_3 WHERE chunk_id = ?", [chunk_id])
+    db.execute_query("DELETE FROM chunks WHERE id = ?", [chunk_id])
+    db.execute_query("DELETE FROM files WHERE id = ?", [file_id])
+    db.execute_query("CREATE INDEX idx_hnsw_3 ON embeddings_3 USING HNSW (embedding)")
+
+    with monkeypatch.context() as fault:
+        _fake_metric_pragma(db, fault)
+        db._execute_in_db_thread_sync("restore_file_delete_targets", snapshot, original_indexes)
+
+    assert db.get_file_by_path("dims3.py") is not None
+    assert _fetch_scalar(db.db_path, f"SELECT id FROM chunks WHERE id = {chunk_id}") == chunk_id
+    assert _fetch_scalar(db.db_path, "SELECT COUNT(*) FROM embeddings_3") == 1
+    assert db.get_existing_vector_indexes() == original_indexes
+
+
+def test_large_repository_embedding_batch_keeps_index_when_metric_pragma_fails(
+    file_backed_db: DuckDBProvider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = file_backed_db
+    _, chunk_id = _seed_embedding_dims_3(db)
+    if "idx_hnsw_3" not in _fetch_index_names(db.db_path):
+        pytest.skip("DuckDB HNSW indexes are unavailable in this environment")
+    db.execute_query("DROP INDEX idx_hnsw_3")
+    db.execute_query(
+        "CREATE INDEX custom_ip ON embeddings_3 USING HNSW (embedding) WITH (metric = 'ip')"
+    )
+    payload = [
+        {"chunk_id": chunk_id, "provider": "test", "model": f"batch-{i}",
+         "embedding": [0.1, 0.2, 0.3], "dims": 3}
+        for i in range(100)
+    ]
+
+    with monkeypatch.context() as fault:
+        _fake_metric_pragma(db, fault)
+        assert db._embedding_repository.insert_embeddings_batch(payload) == len(payload)
+
+    assert _fetch_scalar(db.db_path, "SELECT COUNT(*) FROM embeddings_3") == 101
+    assert [(i["index_name"], i["metric"]) for i in db.get_existing_vector_indexes()] == [
+        ("custom_ip", "ip")
+    ]
 
 
 @pytest.mark.parametrize("metric", ["l2sq", "ip"])
 @pytest.mark.parametrize("custom_name", [True, False], ids=["encoded", "standard"])
-@pytest.mark.parametrize("pragma_failure", ["error", "no_row"])
+@pytest.mark.parametrize("pragma_failure", ["error", "no_row", "unsupported"])
 @pytest.mark.parametrize("operation", ["delete", "compact"])
 def test_unreadable_non_cosine_metric_never_silently_changes_on_rebuild(
     tmp_path: Path,
@@ -3515,7 +3580,7 @@ def test_unreadable_non_cosine_metric_never_silently_changes_on_rebuild(
     pragma_failure: str,
     operation: str,
 ) -> None:
-    """Rebuilds preserve a verified metric or fail with the original index intact."""
+    """Rebuilds can use encoded metrics only if the live metric is unavailable."""
     db = DuckDBProvider(tmp_path / "unreadable_metric.duckdb", base_directory=tmp_path)
     db.connect()
     try:
@@ -3534,37 +3599,20 @@ def test_unreadable_non_cosine_metric_never_silently_changes_on_rebuild(
             [],
         )
 
-        class UnreadableMetricConnection:
-            """Inject only the external pragma failure; all other SQL stays real."""
-
-            def __init__(self, conn: Any) -> None:
-                self.conn = conn
-
-            def execute(self, sql: str, params: Any = None) -> Any:
-                if "pragma_hnsw_index_info()" in sql:
-                    if pragma_failure == "error":
-                        raise duckdb.CatalogException("HNSW metric pragma unavailable")
-                    return SimpleNamespace(fetchone=lambda: None)
-                return self.conn.execute(sql, params)
-
-        extract_metric = db._extract_hnsw_metric
-        # Wrap only the connection at the metric-query boundary, including the
-        # attached source-catalog connection used by compaction.
+        can_rebuild = custom_name and pragma_failure != "unsupported"
         with monkeypatch.context() as patch:
-            patch.setattr(
-                db,
-                "_extract_hnsw_metric",
-                lambda conn, name: extract_metric(
-                    UnreadableMetricConnection(conn), name
-                ),
-            )
-            if custom_name:
+            _fake_metric_pragma(db, patch, pragma_failure)
+            if can_rebuild:
                 if operation == "compact":
                     db.compact_database()
                 else:
                     db.delete_chunks_batch([chunk_id])
             else:
-                cause = "pragma unavailable" if pragma_failure == "error" else "no row"
+                cause = {
+                    "error": "pragma unavailable",
+                    "no_row": "no row",
+                    "unsupported": "Unsupported HNSW metric",
+                }[pragma_failure]
                 with pytest.raises(DatabaseError, match=f"{index_name}.*{cause}"):
                     if operation == "compact":
                         db.compact_database()
@@ -3575,7 +3623,7 @@ def test_unreadable_non_cosine_metric_never_silently_changes_on_rebuild(
         assert [(i["index_name"], i["metric"]) for i in indexes] == [
             (index_name, metric)
         ]
-        expected_chunks = 1 if custom_name and operation == "delete" else 2
+        expected_chunks = 1 if can_rebuild and operation == "delete" else 2
         assert (
             _fetch_scalar(db.db_path, "SELECT COUNT(*) FROM chunks") == expected_chunks
         )
