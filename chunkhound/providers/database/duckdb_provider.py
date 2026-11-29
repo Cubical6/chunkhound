@@ -522,7 +522,7 @@ class DuckDBProvider(SerialDatabaseProvider):
             # Explicit open is a recovery boundary. In-run compaction replaces
             # handles directly; the Rust handoff does not use Python bookends.
             if has_hnsw_rebuild_journal(conn):
-                self._executor_ensure_all_hnsw_indexes(conn, state)
+                self._rebuild_hnsw_indexes(conn, state)
 
             logger.info("Database initialization complete in executor thread")
 
@@ -1399,7 +1399,7 @@ class DuckDBProvider(SerialDatabaseProvider):
             if original_indexes or has_hnsw_rebuild_journal(staged_conn):
                 self._executor_stage_hnsw_descriptors(staged_conn, original_indexes)
                 self._validate_hnsw_journal_for_compaction(staged_conn)
-                self._executor_ensure_all_hnsw_indexes(staged_conn, state)
+                self._rebuild_hnsw_indexes(staged_conn, state)
             staged_conn.execute("CHECKPOINT")
         finally:
             staged_conn.close()
@@ -2426,7 +2426,11 @@ class DuckDBProvider(SerialDatabaseProvider):
     def _executor_ensure_all_hnsw_indexes(
         self, conn: Any, state: dict[str, Any]
     ) -> None:
-        """Replay durable bulk drops, then index any remaining populated tables."""
+        """Finish bulk indexing as a standalone executor operation."""
+        self._rebuild_hnsw_indexes(conn, state)
+
+    def _rebuild_hnsw_indexes(self, conn: Any, state: dict[str, Any]) -> None:
+        """Replay durable drops on the supplied connection and fill missing indexes."""
         if state.get("transaction_active", False):
             raise DuckDBTransactionConflictError(
                 "Cannot rebuild HNSW indexes in a transaction"
