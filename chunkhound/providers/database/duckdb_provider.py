@@ -1397,9 +1397,14 @@ class DuckDBProvider(SerialDatabaseProvider):
             staged_conn.execute("SET hnsw_enable_experimental_persistence = true")
             self._executor_create_indexes(staged_conn, state)
             if original_indexes or has_hnsw_rebuild_journal(staged_conn):
-                self._executor_stage_hnsw_descriptors(staged_conn, original_indexes)
+                # Leave bulk-dropped indexes pending for the bookend or next connect.
+                staged = self._executor_stage_hnsw_descriptors(
+                    staged_conn, original_indexes, preserve_unrelated=True
+                )
                 self._validate_hnsw_journal_for_compaction(staged_conn)
-                self._rebuild_hnsw_indexes(staged_conn, state)
+                if staged:
+                    self._executor_recreate_hnsw_indexes(staged_conn, state, staged)
+                    self._executor_finish_guarded_hnsw_rebuild(staged_conn, staged)
             staged_conn.execute("CHECKPOINT")
         finally:
             staged_conn.close()
@@ -2135,7 +2140,7 @@ class DuckDBProvider(SerialDatabaseProvider):
         try:
             row = conn.execute(
                 "SELECT metric FROM pragma_hnsw_index_info() "
-                "WHERE catalog_name = current_database() AND "
+                "WHERE catalog_name = current_database() AND schema_name = 'main' AND "
                 "translate(index_name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', "
                 "'abcdefghijklmnopqrstuvwxyz') = ? LIMIT 1",
                 [duckdb_identifier_key(index_name)],
@@ -2157,7 +2162,8 @@ class DuckDBProvider(SerialDatabaseProvider):
 
         # Standard idx_hnsw_<dims> and arbitrary names do not encode a metric.
         match = re.fullmatch(
-            r"hnsw_[A-Za-z_][A-Za-z0-9_]*_[A-Za-z_][A-Za-z0-9_]*_[0-9]+_([a-z0-9]+)",
+            r"hnsw_[a-z][a-z0-9]*(?:_[a-z0-9]+)*_"
+            r"[a-z][a-z0-9]*(?:_[a-z0-9]+)*_(?:0|[1-9][0-9]*)_([a-z0-9]+)",
             duckdb_identifier_key(index_name),
         )
         encoded = match.group(1) if match and allow_name_fallback else None
@@ -2177,7 +2183,7 @@ class DuckDBProvider(SerialDatabaseProvider):
         self, index_name: str
     ) -> tuple[str | None, str | None]:
         """Best-effort provider/model extraction from custom HNSW index names."""
-        if not index_name.startswith("hnsw_"):
+        if not duckdb_identifier_key(index_name).startswith("hnsw_"):
             return None, None
 
         parts = index_name[5:].split("_")  # Remove 'hnsw_' prefix
@@ -2227,9 +2233,10 @@ class DuckDBProvider(SerialDatabaseProvider):
         for name, table in hnsw_index_names(conn, table_name):
             provider: str | None = None
             model: str | None = None
-            if name.startswith("hnsw_"):
+            key = duckdb_identifier_key(name)
+            if key.startswith("hnsw_"):
                 provider, model = self._extract_custom_hnsw_identity(name)
-            elif name.startswith("idx_hnsw_"):
+            elif key.startswith("idx_hnsw_"):
                 provider = model = "generic"
             indexes.append(
                 {
@@ -2289,7 +2296,12 @@ class DuckDBProvider(SerialDatabaseProvider):
             raise
 
     def _executor_stage_hnsw_descriptors(
-        self, conn: Any, indexes: list[dict[str, Any]], *, skip_blocked: bool = False
+        self,
+        conn: Any,
+        indexes: list[dict[str, Any]],
+        *,
+        skip_blocked: bool = False,
+        preserve_unrelated: bool = False,
     ) -> list[dict[str, Any]]:
         """Stage live descriptors without replacing authoritative journal rows."""
         if not indexes:
@@ -2298,7 +2310,14 @@ class DuckDBProvider(SerialDatabaseProvider):
             f"CREATE TABLE IF NOT EXISTS {HNSW_REBUILD_TABLE} "
             f"({HNSW_REBUILD_COLUMNS})"
         )
-        pending = self._executor_pending_hnsw_rebuild(conn, prune_duplicates=True)
+        only_names = (
+            {duckdb_identifier_key(index["index_name"]) for index in indexes}
+            if preserve_unrelated
+            else None
+        )
+        pending = self._executor_pending_hnsw_rebuild(
+            conn, prune_duplicates=True, only_names=only_names
+        )
         missing = []
         staged = []
         for index in indexes:
@@ -2364,7 +2383,11 @@ class DuckDBProvider(SerialDatabaseProvider):
             conn.execute(f"DROP TABLE {HNSW_REBUILD_TABLE}")
 
     def _executor_pending_hnsw_rebuild(
-        self, conn: Any, *, prune_duplicates: bool = False
+        self,
+        conn: Any,
+        *,
+        prune_duplicates: bool = False,
+        only_names: set[str] | None = None,
     ) -> dict[str, tuple[str, str, str]]:
         if not has_hnsw_rebuild_journal(conn):
             return {}
@@ -2377,6 +2400,8 @@ class DuckDBProvider(SerialDatabaseProvider):
         for row in rows:
             name, table, metric = row
             key = duckdb_identifier_key(name)
+            if only_names is not None and key not in only_names:
+                continue
             first = pending.get(key)
             if first is None:
                 pending[key] = row
@@ -2520,6 +2545,16 @@ class DuckDBProvider(SerialDatabaseProvider):
         ).fetchall()
         return {duckdb_identifier_key(name) for (name,) in rows}
 
+    @staticmethod
+    def _free_embedding_hnsw_index_name(dims: int, taken: set[str]) -> str:
+        base = _embedding_hnsw_index_name(dims)
+        name = base
+        suffix = 0
+        while name in taken:
+            suffix += 1
+            name = f"{base}_{suffix}"
+        return name
+
     def _executor_create_missing_hnsw_indexes(
         self, conn: Any, deferred_tables: set[str], deferred_names: list[str]
     ) -> int:
@@ -2537,12 +2572,7 @@ class DuckDBProvider(SerialDatabaseProvider):
             dims = _embedding_dims_from_table_name(table_name)
             if dims is None:
                 continue
-            base = _embedding_hnsw_index_name(dims)
-            name = base
-            suffix = 0
-            while name in taken:
-                suffix += 1
-                name = f"{base}_{suffix}"
+            name = self._free_embedding_hnsw_index_name(dims, taken)
             taken.add(name)
             conn.execute(f"""
                 CREATE INDEX {name} ON {quoted_table}
@@ -4134,7 +4164,9 @@ class DuckDBProvider(SerialDatabaseProvider):
             if not self._executor_hnsw_index_exists(
                 conn, table_name
             ) and not has_hnsw_rebuild_journal(conn):
-                hnsw_name = _embedding_hnsw_index_name(query_dims)
+                hnsw_name = self._free_embedding_hnsw_index_name(
+                    query_dims, self._executor_taken_index_names(conn)
+                )
                 logger.info(
                     f"No HNSW index on {table_name}, rebuilding (crash recovery)"
                 )

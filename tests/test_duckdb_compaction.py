@@ -1332,10 +1332,13 @@ class TestHNSWCatalogAwareContracts:
             db.drop_all_hnsw_indexes()
             assert db.get_existing_vector_indexes() == []
             db.compact_database()
-            # Compaction replays the journal in the staged file before publishing it.
-            indexes = db.get_existing_vector_indexes()
-            assert [(i["index_name"], i["metric"]) for i in indexes] == [
-                ("alt_live_idx", "ip")
+            assert db.get_existing_vector_indexes() == []
+            assert db.execute_query("SELECT * FROM chunkhound_hnsw_rebuild") == [
+                {
+                    "index_name": "alt_live_idx",
+                    "table_name": "embeddings_3",
+                    "metric": "ip",
+                }
             ]
 
             if reopen:
@@ -3448,7 +3451,7 @@ def test_non_cosine_hnsw_metric_survives_index_rebuild(
         db.disconnect()
 
 
-def test_compaction_indexes_populated_tables_without_hnsw(
+def test_compaction_only_rebuilds_previously_live_hnsw(
     populated_db: DuckDBProvider,
 ) -> None:
     db = populated_db
@@ -3460,7 +3463,6 @@ def test_compaction_indexes_populated_tables_without_hnsw(
 
     assert {i["index_name"]: i["metric"] for i in db.get_existing_vector_indexes()} == {
         "idx_hnsw_16": "cosine",
-        "idx_hnsw_3": "cosine",
     }
 
 
@@ -3477,7 +3479,7 @@ def test_compaction_rollback_preserves_hnsw_name_and_metric(
         f"CREATE INDEX {index_name} ON embeddings_16 USING HNSW (embedding) "
         "WITH (metric = 'ip')"
     )
-    # Unlike successful compaction, rollback must leave this table unindexed.
+    # Rollback must leave this table unindexed.
     _seed_embedding_dims_3_without_indexes(db)
 
     original_create = db._create_connection
@@ -3619,10 +3621,11 @@ def test_blocked_journal_leaves_live_index_in_place_during_writes(
         )
         assert inserted == 2
         db.delete_chunks_batch([deleted_chunk])
+        assert db.delete_files_batch(["survivor.py"]) == 1
     finally:
         logger.remove(sink)
-    assert warnings.getvalue().count("Keeping HNSW index 'idx_a' in place") == 2
-    assert _fetch_scalar(db.db_path, "SELECT COUNT(*) FROM chunks") == 1
+    assert warnings.getvalue().count("Keeping HNSW index 'idx_a' in place") == 3
+    assert _fetch_scalar(db.db_path, "SELECT COUNT(*) FROM chunks") == 0
     assert db.execute_query("SELECT * FROM chunkhound_hnsw_rebuild") == [
         {"index_name": journal_name, "table_name": journal_table, "metric": metric}
     ]
@@ -3630,7 +3633,9 @@ def test_blocked_journal_leaves_live_index_in_place_during_writes(
     with pytest.raises(DatabaseError, match=reason):
         db.compact_database()
     indexes = db.get_existing_vector_indexes()
-    assert [(i["table_name"], i["metric"]) for i in indexes] == [(table, "l2sq")]
+    assert [(i["index_name"], i["table_name"], i["metric"]) for i in indexes] == [
+        ("idx_a", table, "l2sq")
+    ]
 
 
 def test_replay_discards_duplicate_index_names(file_backed_db: DuckDBProvider) -> None:
@@ -3720,6 +3725,42 @@ def test_hnsw_metric_discovery_uses_current_catalog(
     finally:
         db.execute_query(f'USE "{catalog}"')
         db.execute_query("DETACH hnsw_other")
+
+
+def test_hnsw_metric_discovery_uses_main_schema(file_backed_db: DuckDBProvider) -> None:
+    db = file_backed_db
+    _seed_embedding_dims_3_without_indexes(db)
+    db.execute_query("CREATE SCHEMA s2")
+    db.execute_query(
+        "CREATE TABLE s2.embeddings_3 AS SELECT embedding FROM main.embeddings_3"
+    )
+    db.execute_query(
+        "CREATE INDEX same ON s2.embeddings_3 USING HNSW (embedding) "
+        "WITH (metric = 'ip')"
+    )
+    db.execute_query(
+        "CREATE INDEX same ON main.embeddings_3 USING HNSW (embedding) "
+        "WITH (metric = 'cosine')"
+    )
+
+    indexes = db.get_existing_vector_indexes()
+    assert [(i["index_name"], i["metric"]) for i in indexes] == [("same", "cosine")]
+
+
+def test_search_lazy_hnsw_rebuild_chooses_free_suffix(
+    file_backed_db: DuckDBProvider,
+) -> None:
+    db = file_backed_db
+    _seed_embedding_dims_3_without_indexes(db)
+    db.execute_query("CREATE INDEX idx_hnsw_3 ON files (size)")
+
+    results, _ = db.search_semantic([0.1, 0.2, 0.3], "test", "mini")
+
+    assert results
+    indexes = db.get_existing_vector_indexes("embeddings_3")
+    assert [(i["index_name"], i["metric"]) for i in indexes] == [
+        ("idx_hnsw_3_1", "cosine")
+    ]
 
 
 @pytest.mark.parametrize("stale_row", [False, True], ids=["empty", "stale-row"])

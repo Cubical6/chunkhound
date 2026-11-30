@@ -78,7 +78,7 @@ impl DuckDbHnswBackend {
         let key = index_name.to_ascii_lowercase();
         match conn.query_row(
             "SELECT metric FROM pragma_hnsw_index_info()
-             WHERE catalog_name = current_database() AND
+             WHERE catalog_name = current_database() AND schema_name = 'main' AND
              translate(index_name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') = ?
              LIMIT 1",
             [&key],
@@ -120,7 +120,9 @@ fn name_encoded_metric(name: &str) -> Option<&str> {
     let (prefix, metric) = name.strip_prefix("hnsw_")?.rsplit_once('_')?;
     let (identity, dims) = prefix.rsplit_once('_')?;
     let identifier = |value: &str| {
-        value.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        value.starts_with(|c: char| c.is_ascii_alphabetic())
+            && !value.ends_with('_')
+            && !value.contains("__")
             && value
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'_')
@@ -130,6 +132,7 @@ fn name_encoded_metric(name: &str) -> Option<&str> {
         .any(|(offset, _)| identifier(&identity[..offset]) && identifier(&identity[offset + 1..]));
     (builder_name
         && !dims.is_empty()
+        && (dims.len() == 1 || !dims.starts_with('0'))
         && dims.bytes().all(|b| b.is_ascii_digit())
         && supported_metric(metric))
     .then_some(metric)
