@@ -19,33 +19,78 @@ pub(super) struct HnswIndexInfo {
     metric: String,
 }
 
+// Keep the identifier boundaries and SQL whitespace in sync with schema_constants.py.
+fn ddl_uses_hnsw(mut sql: &str) -> bool {
+    let is_identifier_char =
+        |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '$') || !c.is_ascii();
+    while let Some(first) = sql.chars().next() {
+        if matches!(first, '\'' | '"') {
+            sql = &sql[1..];
+            loop {
+                let Some((_, rest)) = sql.split_once(first) else {
+                    return false;
+                };
+                if let Some(after_escape) = rest.strip_prefix(first) {
+                    sql = after_escape;
+                } else {
+                    sql = rest;
+                    break;
+                }
+            }
+        } else if is_identifier_char(first) {
+            let rest = sql.trim_start_matches(is_identifier_char);
+            let word = &sql[..sql.len() - rest.len()];
+            if word.eq_ignore_ascii_case("USING") && has_hnsw_method(rest) {
+                return true;
+            }
+            sql = rest;
+        } else {
+            sql = &sql[first.len_utf8()..];
+        }
+    }
+    false
+}
+
+fn has_hnsw_method(after_using: &str) -> bool {
+    let is_sql_space = |c: char| matches!(c, ' ' | '\t'..='\r');
+    let method = after_using.trim_start_matches(is_sql_space);
+    if method.len() == after_using.len() {
+        return false;
+    }
+    let expected = if method.starts_with('"') {
+        "\"HNSW\""
+    } else {
+        "HNSW"
+    };
+    let Some((word, rest)) = method.split_at_checked(expected.len()) else {
+        return false;
+    };
+    word.eq_ignore_ascii_case(expected) && rest.trim_start_matches(is_sql_space).starts_with('(')
+}
+
 impl DuckDbHnswBackend {
     fn hnsw_index_names(conn: &Connection) -> Result<Vec<(String, String)>, DbError> {
         let mut stmt = conn.prepare(
-            r#"SELECT index_name, table_name,
-                      regexp_matches(NULLIF(sql, ''), '\bUSING[[:space:]]+(HNSW|"HNSW")[[:space:]]*\(', 'i')
-               FROM duckdb_indexes()
-               WHERE lower(table_name) SIMILAR TO 'embeddings_[0-9]+'
-               AND schema_name = 'main' AND database_name = current_database()"#,
+            "SELECT index_name, table_name, sql
+             FROM duckdb_indexes()
+             WHERE lower(table_name) SIMILAR TO 'embeddings_[0-9]+'
+             AND schema_name = 'main' AND database_name = current_database()",
         )?;
-        let rows: Vec<(String, String, Option<bool>)> = stmt
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, Option<bool>>(2)?,
-                ))
-            })?
+        let rows: Vec<(String, String, Option<String>)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
             .collect::<Result<_, _>>()?;
 
         Ok(rows
             .into_iter()
-            .filter(|(name, _, is_hnsw)| {
-                is_hnsw.unwrap_or_else(|| {
-                    let key = name.to_ascii_lowercase();
-                    key.starts_with("hnsw_") || key.starts_with("idx_hnsw_")
-                })
-            })
+            .filter(
+                |(name, _, sql)| match sql.as_deref().filter(|ddl| !ddl.is_empty()) {
+                    Some(ddl) => ddl_uses_hnsw(ddl),
+                    None => {
+                        let key = name.to_ascii_lowercase();
+                        key.starts_with("hnsw_") || key.starts_with("idx_hnsw_")
+                    }
+                },
+            )
             .map(|(name, table, _)| (name, table))
             .collect())
     }
@@ -497,6 +542,29 @@ pub(super) fn ensure_hnsw_indexes(conn: &Connection, has_vss: bool) -> Result<()
 mod hnsw_tests {
     use super::*;
     use crate::db::DbBackend;
+
+    #[test]
+    fn hnsw_discovery_ignores_method_text_in_plain_index_names() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("test.db").to_string_lossy().into_owned();
+        let mut backend = DuckDbHnswBackend::new(super::super::test_support::config(db_path));
+        backend.open().expect("open");
+        if !backend.has_vss {
+            eprintln!("VSS extension unavailable, skipping");
+            return;
+        }
+        let conn = backend.conn_or_err().expect("conn");
+        DuckDbHnswBackend::ensure_embedding_table_dims(conn, 3).expect("create embeddings_3");
+        conn.execute_batch(
+            r#"CREATE INDEX "x USING HNSW (y" ON embeddings_3 (chunk_id);
+               CREATE INDEX real_hnsw ON embeddings_3 USING HNSW (embedding);"#,
+        )
+        .expect("create ART and HNSW indexes");
+        assert_eq!(
+            DuckDbHnswBackend::hnsw_index_names(conn).expect("discover indexes"),
+            vec![("real_hnsw".to_owned(), "embeddings_3".to_owned())]
+        );
+    }
 
     #[test]
     fn reopening_recovers_dropped_hnsw_name_and_metric() {

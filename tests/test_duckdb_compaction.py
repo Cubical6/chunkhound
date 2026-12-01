@@ -3339,6 +3339,9 @@ class TestIsHnswIndex:
     def test_ddl_with_using_hnsw(self) -> None:
         """CREATE INDEX ... USING HNSW is detected regardless of index name."""
         assert is_hnsw_index("alt_live_idx", "CREATE INDEX alt_live_idx ON t USING HNSW (col)") is True
+        assert is_hnsw_index(
+            'x" USING HNSW (y', 'CREATE INDEX "x"" USING HNSW (y" ON t USING HNSW (col)'
+        ) is True
 
     def test_ddl_case_insensitive(self) -> None:
         """USING HNSW detection is case-insensitive."""
@@ -3356,9 +3359,18 @@ class TestIsHnswIndex:
         """Non-HNSW name with no DDL returns False."""
         assert is_hnsw_index("idx_embeddings_384_chunk_id", None) is False
 
-    def test_non_hnsw_name_with_unrelated_ddl(self) -> None:
-        """Non-HNSW name with non-HNSW DDL returns False."""
-        assert is_hnsw_index("some_idx", "CREATE INDEX some_idx ON t (col)") is False
+    @pytest.mark.parametrize(
+        ("name", "ddl"),
+        [
+            ("some_idx", "CREATE INDEX some_idx ON t (col)"),
+            ("x USING HNSW (y", 'CREATE INDEX "x USING HNSW (y" ON t (col)'),
+            ("idx", 'CREATE INDEX idx ON "t"" USING HNSW (y" (col)'),
+            ("idx", "CREATE INDEX idx ON t ((col || 'it''s USING HNSW (y'))"),
+        ],
+    )
+    def test_non_hnsw_name_with_unrelated_ddl(self, name: str, ddl: str) -> None:
+        """Quoted identifiers and literals cannot turn a plain index into HNSW."""
+        assert is_hnsw_index(name, ddl) is False
 
 
 def test_compaction_preserves_all_canonical_tables_behaviorally(

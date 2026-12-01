@@ -147,7 +147,14 @@ def _embedding_indexes_where_clause(
     return " AND ".join(filters)
 
 
-_HNSW_INDEX_METHOD = re.compile(r'\bUSING\s+(?:HNSW|"HNSW")\s*\(', re.IGNORECASE)
+# Consume quoted segments (including doubled quotes) before looking at USING.
+# Keep the identifier boundaries and SQL whitespace in sync with hnsw.rs.
+_INDEX_DDL_TOKEN = re.compile(
+    r'''"(?:[^"]|"")*"?|'(?:[^']|'')*'?'''
+    r"|(?P<using>(?<![a-z0-9_$\x80-\U0010ffff])USING)",
+    re.IGNORECASE | re.ASCII,
+)
+_HNSW_INDEX_METHOD = re.compile(r'\s+(?:HNSW|"HNSW")\s*\(', re.IGNORECASE | re.ASCII)
 
 
 def is_hnsw_index(index_name: str, create_sql: str | None) -> bool:
@@ -157,7 +164,11 @@ def is_hnsw_index(index_name: str, create_sql: str | None) -> bool:
     prefixes only when the DDL is unavailable.
     """
     if create_sql:
-        return _HNSW_INDEX_METHOD.search(create_sql) is not None
+        return any(
+            token.lastgroup == "using"
+            and _HNSW_INDEX_METHOD.match(create_sql, token.end()) is not None
+            for token in _INDEX_DDL_TOKEN.finditer(create_sql)
+        )
     return duckdb_identifier_key(index_name).startswith(("hnsw_", "idx_hnsw_"))
 
 
