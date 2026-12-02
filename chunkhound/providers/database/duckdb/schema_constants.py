@@ -7,6 +7,7 @@ embedding_repository.py (upsert fallback path).
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 # ── Schema version ──────────────────────────────────────────────────────
@@ -17,12 +18,43 @@ _SCHEMA_VERSION_TABLE_COLUMNS: str = """\
     description TEXT
 """
 
+# Optional journal for in-progress HNSW rebuilds. Keep this on-disk format
+# in sync with src/db/duckdb_backend/hnsw.rs.
+HNSW_REBUILD_TABLE = "chunkhound_hnsw_rebuild"
+HNSW_REBUILD_COLUMNS = (
+    "index_name VARCHAR PRIMARY KEY, "
+    "table_name VARCHAR NOT NULL, metric VARCHAR NOT NULL"
+)
+
 # Canonical statically-named tables that compaction must preserve.
 # Embedding tables (embeddings_<dims>) are discovered dynamically from
-# information_schema and are NOT included here.  When adding a new
-# statically-named canonical table, add it here AND update
-# _compact_copy_data in duckdb_provider.py to CREATE + INSERT it.
-CANONICAL_TABLE_NAMES: set[str] = {"schema_version", "files", "chunks"}
+# information_schema and are NOT included here. When adding a new
+# statically-named canonical table, also update _compact_copy_data to copy it.
+CANONICAL_TABLE_NAMES: set[str] = {
+    "schema_version",
+    "files",
+    "chunks",
+    HNSW_REBUILD_TABLE,
+}
+
+
+_IDENTIFIER_CASE_MAP = str.maketrans(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz"
+)
+
+
+def duckdb_identifier_key(name: str) -> str:
+    """DuckDB identifiers fold ASCII case, even when quoted."""
+    return name.translate(_IDENTIFIER_CASE_MAP)
+
+
+def has_hnsw_rebuild_journal(conn: Any) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM information_schema.tables "
+        "WHERE table_catalog = current_database() AND table_schema = 'main' "
+        "AND table_type = 'BASE TABLE' AND lower(table_name) = ?",
+        [HNSW_REBUILD_TABLE],
+    ).fetchone() is not None
 
 
 # ── Files table ─────────────────────────────────────────────────────────
@@ -70,9 +102,7 @@ _DUCKDB_DEFAULT_SCHEMA = "main"
 
 # Catalogs and schemas that the WHERE clause helpers accept.
 # Input validation prevents SQL injection from malformed identifiers.
-# If adding a new catalog or schema, add it here AND update the
-# docstring of _executor_get_existing_vector_indexes_from_catalog
-# in duckdb_provider.py to list valid catalogs explicitly.
+# Add new catalog or schema names here before using them in these helpers.
 VALID_CATALOGS: set[str] = {"main", "src"}
 VALID_SCHEMAS: set[str] = {"main"}
 
@@ -97,7 +127,7 @@ def _embedding_tables_where_clause(
         _assert_allowed_identifier(catalog, VALID_CATALOGS, "catalog")
         filters.append(f"table_catalog = '{catalog}'")
     filters.append(
-        f"table_name SIMILAR TO '{EMBEDDING_TABLE_SIMILAR_PATTERN}'"
+        f"lower(table_name) SIMILAR TO '{EMBEDDING_TABLE_SIMILAR_PATTERN}'"
     )
     return " AND ".join(filters)
 
@@ -113,19 +143,47 @@ def _embedding_indexes_where_clause(
     if catalog is not None:
         _assert_allowed_identifier(catalog, VALID_CATALOGS, "catalog")
         filters.append(f"database_name = '{catalog}'")
-    filters.append(f"table_name SIMILAR TO '{EMBEDDING_TABLE_SIMILAR_PATTERN}'")
+    filters.append(f"lower(table_name) SIMILAR TO '{EMBEDDING_TABLE_SIMILAR_PATTERN}'")
     return " AND ".join(filters)
+
+
+# Consume quoted segments (including doubled quotes) before looking at USING.
+# Keep the identifier boundaries and SQL whitespace in sync with hnsw.rs.
+_INDEX_DDL_TOKEN = re.compile(
+    r'''"(?:[^"]|"")*"?|'(?:[^']|'')*'?'''
+    r"|(?P<using>(?<![a-z0-9_$\x80-\U0010ffff])USING)",
+    re.IGNORECASE | re.ASCII,
+)
+_HNSW_INDEX_METHOD = re.compile(r'\s+(?:HNSW|"HNSW")\s*\(', re.IGNORECASE | re.ASCII)
 
 
 def is_hnsw_index(index_name: str, create_sql: str | None) -> bool:
     """Return True when index metadata describes an HNSW index.
 
-    Checks ``USING HNSW`` in the DDL first (handles custom-named indexes
-    like ``alt_live_idx``), then falls back to canonical name prefixes.
+    Checks the index method in the DDL, falling back to canonical name
+    prefixes only when the DDL is unavailable.
     """
-    if create_sql and "USING HNSW" in create_sql.upper():
-        return True
-    return index_name.startswith("hnsw_") or index_name.startswith("idx_hnsw_")
+    if create_sql:
+        return any(
+            token.lastgroup == "using"
+            and _HNSW_INDEX_METHOD.match(create_sql, token.end()) is not None
+            for token in _INDEX_DDL_TOKEN.finditer(create_sql)
+        )
+    return duckdb_identifier_key(index_name).startswith(("hnsw_", "idx_hnsw_"))
+
+
+def hnsw_index_names(
+    conn: Any, table_name: str | None = None
+) -> list[tuple[str, str]]:
+    """Read (index name, table name) pairs without consulting VSS metrics."""
+    results = conn.execute(
+        "SELECT index_name, table_name, sql FROM duckdb_indexes() "
+        f"WHERE {_embedding_indexes_where_clause()} "
+        "AND database_name = current_database() "
+        + ("AND lower(table_name) = ?" if table_name is not None else ""),
+        [duckdb_identifier_key(table_name)] if table_name is not None else [],
+    ).fetchall()
+    return [(name, table) for name, table, sql in results if is_hnsw_index(name, sql)]
 
 
 def fallback_embedding_tables(connection: Any) -> list[str]:
@@ -201,7 +259,7 @@ def _embedding_dims_from_table_name(table_name: str) -> int | None:
     Returns None if the table name doesn't match the ``embeddings_{dims}``
     pattern (e.g. a non-embedding or unexpected table).
     """
-    if not table_name.startswith("embeddings_"):
+    if not duckdb_identifier_key(table_name).startswith("embeddings_"):
         return None
     try:
         return int(table_name[11:])

@@ -5,6 +5,7 @@ from typing import Any
 
 from loguru import logger
 
+from chunkhound.core.exceptions import DatabaseError
 from chunkhound.core.models import Embedding
 from chunkhound.providers.database.duckdb.connection_manager import (
     DuckDBConnectionManager,
@@ -17,7 +18,8 @@ from chunkhound.providers.database.duckdb.schema_constants import (
     _embedding_table_name,
     _embedding_unique_index_name,
     fallback_embedding_tables,
-    is_hnsw_index,
+    has_hnsw_rebuild_journal,
+    hnsw_index_names,
 )
 
 
@@ -119,11 +121,6 @@ class DuckDBEmbeddingRepository:
             SET embedding = EXCLUDED.embedding, dims = EXCLUDED.dims
         """
 
-    @staticmethod
-    def _quote_duckdb_identifier(identifier: str) -> str:
-        """Quote a DuckDB identifier safely."""
-        return f'"{identifier.replace(chr(34), chr(34) * 2)}"'
-
     def _fallback_index_exists(
         self, conn: Any, table_name: str, index_name: str
     ) -> bool:
@@ -137,25 +134,6 @@ class DuckDBEmbeddingRepository:
             [table_name, index_name],
         ).fetchone()
         return result is not None
-
-    def _get_fallback_hnsw_indexes(
-        self, conn: Any, table_name: str
-    ) -> list[dict[str, str | None]]:
-        """Discover exact HNSW index identity for a fallback embedding table."""
-        rows = conn.execute(
-            "SELECT index_name, sql "
-            "FROM duckdb_indexes() "
-            f"WHERE {_embedding_indexes_where_clause()} "
-            "AND table_name = ? "
-            "ORDER BY index_name",
-            [table_name],
-        ).fetchall()
-        indexes: list[dict[str, str | None]] = []
-        for index_name, create_sql in rows:
-            if not is_hnsw_index(index_name, create_sql):
-                continue
-            indexes.append({"index_name": index_name, "create_sql": create_sql})
-        return indexes
 
     def _get_fallback_duplicate_row_ids(self, conn: Any, table_name: str) -> list[int]:
         """Return duplicate row ids that block the unique upsert contract."""
@@ -207,19 +185,12 @@ class DuckDBEmbeddingRepository:
             return
 
         duplicate_row_ids = self._get_fallback_duplicate_row_ids(conn, table_name)
-        hnsw_indexes = self._get_fallback_hnsw_indexes(conn, table_name)
-
         transaction_started = False
         try:
             if manage_transaction:
                 conn.execute("BEGIN TRANSACTION")
                 transaction_started = True
-            for index_info in hnsw_indexes:
-                conn.execute(
-                    "DROP INDEX IF EXISTS "
-                    f"{self._quote_duckdb_identifier(str(index_info['index_name']))}"
-                )
-
+            # Catalog SQL omits the metric; maintain the live indexes in place.
             if duplicate_row_ids:
                 self._delete_rows_by_id(conn, table_name, duplicate_row_ids)
 
@@ -229,11 +200,6 @@ class DuckDBEmbeddingRepository:
                 ON {table_name}(chunk_id, provider, model)
                 """
             )
-
-            for index_info in hnsw_indexes:
-                create_sql = index_info["create_sql"]
-                if create_sql:
-                    conn.execute(create_sql)
 
             if transaction_started:
                 conn.execute("COMMIT")
@@ -458,10 +424,24 @@ class DuckDBEmbeddingRepository:
                 f"🔍 Small batch: preserving HNSW indexes for semantic search ({actual_batch_size} < {hnsw_threshold})"
             )
 
+        transaction_started = False
         try:
             total_inserted = 0
             start_time = time.time()
-            transaction_started = False
+            dropped_indexes: list[dict[str, Any]] = []
+            if use_hnsw_optimization and self._provider_instance and hasattr(
+                self._provider_instance, "get_existing_vector_indexes"
+            ):
+                try:
+                    get_indexes = self._provider_instance.get_existing_vector_indexes
+                    dropped_indexes = get_indexes(table_name)
+                except DatabaseError as error:
+                    if error.operation != "read HNSW metric":
+                        raise
+                    logger.warning(
+                        f"Skipping HNSW drop/recreate on {table_name}; "
+                        f"inserting with its indexes in place: {error}"
+                    )
 
             if manage_transaction:
                 conn.execute("BEGIN TRANSACTION")
@@ -471,17 +451,6 @@ class DuckDBEmbeddingRepository:
                 logger.debug(
                     f"🔧 Large batch detected ({actual_batch_size} embeddings >= {hnsw_threshold}), applying HNSW optimization"
                 )
-
-                dropped_indexes: list[dict[str, Any]] = []
-
-                if self._provider_instance and hasattr(
-                    self._provider_instance, "get_existing_vector_indexes"
-                ):
-                    dropped_indexes = [
-                        index_info
-                        for index_info in self._provider_instance.get_existing_vector_indexes()
-                        if index_info["table_name"] == table_name
-                    ]
 
                 try:
                     if dropped_indexes:
@@ -559,15 +528,10 @@ class DuckDBEmbeddingRepository:
                 if self._provider_instance and hasattr(
                     self._provider_instance, "get_existing_vector_indexes"
                 ):
-                    existing_indexes = (
-                        self._provider_instance.get_existing_vector_indexes()
-                    )
                     dims = first_embedding["dims"]
-
-                    # Check if any index exists for this dimension (standard or custom)
-                    index_exists = any(idx["dims"] == dims for idx in existing_indexes)
-
-                    if not index_exists:
+                    if not hnsw_index_names(
+                        conn, table_name
+                    ) and not has_hnsw_rebuild_journal(conn):
                         logger.warning(
                             f"🔍 No HNSW index found for {dims}D embeddings, creating one now"
                         )
@@ -595,7 +559,7 @@ class DuckDBEmbeddingRepository:
             insert_time = time.time() - start_time
             logger.debug(f"⚡ Batch INSERT completed in {insert_time:.3f}s")
 
-            if use_hnsw_optimization:
+            if dropped_indexes:
                 logger.debug(
                     f"🏆 HNSW-optimized batch insert: {total_inserted} embeddings in {insert_time:.3f}s ({total_inserted / insert_time:.1f} embeddings/sec) - Expected 10-20x speedup achieved!"
                 )
