@@ -49,7 +49,7 @@ from tree_sitter import Node as TSNode
 
 from chunkhound.core.types.common import Language
 from chunkhound.parsers.mappings.base import MAX_CONSTANT_VALUE_LENGTH, BaseMapping
-from chunkhound.parsers.universal_engine import UniversalConcept
+from chunkhound.parsers.universal_engine import TOP_LEVEL_STATEMENT, UniversalConcept
 
 
 class PHPMapping(BaseMapping):
@@ -183,6 +183,10 @@ class PHPMapping(BaseMapping):
 
         elif concept == UniversalConcept.BLOCK:
             return """
+            (namespace_definition
+                body: (_ (_) @block @namespace_statement)
+            )
+
             (if_statement
                 body: (compound_statement) @block
             )
@@ -319,7 +323,7 @@ class PHPMapping(BaseMapping):
                 line = node.start_point[0] + 1
                 if node.type == "namespace_definition":
                     return f"namespace_line_{line}"
-                if "use " in self.get_node_text(node, source):
+                if node.type == "namespace_use_declaration":
                     return f"use_line_{line}"
             return "unnamed_import"
 
@@ -343,6 +347,13 @@ class PHPMapping(BaseMapping):
 
         if concept == UniversalConcept.BLOCK and "block" in captures:
             node = captures["block"]
+            # Direct namespace children already extracted as other concepts.
+            if "namespace_statement" in captures and node.type in {
+                "namespace_use_declaration", "comment", "function_definition",
+                "class_declaration", "interface_declaration", "trait_declaration",
+                "const_declaration",
+            }:
+                return ""
             return self.get_node_text(node, source)
         elif "definition" in captures:
             node = captures["definition"]
@@ -372,6 +383,20 @@ class PHPMapping(BaseMapping):
         """
         source = content.decode("utf-8")
         metadata: dict[str, Any] = {}
+
+        # Identify the actual braced block, not its potentially repeated name.
+        node = captures.get("definition") or captures.get("block")
+        while node is not None:
+            if (
+                node.type == "namespace_definition"
+                and node.child_by_field_name("body") is not None
+            ):
+                metadata["php_namespace_scope"] = node.start_byte
+                break
+            node = node.parent
+
+        if "namespace_statement" in captures:
+            metadata[TOP_LEVEL_STATEMENT] = True
 
         if concept == UniversalConcept.DEFINITION:
             def_node = captures.get("definition")

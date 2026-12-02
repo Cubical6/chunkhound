@@ -585,7 +585,9 @@ class UniversalParser:
             last_chunk = current_group[-1]
             line_gap = chunk.start_line - last_chunk.end_line
 
-            if line_gap <= 1:
+            if line_gap <= 1 and last_chunk.metadata.get(
+                "php_namespace_scope"
+            ) == chunk.metadata.get("php_namespace_scope"):
                 # Comments are consecutive - can merge
                 current_group.append(chunk)
             else:
@@ -619,8 +621,13 @@ class UniversalParser:
             return True
 
         last_chunk = current_group[-1]
-        # Respect standalone imports in this grouping pass as well as the greedy pass.
-        if candidate.concept == UniversalConcept.IMPORT and any(
+        if last_chunk.metadata.get("php_namespace_scope") != candidate.metadata.get(
+            "php_namespace_scope"
+        ):
+            return False
+
+        # Respect the same standalone-chunk flag as the greedy pass.
+        if any(
             chunk.metadata.get("prevent_merge_across_concepts")
             for chunk in (last_chunk, candidate)
         ):
@@ -758,7 +765,12 @@ class UniversalParser:
             prevent_key = "prevent_merge_across_concepts"
             current_prevents_merge = current_chunk.metadata.get(prevent_key, False)
             next_prevents_merge = next_chunk.metadata.get(prevent_key, False)
-            if current_prevents_merge or next_prevents_merge:
+            if (
+                current_prevents_merge
+                or next_prevents_merge
+                or current_chunk.metadata.get("php_namespace_scope")
+                != next_chunk.metadata.get("php_namespace_scope")
+            ):
                 result.append(current_chunk)
                 current_chunk = next_chunk
                 continue
