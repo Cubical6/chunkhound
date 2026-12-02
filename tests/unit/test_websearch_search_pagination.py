@@ -23,6 +23,12 @@ from loguru import logger
 
 from chunkhound.utils import websearch_core as ws_mod
 
+
+@pytest.fixture(autouse=True)
+def isolated_provider(monkeypatch):
+    monkeypatch.delenv("CHUNKHOUND_WEBSEARCH_PROVIDER", raising=False)
+    monkeypatch.delenv("CHUNKHOUND_WEBSEARCH_BRAVE_API_KEY", raising=False)
+
 # ---------------------------------------------------------------------------
 # HTML fixture builders
 # ---------------------------------------------------------------------------
@@ -242,7 +248,8 @@ def _install_search_stub(
     """
     calls: list[tuple[str, int]] = []
 
-    def fake_search(query, limit=30, progress_callback=None, *, cancel_event=None):
+    def fake_search(query, limit=30, progress_callback=None, *, cancel_event=None,
+                    partial_failure_callback=None):
         calls.append((query, limit))
         val = responses[query]
         if isinstance(val, Exception):

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import urllib.error
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from typing import Any
 
@@ -112,6 +113,18 @@ async def run_websearch(
     deadline = loop.time() + total
 
     async def _run() -> tuple[dict[str, Any], list[str]]:
+        provider = websearch_provider()
+        warnings: list[str] = []
+
+        def report_failure(q: str, error: WebSearchQueryError) -> None:
+            if failure_callback is not None:
+                failure_callback(q, error)
+            else:
+                detail = (
+                    error.reason if isinstance(error, urllib.error.URLError) else error
+                )
+                warnings.append(f"{provider} query failed ({q!r}): {detail}")
+
         discovery_s = websearch_discovery_timeout(total)
 
         async def discover() -> list[tuple[str, str, str]]:
@@ -122,7 +135,7 @@ async def run_websearch(
                 queries,
                 limit,
                 progress_callback,
-                failure_callback=failure_callback,
+                failure_callback=report_failure,
             )
 
         discovery_task = asyncio.create_task(discover())
@@ -144,7 +157,6 @@ async def run_websearch(
         if progress_callback is not None:
             progress_callback(f"Found {len(results)} results, fetching content...")
 
-        warnings: list[str] = []
         fetched_pages = fetch_pages(
             [url for _, url, _ in results],
             progress_callback,

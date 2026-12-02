@@ -1,6 +1,7 @@
 """Brave search contracts; all HTTP traffic is faked at urlopen."""
 
 import argparse
+import http.client
 import json
 import threading
 import urllib.error
@@ -145,6 +146,60 @@ async def test_default_provider_remains_duckduckgo(monkeypatch, provider):
     monkeypatch.setattr(core.urllib.request, "urlopen", urlopen)
     assert await core.search_multi(["q"], 5) == []
     assert calls == ["https://html.duckduckgo.com/html/"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["duckduckgo", "brave"])
+@pytest.mark.parametrize(
+    "error", [TimeoutError, ConnectionResetError, http.client.IncompleteRead]
+)
+@pytest.mark.parametrize("empty", [False, True])
+async def test_transport_failure_continues_to_next_query(
+    monkeypatch, provider, error, empty
+):
+    monkeypatch.setenv("CHUNKHOUND_WEBSEARCH_PROVIDER", provider)
+    monkeypatch.setenv("CHUNKHOUND_WEBSEARCH_BRAVE_API_KEY", "test-key")
+    failure = error(b"partial") if error is http.client.IncompleteRead else error()
+    if provider == "brave":
+        response = page(0, 0 if empty else 1, False)
+    else:
+        response = Response(
+            b""
+            if empty
+            else (
+                b'<a class="result__a" href="https://example.com/0">Title</a>'
+                b'<a class="result__snippet">Snippet</a>'
+            )
+        )
+    broken = Response(b"")
+    broken.read = Mock(side_effect=failure)
+    urlopen = Mock(side_effect=[broken, response])
+    monkeypatch.setattr(core.urllib.request, "urlopen", urlopen)
+    failures = Mock()
+    if empty:
+        with pytest.raises(core.WebSearchError, match="connection failed"):
+            await core.search_multi(["bad", "next"], 5, failure_callback=failures)
+    else:
+        rows = await core.search_multi(["bad", "next"], 5, failure_callback=failures)
+        assert [row[1] for row in rows] == ["https://example.com/0"]
+    assert urlopen.call_count == 2
+    assert failures.call_count == 1
+    assert failures.call_args.args[0] == "bad"
+
+
+@pytest.mark.parametrize(
+    "body, message",
+    [
+        (b"not JSON", "invalid JSON"),
+        (None, "maximum page size"),
+    ],
+)
+def test_brave_response_errors_are_distinct(monkeypatch, body, message):
+    monkeypatch.setenv("CHUNKHOUND_WEBSEARCH_BRAVE_API_KEY", "test-key")
+    response = Response(body if body is not None else b"x" * (core._MAX_PAGE_BYTES + 1))
+    monkeypatch.setattr(core.urllib.request, "urlopen", lambda *a, **kw: response)
+    with pytest.raises(core.WebSearchError, match=message):
+        core.search_brave("q")
 
 
 @pytest.mark.asyncio

@@ -12,6 +12,33 @@ from chunkhound.utils.websearch_pipeline import (
 )
 
 
+@pytest.fixture(autouse=True)
+def isolated_provider(monkeypatch):
+    monkeypatch.delenv("CHUNKHOUND_WEBSEARCH_PROVIDER", raising=False)
+    monkeypatch.delenv("CHUNKHOUND_WEBSEARCH_BRAVE_API_KEY", raising=False)
+
+
+@pytest.mark.asyncio
+async def test_invalid_provider_fails_before_expansion(monkeypatch):
+    from chunkhound.utils.websearch_core import WebSearchConfigError
+
+    monkeypatch.setenv("CHUNKHOUND_WEBSEARCH_PROVIDER", "unsupported")
+    expand = AsyncMock()
+    monkeypatch.setattr(
+        "chunkhound.utils.websearch_expansion.expand_web_queries", expand
+    )
+    with pytest.raises(WebSearchConfigError, match="CHUNKHOUND_WEBSEARCH_PROVIDER"):
+        await run_websearch(
+            "q",
+            limit=1,
+            config=None,
+            embedding_manager=None,
+            llm_manager=None,
+            timeout_s=4,
+        )
+    expand.assert_not_called()
+
+
 def test_discovery_timeout_is_a_quarter_capped_at_60() -> None:
     assert websearch_discovery_timeout(600) == 60.0
     assert websearch_discovery_timeout(80) == 20.0

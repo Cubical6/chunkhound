@@ -12,6 +12,7 @@ import asyncio
 import base64
 import html
 import html.parser
+import http.client
 import itertools
 import json
 import math
@@ -1096,6 +1097,7 @@ def search(
     progress_callback: Callable[[str], None] | None = None,
     *,
     cancel_event: threading.Event | None = None,
+    partial_failure_callback: Callable[[WebSearchBlockedError], None] | None = None,
 ) -> list[tuple[str, str, str]]:
     results: list[tuple[str, str, str]] = []
     params: dict[str, str] = {"q": query, "b": ""}  # b = submit button name
@@ -1104,7 +1106,22 @@ def search(
         page_num += 1
         if progress_callback:
             progress_callback(f"Fetching page {page_num}...")
-        page = _fetch(params)
+        try:
+            page = _fetch(params)
+        except WebSearchBlockedError:
+            if not results:
+                raise
+            error = WebSearchBlockedError(
+                "Web search blocked: DuckDuckGo returned a bot check "
+                "(HTTP 202); returning earlier pages"
+            )
+            if partial_failure_callback is not None:
+                partial_failure_callback(error)
+            else:
+                logger.warning(str(error))
+            break
+        except (TimeoutError, ConnectionResetError, http.client.IncompleteRead):
+            raise WebSearchError("DuckDuckGo web search connection failed") from None
         if cancel_event is not None and cancel_event.is_set():
             break
         rp = _ResultParser()
@@ -1138,7 +1155,10 @@ def _request_brave(
     global _brave_next_request_at
     retry = True
     while True:
-        with _brave_request_lock:
+        while not _brave_request_lock.acquire(timeout=0.1):
+            if cancel_event is not None and cancel_event.is_set():
+                return None
+        try:
             if cancel_event is not None and cancel_event.is_set():
                 return None
             wait = _brave_next_request_at - time.monotonic()
@@ -1165,6 +1185,8 @@ def _request_brave(
                         delay, _BRAVE_MAX_PACING_DELAY
                     )
                 continue
+        finally:
+            _brave_request_lock.release()
         # Don't hold the request lock while pacing. Recheck the deadline after
         # waking: another caller may have sent a request and advanced it.
         if cancel_event is None:
@@ -1215,7 +1237,6 @@ def search_brave(
             body = _request_brave(request, cancel_event)
             if body is None or (cancel_event is not None and cancel_event.is_set()):
                 break
-            payload = json.loads(body)
         except urllib.error.HTTPError as exc:
             auth_error = exc.code in (401, 403)
             if exc.code == 422:
@@ -1223,7 +1244,13 @@ def search_brave(
                 # Inspect only the code, never echo the body (it may contain secrets).
                 try:
                     code = json.loads(_read_bounded(exc)).get("error", {}).get("code")
-                except (ValueError, AttributeError):
+                except (
+                    ValueError,
+                    AttributeError,
+                    TimeoutError,
+                    ConnectionResetError,
+                    http.client.IncompleteRead,
+                ):
                     code = None
                 auth_error = code in (
                     "SUBSCRIPTION_TOKEN_INVALID",
@@ -1244,6 +1271,12 @@ def search_brave(
         except urllib.error.URLError:
             # Do not forward provider error text or request headers to logs.
             raise urllib.error.URLError("Brave web search connection failed") from None
+        except (TimeoutError, ConnectionResetError, http.client.IncompleteRead):
+            raise WebSearchError("Brave web search connection failed") from None
+        except ValueError as exc:
+            raise WebSearchError(f"Brave web search: {exc}") from None
+        try:
+            payload = json.loads(body)
         except ValueError:
             raise WebSearchError("Brave web search returned invalid JSON") from None
         try:
@@ -1289,7 +1322,12 @@ def _normalize_url(raw: str) -> str:
 def websearch_provider() -> str:
     """Return the configured provider name, defaulting blank values to DuckDuckGo."""
     provider = os.environ.get("CHUNKHOUND_WEBSEARCH_PROVIDER", "").strip().lower()
-    return provider or "duckduckgo"
+    provider = provider or "duckduckgo"
+    if provider not in ("duckduckgo", "brave"):
+        raise WebSearchConfigError(
+            "CHUNKHOUND_WEBSEARCH_PROVIDER must be duckduckgo or brave"
+        )
+    return provider
 
 
 async def search_multi(
@@ -1316,22 +1354,31 @@ async def search_multi(
     the result set.
 
     Report per-query provider and network failures via ``failure_callback``
-    (or log a warning) and continue. If every query failed, re-raise the
-    first failure. Configuration and authentication errors abort immediately.
+    (or log a warning) and continue, retaining earlier DDG pages on a block.
+    If no results remain and any query failed, re-raise the first failure.
+    Configuration and authentication errors abort immediately.
     """
     provider = websearch_provider()
-    if provider not in ("duckduckgo", "brave"):
-        raise WebSearchConfigError(
-            "CHUNKHOUND_WEBSEARCH_PROVIDER must be duckduckgo or brave"
-        )
-    search_backend = search_brave if provider == "brave" else search
     if not queries:
         return []
     queries = list(dict.fromkeys(queries))  # dedupe identical strings; preserves order
     n = len(queries)
     batches: list[list[tuple[str, str, str]]] = []
     first_error: WebSearchQueryError | None = None
-    successes = 0
+
+    def report_failure(q: str, error: WebSearchQueryError) -> None:
+        nonlocal first_error
+        if first_error is None:
+            first_error = error
+        if failure_callback is not None:
+            failure_callback(q, error)
+        else:
+            detail = error.reason if isinstance(error, urllib.error.URLError) else error
+            logger.warning(
+                f"{provider} query failed ({q!r}): {detail}; "
+                "continuing with remaining queries"
+            )
+
     cancel_event = threading.Event()
     try:
         for i, q in enumerate(queries, start=1):
@@ -1344,33 +1391,34 @@ async def search_multi(
                     progress_callback(f"{prefix}{msg}")
 
             try:
-                batch = await asyncio.to_thread(
-                    search_backend,
-                    q,
-                    limit,
-                    per_query_progress,
-                    cancel_event=cancel_event,
-                )
+                partial_errors: list[WebSearchBlockedError] = []
+                if provider == "brave":
+                    batch = await asyncio.to_thread(
+                        search_brave,
+                        q,
+                        limit,
+                        per_query_progress,
+                        cancel_event=cancel_event,
+                    )
+                else:
+                    batch = await asyncio.to_thread(
+                        search,
+                        q,
+                        limit,
+                        per_query_progress,
+                        cancel_event=cancel_event,
+                        partial_failure_callback=partial_errors.append,
+                    )
             except WebSearchConfigError:
                 raise
             except (WebSearchError, urllib.error.URLError) as e:
-                if failure_callback is not None:
-                    failure_callback(q, e)
-                else:
-                    detail = e.reason if isinstance(e, urllib.error.URLError) else e
-                    logger.warning(
-                        f"{provider} query failed ({q!r}): {detail}; "
-                        "continuing with remaining queries"
-                    )
-                if first_error is None:
-                    first_error = e
+                report_failure(q, e)
                 continue
-            successes += 1
+            for error in partial_errors:
+                report_failure(q, error)
             batches.append(batch)
     finally:
         cancel_event.set()
-    if successes == 0 and first_error is not None:
-        raise first_error
     seen: dict[str, tuple[str, str, str]] = {}
     for rank_row in itertools.zip_longest(*batches):
         for row in rank_row:
@@ -1379,4 +1427,7 @@ async def search_multi(
             key = _normalize_url(row[1])
             if key not in seen:
                 seen[key] = row
-    return list(seen.values())[:limit]
+    results = list(seen.values())[:limit]
+    if not results and first_error is not None:
+        raise first_error
+    return results

@@ -12,6 +12,12 @@ from chunkhound.services import web_research_service
 from chunkhound.utils import websearch_core, websearch_expansion
 
 
+@pytest.fixture(autouse=True)
+def isolated_provider(monkeypatch):
+    monkeypatch.delenv("CHUNKHOUND_WEBSEARCH_PROVIDER", raising=False)
+    monkeypatch.delenv("CHUNKHOUND_WEBSEARCH_BRAVE_API_KEY", raising=False)
+
+
 def make_args(
     query: str = "q", previous_query: str | None = None
 ) -> argparse.Namespace:
