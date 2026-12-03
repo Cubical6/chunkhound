@@ -73,6 +73,8 @@ pub enum DbError {
     Io(#[from] std::io::Error),
     #[error("json: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("HNSW rebuild blocked for {index_name:?}: {reason}")]
+    HnswRebuildBlocked { index_name: String, reason: String },
     #[error("{0}")]
     Other(String),
 }
