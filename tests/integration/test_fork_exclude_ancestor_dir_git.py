@@ -27,6 +27,7 @@ def _git_init_and_commit(repo: Path) -> None:
     )
     _git(repo, "config", "user.email", "ci@example.com")
     _git(repo, "config", "user.name", "CI")
+    _git(repo, "config", "commit.gpgsign", "false")
     _git(repo, "add", "-A")
     _git(repo, "commit", "-m", "init")
 
