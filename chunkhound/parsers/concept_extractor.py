@@ -164,8 +164,10 @@ class ConceptExtractor:
         if not def_node:
             return None
 
+        # A query can bound a partial definition with an explicit end capture.
+        end_node = captures.get("chunk_end", def_node)
         start_line = def_node.start_point[0] + 1
-        end_line = def_node.end_point[0] + 1
+        end_line = end_node.end_point[0] + 1
 
         return UniversalChunk(
             concept=concept,

@@ -62,7 +62,7 @@ def _deduplicate_exact_content(chunks: Sequence[Chunk | dict]) -> list[Chunk | d
     Uses hash table for O(n) performance instead of O(n²) nested loops.
     """
     # Build hash table: content_hash -> list of chunks with that hash
-    hash_to_chunks: dict[int, list[Chunk | dict]] = defaultdict(list)
+    hash_to_chunks: dict[tuple[int, int | None], list[Chunk | dict]] = defaultdict(list)
 
     for chunk in chunks:
         content = _get_chunk_content(chunk)
@@ -73,7 +73,10 @@ def _deduplicate_exact_content(chunks: Sequence[Chunk | dict]) -> list[Chunk | d
 
         # Use xxHash3-64 for fast, collision-resistant hashing
         content_hash = xxhash.xxh3_64(normalized.encode("utf-8")).intdigest()
-        hash_to_chunks[content_hash].append(chunk)
+        # Identical PHP code in different braced namespaces is distinct code.
+        metadata = chunk.get("metadata") if isinstance(chunk, dict) else chunk.metadata
+        scope = (metadata or {}).get("php_namespace_scope")
+        hash_to_chunks[(content_hash, scope)].append(chunk)
 
     # For each hash, keep only the chunk with highest specificity
     result = []

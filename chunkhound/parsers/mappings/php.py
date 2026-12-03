@@ -49,7 +49,7 @@ from tree_sitter import Node as TSNode
 
 from chunkhound.core.types.common import Language
 from chunkhound.parsers.mappings.base import MAX_CONSTANT_VALUE_LENGTH, BaseMapping
-from chunkhound.parsers.universal_engine import UniversalConcept
+from chunkhound.parsers.universal_engine import TOP_LEVEL_STATEMENT, UniversalConcept
 
 
 class PHPMapping(BaseMapping):
@@ -183,6 +183,10 @@ class PHPMapping(BaseMapping):
 
         elif concept == UniversalConcept.BLOCK:
             return """
+            (namespace_definition
+                body: (_ (_) @block @namespace_statement)
+            )
+
             (if_statement
                 body: (compound_statement) @block
             )
@@ -210,11 +214,24 @@ class PHPMapping(BaseMapping):
             """
 
         elif concept == UniversalConcept.IMPORT:
+            # A braced namespace contributes only its header, not its body.
             return """
             (namespace_use_declaration) @definition
 
             (namespace_definition
                 name: (namespace_name) @namespace_name
+                !body
+            ) @definition
+
+            (namespace_definition
+                name: (namespace_name) @namespace_name @chunk_end
+                body: (_)
+            ) @definition
+
+            (namespace_definition
+                "namespace" @chunk_end
+                !name
+                body: (_)
             ) @definition
             """
 
@@ -304,11 +321,10 @@ class PHPMapping(BaseMapping):
             elif "definition" in captures:
                 node = captures["definition"]
                 line = node.start_point[0] + 1
-                text = self.get_node_text(node, source).strip()
-                if "use " in text:
-                    return f"use_line_{line}"
-                elif "namespace " in text:
+                if node.type == "namespace_definition":
                     return f"namespace_line_{line}"
+                if node.type == "namespace_use_declaration":
+                    return f"use_line_{line}"
             return "unnamed_import"
 
         # For STRUCTURE or any unknown concept
@@ -331,9 +347,19 @@ class PHPMapping(BaseMapping):
 
         if concept == UniversalConcept.BLOCK and "block" in captures:
             node = captures["block"]
+            # Direct namespace children already extracted as other concepts.
+            if "namespace_statement" in captures and node.type in {
+                "namespace_use_declaration", "comment", "function_definition",
+                "class_declaration", "interface_declaration", "trait_declaration",
+                "const_declaration",
+            }:
+                return ""
             return self.get_node_text(node, source)
         elif "definition" in captures:
             node = captures["definition"]
+            if concept == UniversalConcept.IMPORT and "chunk_end" in captures:
+                end = captures["chunk_end"].end_byte
+                return content[node.start_byte : end].decode("utf-8")
             return self.get_node_text(node, source)
         elif captures:
             # Use the first available capture
@@ -357,6 +383,20 @@ class PHPMapping(BaseMapping):
         """
         source = content.decode("utf-8")
         metadata: dict[str, Any] = {}
+
+        # Identify the actual braced block, not its potentially repeated name.
+        node = captures.get("definition") or captures.get("block")
+        while node is not None:
+            if (
+                node.type == "namespace_definition"
+                and node.child_by_field_name("body") is not None
+            ):
+                metadata["php_namespace_scope"] = node.start_byte
+                break
+            node = node.parent
+
+        if "namespace_statement" in captures:
+            metadata[TOP_LEVEL_STATEMENT] = True
 
         if concept == UniversalConcept.DEFINITION:
             def_node = captures.get("definition")
@@ -452,6 +492,8 @@ class PHPMapping(BaseMapping):
                     metadata["import_type"] = "use"
                 elif import_node.type == "namespace_definition":
                     metadata["import_type"] = "namespace"
+                    if "chunk_end" in captures:
+                        metadata["prevent_merge_across_concepts"] = True
 
                 if "namespace_name" in captures:
                     ns_node = captures["namespace_name"]
