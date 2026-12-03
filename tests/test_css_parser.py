@@ -61,6 +61,16 @@ def test_parses_root_variables_as_structure(css_parser):
     assert root_chunk.metadata and root_chunk.metadata.get("is_root_vars") is True
 
 
+def test_root_variable_blocks_remain_independent(css_parser):
+    chunks = css_parser.parse_content(
+        ":root{--a:1}\n:root{--b:2}", Path("test.css"), file_id=1
+    )
+    assert [(c.start_line, c.end_line, c.code) for c in chunks] == [
+        (1, 1, ":root{--a:1}"),
+        (2, 2, ":root{--b:2}"),
+    ]
+
+
 def test_parses_star_variables_as_structure(css_parser):
     """* rule with custom properties is handled as a variable block (BLOCK type)."""
     code = """* {
