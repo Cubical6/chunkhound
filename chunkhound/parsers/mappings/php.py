@@ -166,6 +166,10 @@ class PHPMapping(BaseMapping):
                 name: (name) @name
             ) @definition
 
+            (enum_declaration
+                name: (name) @name
+            ) @definition
+
             (const_declaration) @definition
 
             (expression_statement
@@ -186,6 +190,8 @@ class PHPMapping(BaseMapping):
             (namespace_definition
                 body: (_ (_) @block @namespace_statement)
             )
+
+            (program (_) @block @namespace_statement)
 
             (if_statement
                 body: (compound_statement) @block
@@ -280,6 +286,8 @@ class PHPMapping(BaseMapping):
                     return self.get_fallback_name(def_node, "interface")
                 elif def_node.type == "trait_declaration":
                     return self.get_fallback_name(def_node, "trait")
+                elif def_node.type == "enum_declaration":
+                    return self.get_fallback_name(def_node, "enum")
                 elif def_node.type == "function_definition":
                     return self.get_fallback_name(def_node, "function")
                 elif def_node.type == "const_declaration":
@@ -347,13 +355,26 @@ class PHPMapping(BaseMapping):
 
         if concept == UniversalConcept.BLOCK and "block" in captures:
             node = captures["block"]
-            # Direct namespace children already extracted as other concepts.
-            if "namespace_statement" in captures and node.type in {
-                "namespace_use_declaration", "comment", "function_definition",
-                "class_declaration", "interface_declaration", "trait_declaration",
-                "const_declaration",
-            }:
-                return ""
+            if "namespace_statement" in captures:
+                if not self._is_indexable_statement(node, source):
+                    return ""
+            else:
+                # A whole top-level control-flow statement already covers its body.
+                ancestor = node.parent
+                while ancestor is not None:
+                    parent = ancestor.parent
+                    if parent is not None and (
+                        parent.type == "program"
+                        or (
+                            parent.parent is not None
+                            and parent.parent.type == "namespace_definition"
+                            and parent.parent.child_by_field_name("body") == parent
+                        )
+                    ):
+                        if self._is_indexable_statement(ancestor, source):
+                            return ""
+                        break
+                    ancestor = parent
             return self.get_node_text(node, source)
         elif "definition" in captures:
             node = captures["definition"]
@@ -367,6 +388,39 @@ class PHPMapping(BaseMapping):
             return self.get_node_text(node, source)
 
         return ""
+
+    def _is_indexable_statement(self, node: TSNode, source: str) -> bool:
+        """Exclude non-code and direct children covered by other concepts."""
+        if node.type in {
+            "php_tag",
+            "php_end_tag",
+            "text",
+            "text_interpolation",
+            "comment",
+            "namespace_definition",
+            "namespace_use_declaration",
+            "function_definition",
+            "class_declaration",
+            "interface_declaration",
+            "trait_declaration",
+            "enum_declaration",
+            "const_declaration",
+        }:
+            return False
+        if node.type == "return_statement":
+            # Only program-level returns have their own DEFINITION capture.
+            return node.parent is not None and node.parent.type != "program"
+        if node.type == "expression_statement":
+            for child in node.named_children:
+                if child.type == "function_call_expression":
+                    function = child.child_by_field_name("function")
+                    if (
+                        function is not None
+                        and function.type == "name"
+                        and self.get_node_text(function, source) == "define"
+                    ):
+                        return False
+        return True
 
     def extract_metadata(
         self, concept: UniversalConcept, captures: dict[str, TSNode], content: bytes
@@ -444,6 +498,9 @@ class PHPMapping(BaseMapping):
                         metadata["kind"] = "interface"
                     elif def_node.type == "trait_declaration":
                         metadata["kind"] = "trait"
+
+                elif def_node.type == "enum_declaration":
+                    metadata["kind"] = "enum"
 
                 # Config returns (e.g., return [ 'key' => env('FOO') ])
                 elif def_node.type == "return_statement":
