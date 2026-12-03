@@ -267,16 +267,13 @@ def should_exclude_path(
             # against each path component using fnmatch so patterns like
             # "**/.venv*/**" correctly match ".venv-docling" directories.
             if "*" in target or "?" in target or ("[" in target and "]" in target):
-                # Check both relative and absolute component views for robustness
+                # Check only root-relative components
                 for part in rel_path.parts:
-                    if fnmatch(part, target):
-                        return True
-                for part in path.parts:
                     if fnmatch(part, target):
                         return True
             else:
                 # Fast path for exact directory segment matches
-                if target in rel_path.parts or target in path.parts:
+                if target in rel_path.parts:
                     return True
         elif exclude_pattern.startswith("**/"):
             # Treat "**/..." like include logic: try full and simple variants
