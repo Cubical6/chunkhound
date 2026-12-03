@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use duckdb::Connection;
@@ -23,10 +23,6 @@ pub struct DuckDbHnswBackend {
     hnsw_bulk_mode: bool,
     // Dims for which embeddings_N tables are known to exist in this session.
     known_dims: HashSet<u32>,
-    // Metrics (e.g. "cosine", "l2sq") for each dims value, captured by
-    // drop_all_hnsw_indexes() before bulk-mode drop so that ensure_all_hnsw_indexes()
-    // can recreate indexes with the original metric instead of hardcoding cosine.
-    saved_hnsw_metrics: HashMap<u32, String>,
     // Test seam: fail drop_all_hnsw_indexes after this many successful DROPs
     // so we can assert close() still restores HNSW after a partial drop.
     #[cfg(test)]
@@ -41,7 +37,6 @@ impl DuckDbHnswBackend {
             has_vss: false,
             hnsw_bulk_mode: false,
             known_dims: HashSet::new(),
-            saved_hnsw_metrics: HashMap::new(),
             #[cfg(test)]
             fail_drop_after: None,
         }
@@ -94,11 +89,11 @@ impl crate::db::DbBackend for DuckDbHnswBackend {
         self.known_dims
             .extend(existing.into_iter().map(|(_, dims)| dims));
         self.conn = Some(conn);
-        // Crash recovery: if the process was killed between drop_all_hnsw_indexes()
-        // and ensure_all_hnsw_indexes(), HNSW indexes are absent but the
-        // embeddings_N tables still hold data.  Recreate any missing indexes now so
-        // the next session doesn't silently fall back to brute-force vector scan.
-        self.ensure_all_hnsw_indexes()?;
+        // Replay any interrupted bulk rebuild before using the embeddings.
+        if let Err(error) = self.ensure_all_hnsw_indexes() {
+            self.conn = None;
+            return Err(error);
+        }
         Ok(())
     }
 
