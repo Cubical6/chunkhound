@@ -6,6 +6,27 @@ from packaging.tags import Tag
 import hatch_build
 
 
+@pytest.mark.parametrize(
+    ("version", "expected"),
+    [
+        ("6.2.0a10", "chunkhound-native==6.2.0a10"),
+        ("6.2.0b1", "chunkhound-native==6.2.0b1"),
+        ("6.2.0rc1", "chunkhound-native==6.2.0rc1"),
+        ("6.2.0", "chunkhound-native==6.2.0"),
+    ],
+)
+def test_release_native_requirement_pins_every_official_channel(
+    version: str, expected: str
+) -> None:
+    assert hatch_build._release_native_requirement(version) == expected
+
+
+@pytest.mark.parametrize("version", ["6.2.0.dev1", "6.2.0+local", "6.2.0.post1"])
+def test_release_native_requirement_refuses_unofficial_versions(version: str) -> None:
+    with pytest.raises(RuntimeError, match="stable or a/b/rc"):
+        hatch_build._release_native_requirement(version)
+
+
 def test_load_supported_watchman_platforms_matches_declared_slots() -> None:
     assert hatch_build._load_supported_watchman_platforms() == {
         "linux-x86_64",
@@ -331,3 +352,48 @@ def test_native_wheel_gets_source_commit_link(tmp_path) -> None:
     sha = hatch_build._source_commit(hatch_build._REPO_ROOT)
     assert metadata.count("Project-URL: Source commit, ") == 1
     assert f"/commit/{sha}" in metadata
+
+
+def test_native_wheel_record_matches_zip_contents_after_repair(tmp_path) -> None:
+    """RECORD must describe the archive's file members exactly.
+
+    auditwheel's Linux repair (``dir2zip``) writes explicit directory entries
+    that maturin's own macOS/Windows repair never emits, and PyPI rejects any
+    wheel whose RECORD and ZIP contents disagree (enforced since 2026-02-01).
+    Rebuilding the archive here must not leak those directory entries into
+    RECORD, or the whole platform's wheels fail to upload.
+    """
+    import csv
+    import zipfile
+
+    from scripts import add_source_commit_link
+
+    wheel = tmp_path / "chunkhound_native-0.0.0-cp310-abi3-manylinux_2_31_x86_64.whl"
+    dist = "chunkhound_native-0.0.0.dist-info"
+    with zipfile.ZipFile(wheel, "w") as archive:
+        # Mirror an auditwheel-repaired wheel: directory members included.
+        archive.writestr(zipfile.ZipInfo("chunkhound_native/"), b"")
+        archive.writestr("chunkhound_native/__init__.py", "")
+        archive.writestr(zipfile.ZipInfo("chunkhound_native.libs/"), b"")
+        archive.writestr("chunkhound_native.libs/libduckdb-deadbeef.so", "so")
+        archive.writestr(zipfile.ZipInfo(f"{dist}/"), b"")
+        archive.writestr(
+            f"{dist}/METADATA",
+            "Metadata-Version: 2.4\nName: chunkhound-native\n\nbody\n",
+        )
+        archive.writestr(f"{dist}/RECORD", "")
+
+    add_source_commit_link.add_source_commit_link(wheel, hatch_build._REPO_ROOT)
+
+    with zipfile.ZipFile(wheel) as archive:
+        record = archive.read(f"{dist}/RECORD").decode()
+        record_entries = {
+            row.replace("\\", "/") for row, *_ in csv.reader(record.splitlines())
+        }
+        zip_entries = {
+            info.filename for info in archive.infolist() if not info.is_dir()
+        }
+        assert not [info.filename for info in archive.infolist() if info.is_dir()]
+
+    # This is exactly the check PyPI runs on upload.
+    assert record_entries == zip_entries

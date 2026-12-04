@@ -110,7 +110,7 @@ jobs:
       - name: Build source distribution
         env:
           SETUPTOOLS_SCM_PRETEND_VERSION: ${{ needs.prepare.outputs.version }}
-          CHUNKHOUND_BUILD_ALPHA_RELEASE: ${{ needs.prepare.outputs.alpha == 'true' && '1' || '' }}
+          CHUNKHOUND_BUILD_RELEASE_ARTIFACT: "1"
         run: uv build --sdist --out-dir dist
 
       - name: Upload source distribution artifact
@@ -144,7 +144,7 @@ jobs:
         env:
           CHUNKHOUND_BUILD_PACKAGED_WATCHMAN_RUNTIME: "1"
           SETUPTOOLS_SCM_PRETEND_VERSION: ${{ needs.prepare.outputs.version }}
-          CHUNKHOUND_BUILD_ALPHA_RELEASE: ${{ needs.prepare.outputs.alpha == 'true' && '1' || '' }}
+          CHUNKHOUND_BUILD_RELEASE_ARTIFACT: "1"
         run: uv build --wheel --clear
 
       - name: Upload runtime wheel artifact
@@ -321,6 +321,13 @@ jobs:
           RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
           RELEASE_VERSION: ${{ needs.prepare.outputs.release_version }}
         run: uv run --no-project python scripts/validate_native_wheel_versions.py
+
+      - name: Validate native wheels match their RECORD
+        # PyPI rejects uploads whose ZIP contents disagree with RECORD. The
+        # Linux wheels are the ones at risk (auditwheel's repack writes
+        # directory members maturin never emits), so catch it here rather
+        # than at the upload, which cannot be undone.
+        run: uv run --no-project python scripts/validate_wheel_record.py dist-native
 
       - name: Publish chunkhound-native to PyPI
         id: publish-native
