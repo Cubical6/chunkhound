@@ -498,6 +498,8 @@ export const llmProviders: ConfiguratorProviderOption[] = [
     setupHint: "# Set llm.model to a provider/id available in your pi installation",
     group: "agent",
     requirements: [requirements.pi],
+    recommendation:
+      "<strong>GPT-6 Luna</strong> (<code>openai-codex/gpt-6-luna</code>) — the Pi CLI preset for research, when available in your Pi installation.",
   },
   {
     id: "gemini",

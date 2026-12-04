@@ -1191,6 +1191,7 @@ console.log(JSON.stringify(llmProviders.map((provider) => ({
         "ollama-llm": "qwen3-coder:30b",
         "vllm-llm": "Qwen/Qwen3-Coder-30B-A3B-Instruct",
         "opencode-cli": "opencode/deepseek-v4.1-flash",
+        "pi-cli": "openai-codex/gpt-6-luna",
     }
     for provider_id, model in expected_models.items():
         assert by_id[provider_id]["model"] == model, provider_id

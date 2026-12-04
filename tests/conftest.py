@@ -1,6 +1,8 @@
 import os
 import shutil
+import sys
 from collections.abc import Iterator
+from pathlib import Path
 
 import pytest
 from loguru import logger
@@ -93,6 +95,7 @@ def isolated_user_config(tmp_path_factory, monkeypatch, request):
     dynamic project metadata against an empty cache in this temporary HOME.
     Live integration tests retain their home-based CLI authentication; API keys
     and integration opt-ins are intentionally left unchanged for every test.
+    Reuse installed Playwright browsers despite temporary HOME isolation.
     The home is removed after a passing test.
     """
     if request.node.get_closest_marker("integration"):
@@ -108,6 +111,22 @@ def isolated_user_config(tmp_path_factory, monkeypatch, request):
         shared_duckdb_home.mkdir(parents=True, exist_ok=True)
         try:
             os.symlink(shared_duckdb_home, home / ".duckdb", target_is_directory=True)
+        except OSError:
+            pass
+    real_home = Path.home()
+    playwright_cache_link = None
+    # Node's site-test environment omits XDG_CACHE_HOME but keeps LOCALAPPDATA.
+    if sys.platform in ("linux", "darwin"):
+        cache_subpath = Path(".cache" if sys.platform == "linux" else "Library/Caches")
+        real_cache = real_home / cache_subpath
+        if sys.platform == "linux" and os.environ.get("XDG_CACHE_HOME"):
+            real_cache = Path(os.environ["XDG_CACHE_HOME"]).absolute()
+        real_cache = real_cache / "ms-playwright"
+        playwright_cache_link = home / cache_subpath / "ms-playwright"
+        try:
+            if real_cache.is_dir():
+                playwright_cache_link.parent.mkdir(parents=True, exist_ok=True)
+                os.symlink(real_cache, playwright_cache_link, target_is_directory=True)
         except OSError:
             pass
     # Windows derives LocalAppData from USERPROFILE; Watchman exits if it
@@ -126,6 +145,11 @@ def isolated_user_config(tmp_path_factory, monkeypatch, request):
         try:
             if os.path.islink(home / ".duckdb"):
                 os.unlink(home / ".duckdb")
+        except OSError:
+            pass
+        try:
+            if playwright_cache_link is not None and playwright_cache_link.is_symlink():
+                playwright_cache_link.unlink()
         except OSError:
             pass
         shutil.rmtree(home, ignore_errors=True)
