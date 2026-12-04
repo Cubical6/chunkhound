@@ -13,7 +13,7 @@ Validates:
 3. min_chunk_size: 25 non-whitespace chars - Log warning only (soft threshold)
 """
 
-import logging
+from logging import getLogger
 
 import pytest
 
@@ -24,7 +24,7 @@ from chunkhound.embeddings import EmbeddingManager
 from chunkhound.parsers.chunk_splitter import CASTConfig
 from tests.fixtures.fake_providers import ValidatingEmbeddingProvider
 
-logger = logging.getLogger(__name__)
+logger = getLogger(__name__)
 
 # Derive constraints from CASTConfig to avoid drift
 _config = CASTConfig()
@@ -579,7 +579,7 @@ async def test_all_parsers_respect_chunk_size_constraints(validating_db):
     # Fail on violations from cAST-enforced languages
     assert not enforced_char_violations, (
         f"Found {len(enforced_char_violations)} chunks from cAST parsers exceeding "
-        f"max_chunk_size ({MAX_CHUNK_SIZE} non-ws chars):\n"
+        f"max_chunk_size ({provider.max_chunk_size} non-ws chars):\n"
         + "\n".join(
             f"  - {v['non_ws_chars']} chars [{v.get('language', 'unknown')}]: "
             f"{v['text_preview'][:50]}..."
