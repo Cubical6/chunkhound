@@ -2,6 +2,7 @@
 
 import asyncio
 import urllib.error
+from io import BytesIO
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -10,6 +11,14 @@ from chunkhound.mcp_server import tools
 from chunkhound.mcp_server.common import MCPError
 from chunkhound.services import web_research_service
 from chunkhound.utils import websearch_core, websearch_expansion
+
+real_search_multi = websearch_core.search_multi
+
+
+@pytest.fixture(autouse=True)
+def isolated_provider(monkeypatch):
+    monkeypatch.delenv("CHUNKHOUND_WEBSEARCH_PROVIDER", raising=False)
+    monkeypatch.delenv("CHUNKHOUND_WEBSEARCH_BRAVE_API_KEY", raising=False)
 
 
 @pytest.fixture
@@ -58,6 +67,41 @@ async def test_urlerror_from_search_raises_mcperror(monkeypatch, patched) -> Non
 
     with pytest.raises(MCPError, match="Web search failed: boom"):
         await invoke()
+
+
+@pytest.mark.asyncio
+async def test_bot_check_raises_mcperror(monkeypatch) -> None:
+    response = MagicMock(status=202)
+    response.__enter__.return_value = response
+    monkeypatch.setattr(
+        websearch_core.urllib.request, "urlopen", lambda *a, **kw: response
+    )
+    monkeypatch.setattr(
+        websearch_expansion, "expand_web_queries", AsyncMock(return_value=["query"])
+    )
+    with pytest.raises(MCPError, match="Web search blocked:.*HTTP 202"):
+        await invoke()
+
+
+@pytest.mark.asyncio
+async def test_partial_search_block_is_visible(monkeypatch, patched) -> None:
+    monkeypatch.setattr(websearch_core, "search_multi", real_search_multi)
+    first = BytesIO(
+        b'<a class="result__a" href="https://example.invalid/page">Title</a>'
+        b'<a class="result__snippet">Snippet</a>'
+        b'<form><input type="hidden" name="q" value="query">'
+        b'<input type="submit" value="Next"></form>'
+    )
+    first.status = 200
+    blocked = BytesIO()
+    blocked.status = 202
+    responses = iter([first, blocked])
+    monkeypatch.setattr(
+        websearch_core.urllib.request, "urlopen", lambda *a, **kw: next(responses)
+    )
+    answer = await invoke()
+    assert answer.startswith("ANSWER")
+    assert "> - " in answer and "HTTP 202" in answer
 
 
 @pytest.mark.asyncio

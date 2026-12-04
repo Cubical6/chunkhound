@@ -12,6 +12,12 @@ from chunkhound.services import web_research_service
 from chunkhound.utils import websearch_core, websearch_expansion
 
 
+@pytest.fixture(autouse=True)
+def isolated_provider(monkeypatch):
+    monkeypatch.delenv("CHUNKHOUND_WEBSEARCH_PROVIDER", raising=False)
+    monkeypatch.delenv("CHUNKHOUND_WEBSEARCH_BRAVE_API_KEY", raising=False)
+
+
 def make_args(
     query: str = "q", previous_query: str | None = None
 ) -> argparse.Namespace:
@@ -34,6 +40,26 @@ def providers(monkeypatch):
         websearch_expansion, "expand_web_queries", AsyncMock(return_value=["q"])
     )
     return embedding, llm
+
+
+@pytest.mark.asyncio
+async def test_websearch_command_reports_bot_check(
+    monkeypatch, providers, capsys
+) -> None:
+    response = MagicMock(status=202)
+    response.__enter__.return_value = response
+    monkeypatch.setattr(
+        websearch_core.urllib.request, "urlopen", lambda *a, **kw: response
+    )
+
+    with pytest.raises(SystemExit) as exc:
+        await ws_mod.websearch_command(make_args(), MagicMock())
+
+    captured = capsys.readouterr()
+    assert exc.value.code == 1
+    assert "Web search blocked:" in captured.err
+    assert "HTTP 202" in captured.err
+    assert captured.out == ""
 
 
 @pytest.mark.asyncio
@@ -71,8 +97,13 @@ async def test_websearch_command_runs_research_in_process(
 async def test_websearch_command_keeps_progress_off_stdout(
     monkeypatch, providers, capsys
 ) -> None:
+    monkeypatch.setenv("CHUNKHOUND_WEBSEARCH_PROVIDER", "brave")
+
     async def search(queries, limit, progress_callback, **kwargs):
         progress_callback("Searching page 1...")
+        kwargs["failure_callback"](
+            "failed query", websearch_core.WebSearchError("HTTP 503")
+        )
         return search_results()
 
     monkeypatch.setattr(websearch_core, "search_multi", search)
@@ -95,6 +126,7 @@ async def test_websearch_command_keeps_progress_off_stdout(
     assert captured.out == "ANSWER\n"
     for message in (
         "Searching page 1",
+        "brave query failed ('failed query'): HTTP 503",
         "Found 1 results",
         "Fetching https://example.invalid/page",
         "scanning pages",
@@ -159,13 +191,24 @@ async def test_websearch_command_urlerror_exits_1(
 
 
 @pytest.mark.asyncio
-async def test_websearch_command_empty_results_exits_10(monkeypatch, providers) -> None:
+@pytest.mark.parametrize(
+    "provider,hint",
+    [
+        ("duckduckgo", "DDG HTML structure may have changed"),
+        ("brave", "Brave Search returned no web results"),
+    ],
+)
+async def test_websearch_command_empty_results_exits_10(
+    monkeypatch, providers, capsys, provider, hint
+) -> None:
+    monkeypatch.setenv("CHUNKHOUND_WEBSEARCH_PROVIDER", provider)
     monkeypatch.setattr(websearch_core, "search_multi", AsyncMock(return_value=[]))
 
     with pytest.raises(SystemExit) as exc:
         await ws_mod.websearch_command(make_args("zero"), MagicMock())
 
     assert exc.value.code == 10
+    assert hint in capsys.readouterr().err
 
 
 @pytest.mark.asyncio
