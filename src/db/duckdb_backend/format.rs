@@ -290,6 +290,46 @@ mod format_contract_tests {
         }
     }
 
+    #[test]
+    fn compaction_recovery_refuses_future_formats_without_changing_files() {
+        for suffix in std::iter::once("").chain(RECOVERY_CANDIDATE_SUFFIXES) {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let live = tmp.path().join("quoted' chunks.db");
+            // With only .old present, phase2 would rename it to live.
+            if !suffix.is_empty() && suffix != ".old" {
+                database_with_version(&live, INDEX_FORMAT_VERSION);
+            }
+            database_with_version(&sidecar(&live, suffix), INDEX_FORMAT_VERSION + 1);
+            let phase = if suffix == ".old" { "phase2" } else { "phase1" };
+            std::fs::write(sidecar(&live, SWAP_INTENT_SUFFIX), phase).expect("intent");
+            let before = snapshot_files(tmp.path());
+            let message = DuckDbHnswBackend::recover_compaction_swap(&live)
+                .expect_err("format must block recovery")
+                .to_string();
+            assert!(
+                message.contains("Unsupported index format"),
+                "{suffix}: {message}"
+            );
+            assert_eq!(
+                snapshot_files(tmp.path()),
+                before,
+                "recovery changed files for {suffix}"
+            );
+        }
+    }
+
+    #[test]
+    fn compaction_recovery_allows_phase1_with_discardable_partial_copy() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let live = tmp.path().join("chunks.db");
+        database_with_version(&live, INDEX_FORMAT_VERSION);
+        let before = snapshot_files(tmp.path());
+        std::fs::write(sidecar(&live, ".compact"), b"unreadable bytes").expect("partial copy");
+        std::fs::write(sidecar(&live, SWAP_INTENT_SUFFIX), "phase1").expect("intent");
+        assert!(DuckDbHnswBackend::recover_compaction_swap(&live).expect("recover phase1"));
+        assert_eq!(snapshot_files(tmp.path()), before);
+    }
+
     // DuckDB file locks are per process, so the writer runs in a child that
     // keeps the database open until its stdin closes.
     #[test]

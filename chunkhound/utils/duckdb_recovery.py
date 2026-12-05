@@ -10,7 +10,8 @@ import chunkhound_native
 
 
 def recover_duckdb_compaction(db_path: Path | str, *, read_only: bool = False) -> None:
-    """Run Rust's filesystem-only recovery without creating or opening a DB.
+    """Run Rust recovery after read-only format inspection, refusing unknown formats
+    before any rename, without creating a missing DB or opening the live DB writable.
 
     Read-only observers must leave every swap artifact untouched. Recovery
     errors propagate: opening a fresh DB after a failed recovery risks data loss.
