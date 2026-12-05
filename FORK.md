@@ -34,8 +34,10 @@ file wins.
 The full suite runs on GitHub Actions in the `CI` workflow (`ci.yml`), on
 every pull request and every push to `main`: Linux, macOS and Windows, each in
 three shards, plus the Rust checks, the Watchman runtime validation and the
-site build. The shards are balanced by the durations in `.test_durations`
-(pytest-split). The workflows that stay on are `CI` and the fork's own
+site build. The site tests (`tests/site`) run only on Linux, in their own
+`site-tests` job of three shards. The shards hold an equal number of tests,
+dealt round-robin in collection order (`--ci-splits`/`--ci-group`, plugin
+`scripts/pytest_equal_shard.py`). The workflows that stay on are `CI` and the fork's own
 `Fork rolling release`, `Fork stable promotion` and `Fork upstream watch`.
 `Minimal`, `Deprecate`, `Release` and `RC Release` are disabled. Do not delete
 `ci.yml` or the other upstream workflows: they are upstream files, and deleting
@@ -53,9 +55,6 @@ the user's approval.
 - Put the results in the pull request under a "Tests" heading: the CI run
   (link) for the last commit, every job rerun and why, every failure that
   passed through a `# flaky:` annotation, and the local tests you ran.
-- When `.test_durations` no longer matches the suite (many tests added or one
-  shard much slower than the others), regenerate it serially:
-  `uv run pytest tests/ --store-durations -q`.
 - Work on a branch cut from `origin/main` (`feat/…`, `fix/…`, `docs/…`,
   `ci/…`) and open the pull request against `main` of the fork.
 - Pass `-R Cubical6/chunkhound` to every `gh` command that creates or changes
