@@ -46,6 +46,7 @@ wrote it.
 ## Fixed
 
 - **Index format check before swap recovery** — Recovery of an interrupted compaction swap now checks the index format of the live database and of every recovery file first. A file in a newer, unknown index format stops the recovery with "Unsupported index format" before any file is renamed or deleted.
+- **PHP enums and top-level statements** — Re-indexed PHP files make enum declarations and file-level executable statements searchable, including in namespaced files, without indexing control-flow bodies twice (#118).
 - **DuckDuckGo bot checks** — Websearch now reports HTTP 202 bot checks as blocked searches instead of claiming no results were found, in both CLI and MCP. When a later results page hits a bot check, the results of the earlier pages are kept and a warning is shown.
 - **CSS `:root` variable blocks stay separate** — Adjacent `:root` custom-property blocks are no longer merged into one chunk; each block is indexed on its own.
 - **PHP braced namespace imports** — Re-indexed PHP files capture braced namespace headers as standalone import chunks without their code bodies; `use` declarations remain searchable in separate import chunks. Each namespace block keeps its own header and `use` chunks, also when blocks repeat the same namespace or `use` line. Statements directly in a namespace body, such as `require_once` or `return [...]`, are indexed as their own chunks. Functions from different namespace blocks no longer merge into one chunk, and `use` declarations followed by a tab or line break get their import name.
