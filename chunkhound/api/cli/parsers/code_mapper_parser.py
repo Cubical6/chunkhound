@@ -56,9 +56,9 @@ def add_map_subparser(subparsers: Any) -> argparse.ArgumentParser:
             "chunkhound map /path/to/project --out docs/ --high -j 4",
         ),
         notes=(
-            "Full topic research needs a database, an embedding provider for reranking, and an LLM "
-            "provider. Set them in the configuration file, or with the flags on the "
-            "configuration page.",
+            "Full topic research needs a database, an embedding provider for "
+            "reranking, and an LLM provider. Set them in the configuration file, or "
+            "with the flags on the configuration page.",
             "`path` must be inside the project that was indexed. Paths are resolved "
             "relative to the project root used for indexing.",
         ),
