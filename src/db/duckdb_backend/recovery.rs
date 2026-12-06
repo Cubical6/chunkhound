@@ -16,10 +16,9 @@ pub(super) enum RecoveredSwap {
 }
 
 impl DuckDbHnswBackend {
-    /// Inspect formats read-only, recover the swap and discard an incomplete
-    /// phase-1 copy before Python can open a writable connection to the live DB.
+    /// Recover the swap and discard an incomplete phase-1 copy without opening
+    /// DuckDB. Python must call this before any connection can create a live DB.
     pub(crate) fn recover_compaction_swap(db_path: &Path) -> Result<bool, DbError> {
-        Self::preflight_index_formats(db_path)?;
         let recovered = Self::recover_swap_intent(db_path)?;
         Self::discard_incomplete_compact_if_phase1(recovered, db_path);
         Ok(recovered != RecoveredSwap::None)

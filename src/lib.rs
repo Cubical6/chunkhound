@@ -21,8 +21,7 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// Recover after read-only format inspection, refusing unknown formats before any rename.
-/// Never creates a missing database or opens a writable connection to the live database.
+/// Filesystem-only recovery: never opens DuckDB or creates a missing database.
 #[pyfunction]
 fn recover_compaction_swap(py: Python<'_>, db_path: String) -> PyResult<bool> {
     py.allow_threads(move || {
