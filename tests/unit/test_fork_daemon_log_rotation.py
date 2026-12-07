@@ -82,19 +82,30 @@ def test_daemon_spawn_succeeds_when_log_rotation_fails(
         log_path.with_name(f"daemon.log.{index}").write_text(
             f"backup {index}", encoding="utf-8"
         )
+    original_replace = Path.replace
+
+    def replace_with_failed_shift(source: Path, target: Path) -> Path:
+        if source.name in ("daemon.log.1", "daemon.log.2", "daemon.log.3"):
+            raise OSError("file in use")
+        return original_replace(source, target)
+
     args = argparse.Namespace(command="_daemon", verbose=False, debug=False)
     with (
-        patch.object(Path, "replace", side_effect=OSError("file in use")),
+        patch.object(Path, "replace", replace_with_failed_shift),
         patch.object(subprocess, "Popen") as popen,
     ):
         discovery._start_daemon_subprocess(args, socket_path="tcp:127.0.0.1:54999")
 
     popen.assert_called_once()
     assert log_path.read_text(encoding="utf-8") == ""
-    for index in range(1, 4):
+    assert (
+        log_path.with_name("daemon.log.1").read_text(encoding="utf-8")
+        == "previous daemon output"
+    )
+    for index in range(2, 4):
         backup = log_path.with_name(f"daemon.log.{index}")
         assert backup.read_text(encoding="utf-8") == f"backup {index}"
-    assert not log_path.with_name("daemon.log.rotating").exists()
+    assert not list(log_path.parent.glob("daemon.log.*.rotating"))
 
 
 def test_daemon_startup_failure_describes_only_current_attempt(
