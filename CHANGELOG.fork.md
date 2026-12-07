@@ -45,6 +45,7 @@ wrote it.
 
 ## Fixed
 
+- **Daemon log kept across restarts** — a new daemon no longer wipes the previous daemon's output: `.chunkhound/daemon.log` is moved to `daemon.log.1` (up to `daemon.log.3`) before each daemon start.
 - **PHP enums and top-level statements** — Re-indexed PHP files make enum declarations and file-level executable statements searchable, including in namespaced files, without indexing control-flow bodies twice (#118).
 - **DuckDuckGo bot checks** — Websearch now reports HTTP 202 bot checks as blocked searches instead of claiming no results were found, in both CLI and MCP. When a later results page hits a bot check, the results of the earlier pages are kept and a warning is shown.
 - **CSS `:root` variable blocks stay separate** — Adjacent `:root` custom-property blocks are no longer merged into one chunk; each block is indexed on its own.
