@@ -8,6 +8,7 @@ import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -214,6 +215,99 @@ def test_daemon_spawn_does_not_rotate_an_append_only_log(
         for p in log_path.parent.glob("daemon.log*"):
             with contextlib.suppress(OSError):
                 os.chflags(p, 0)
+
+
+@pytest.mark.parametrize("clear_behavior", ["clears", "raises", "ignored"])
+def test_daemon_spawn_backs_up_a_no_unlink_log_without_the_flag(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, clear_behavior: str
+) -> None:
+    _set_runtime_dir_env(monkeypatch, tmp_path)
+    project_dir = tmp_path / "project"
+    project_dir.mkdir()
+    discovery = DaemonDiscovery(project_dir)
+    log_path = discovery.get_daemon_log_path()
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_path.write_text("previous daemon output", encoding="utf-8")
+    for index, content in enumerate(("one", "two", "three"), start=1):
+        log_path.with_name(f"daemon.log.{index}").write_text(content, encoding="utf-8")
+
+    log_dir = str(log_path.parent.resolve())
+    nounlink_flags = stat.UF_NOUNLINK | stat.SF_NOUNLINK
+    flags_by_path = {str(log_path.resolve()): stat.UF_NOUNLINK | stat.UF_NODUMP}
+    real_stat = os.stat
+    real_replace = os.replace
+
+    class StatWithFlags:
+        def __init__(self, result: os.stat_result, flags: int) -> None:
+            self.result = result
+            self.st_flags = flags
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self.result, name)
+
+        def __getitem__(self, index: int) -> Any:
+            return self.result[index]
+
+    def path_key(path: Any) -> str:
+        return os.path.realpath(os.fsdecode(path))
+
+    def fake_stat(path: Any, *args: Any, **kwargs: Any) -> Any:
+        result = real_stat(path, *args, **kwargs)
+        if isinstance(path, int):
+            return result
+        key = path_key(path)
+        if os.path.dirname(key) != log_dir:
+            return result
+        return StatWithFlags(
+            result, flags_by_path.get(key, getattr(result, "st_flags", 0))
+        )
+
+    def fake_chflags(path: Any, flags: int, *, follow_symlinks: bool = True) -> None:
+        key = path_key(path)
+        if (
+            Path(key).match("daemon.log.*.rotating")
+            and flags_by_path.get(key, 0) & nounlink_flags
+            and not flags & nounlink_flags
+        ):
+            if clear_behavior == "raises":
+                raise PermissionError("Cannot clear NOUNLINK")
+            if clear_behavior == "ignored":
+                return
+        flags_by_path[key] = flags
+
+    def fake_replace(source: Any, target: Any, **kwargs: Any) -> None:
+        # File flags follow the file across a rename, not the old path.
+        source_key, target_key = path_key(source), path_key(target)
+        real_replace(source, target, **kwargs)
+        if os.path.dirname(source_key) == log_dir:
+            flags_by_path.pop(target_key, None)
+            if source_key in flags_by_path:
+                flags_by_path[target_key] = flags_by_path.pop(source_key)
+
+    # Keep real copystat: it reads st_flags and copies them via fake_chflags.
+    monkeypatch.setattr(os, "stat", fake_stat)
+    monkeypatch.setattr(os, "chflags", fake_chflags, raising=False)
+    monkeypatch.setattr(os, "replace", fake_replace)
+    args = argparse.Namespace(command="_daemon", verbose=False, debug=False)
+    with patch.object(subprocess, "Popen") as popen:
+        discovery._start_daemon_subprocess(args, socket_path="tcp:127.0.0.1:54999")
+
+    popen.assert_called_once()
+    assert log_path.read_text(encoding="utf-8") == ""
+    if clear_behavior == "clears":
+        expected = ("previous daemon output", "one", "two")
+        backup_flags = getattr(log_path.with_name("daemon.log.1").stat(), "st_flags", 0)
+        assert not backup_flags & nounlink_flags
+        assert backup_flags & stat.UF_NODUMP
+        assert not list(log_path.parent.glob("daemon.log.*.rotating"))
+    else:
+        # On BSD, the temp may remain because NOUNLINK prevents its removal.
+        expected = ("one", "two", "three")
+    for index, content in enumerate(expected, start=1):
+        assert (
+            log_path.with_name(f"daemon.log.{index}").read_text(encoding="utf-8")
+            == content
+        )
 
 
 @pytest.mark.skipif(
