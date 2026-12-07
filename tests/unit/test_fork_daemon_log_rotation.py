@@ -56,12 +56,9 @@ def test_daemon_spawns_without_previous_output_create_no_backup(
         project_dir.mkdir()
         discovery = DaemonDiscovery(project_dir)
         log_path = discovery.get_daemon_log_path()
-        log_path.parent.mkdir(parents=True, exist_ok=True)
         if empty_log:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
             log_path.write_text("", encoding="utf-8")
-        log_path.with_name("daemon.log.abc123.rotating").write_text(
-            "stale output", encoding="utf-8"
-        )
 
         with patch.object(subprocess, "Popen") as popen:
             discovery._start_daemon_subprocess(args, socket_path="tcp:127.0.0.1:54999")

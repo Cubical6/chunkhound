@@ -13,15 +13,6 @@ def rotate_daemon_log(log_path: Path, backups: int = DAEMON_LOG_BACKUPS) -> None
     if backups < 1:
         return
     try:
-        for stale in log_path.parent.glob(f"{log_path.name}.*.rotating"):
-            try:
-                stale.unlink(missing_ok=True)
-            except OSError:
-                pass
-    except OSError:
-        pass
-
-    try:
         if log_path.stat().st_size == 0:
             return
         fd, temp_name = tempfile.mkstemp(
@@ -34,6 +25,10 @@ def rotate_daemon_log(log_path: Path, backups: int = DAEMON_LOG_BACKUPS) -> None
     try:
         with os.fdopen(fd, "wb") as destination, log_path.open("rb") as source:
             shutil.copyfileobj(source, destination)
+        try:
+            shutil.copymode(log_path, temp)
+        except OSError:
+            pass
         try:
             shutil.copystat(log_path, temp)
         except OSError:
