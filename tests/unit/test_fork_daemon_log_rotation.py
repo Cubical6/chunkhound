@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import os
 import stat
 import subprocess
 import sys
@@ -187,6 +189,29 @@ def test_daemon_spawn_keeps_log_mode_when_metadata_copy_fails(
     backup = log_path.with_name("daemon.log.1")
     assert backup.read_text(encoding="utf-8") == "previous daemon output"
     assert stat.S_IMODE(backup.stat().st_mode) == 0o640
+
+
+@pytest.mark.skipif(not hasattr(os, "chflags"), reason="Requires BSD file flags")
+def test_daemon_spawn_does_not_rotate_an_append_only_log(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _set_runtime_dir_env(monkeypatch, tmp_path)
+    project_dir = tmp_path / "project"
+    project_dir.mkdir()
+    discovery = DaemonDiscovery(project_dir)
+    log_path = discovery.get_daemon_log_path()
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_path.write_text("previous daemon output", encoding="utf-8")
+    args = argparse.Namespace(command="_daemon", verbose=False, debug=False)
+    os.chflags(log_path, stat.UF_APPEND)
+    try:
+        with patch.object(subprocess, "Popen"), contextlib.suppress(OSError):
+            discovery._start_daemon_subprocess(args, socket_path="tcp:127.0.0.1:54999")
+
+        assert not log_path.with_name("daemon.log.1").exists()
+        assert list(log_path.parent.glob("daemon.log.*.rotating")) == []
+    finally:
+        os.chflags(log_path, 0)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Symlinks require privileges")

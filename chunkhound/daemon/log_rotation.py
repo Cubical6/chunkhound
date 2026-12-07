@@ -2,10 +2,14 @@
 
 import os
 import shutil
+import stat
 import tempfile
 from pathlib import Path
 
 DAEMON_LOG_BACKUPS = 3
+_BLOCKING_FLAGS = (
+    stat.UF_IMMUTABLE | stat.UF_APPEND | stat.SF_IMMUTABLE | stat.SF_APPEND
+)
 
 
 def rotate_daemon_log(log_path: Path, backups: int = DAEMON_LOG_BACKUPS) -> None:
@@ -13,7 +17,10 @@ def rotate_daemon_log(log_path: Path, backups: int = DAEMON_LOG_BACKUPS) -> None
     if backups < 1:
         return
     try:
-        if log_path.stat().st_size == 0:
+        st = log_path.stat()
+        # Skip untruncatable logs on every start.
+        # This also prevents copystat from copying blocking flags.
+        if st.st_size == 0 or getattr(st, "st_flags", 0) & _BLOCKING_FLAGS:
             return
         fd, temp_name = tempfile.mkstemp(
             dir=log_path.parent, prefix=f"{log_path.name}.", suffix=".rotating"
@@ -30,13 +37,6 @@ def rotate_daemon_log(log_path: Path, backups: int = DAEMON_LOG_BACKUPS) -> None
         except OSError:
             try:
                 shutil.copymode(log_path, temp)
-            except OSError:
-                pass
-
-        chflags = getattr(os, "chflags", None)
-        if chflags is not None:
-            try:
-                chflags(temp, 0)
             except OSError:
                 pass
 
