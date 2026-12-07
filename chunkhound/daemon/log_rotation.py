@@ -8,7 +8,12 @@ from pathlib import Path
 
 DAEMON_LOG_BACKUPS = 3
 _BLOCKING_FLAGS = (
-    stat.UF_IMMUTABLE | stat.UF_APPEND | stat.SF_IMMUTABLE | stat.SF_APPEND
+    stat.UF_IMMUTABLE
+    | stat.UF_APPEND
+    | stat.UF_NOUNLINK
+    | stat.SF_IMMUTABLE
+    | stat.SF_APPEND
+    | stat.SF_NOUNLINK
 )
 
 
@@ -18,10 +23,10 @@ def rotate_daemon_log(log_path: Path, backups: int = DAEMON_LOG_BACKUPS) -> None
         return
     try:
         st = log_path.stat()
-        # Skip untruncatable logs on every start.
-        # This also prevents copystat from copying blocking flags.
+        # Skip logs the caller cannot truncate or whose copy cannot be renamed.
         if st.st_size == 0 or getattr(st, "st_flags", 0) & _BLOCKING_FLAGS:
             return
+        os.close(os.open(log_path, os.O_WRONLY))
         fd, temp_name = tempfile.mkstemp(
             dir=log_path.parent, prefix=f"{log_path.name}.", suffix=".rotating"
         )

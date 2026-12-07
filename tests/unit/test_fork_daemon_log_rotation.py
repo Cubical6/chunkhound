@@ -205,13 +205,41 @@ def test_daemon_spawn_does_not_rotate_an_append_only_log(
     args = argparse.Namespace(command="_daemon", verbose=False, debug=False)
     os.chflags(log_path, stat.UF_APPEND)
     try:
-        with patch.object(subprocess, "Popen"), contextlib.suppress(OSError):
+        with patch.object(subprocess, "Popen"), pytest.raises(PermissionError):
             discovery._start_daemon_subprocess(args, socket_path="tcp:127.0.0.1:54999")
 
         assert not log_path.with_name("daemon.log.1").exists()
         assert list(log_path.parent.glob("daemon.log.*.rotating")) == []
     finally:
-        os.chflags(log_path, 0)
+        for p in log_path.parent.glob("daemon.log*"):
+            with contextlib.suppress(OSError):
+                os.chflags(p, 0)
+
+
+@pytest.mark.skipif(
+    hasattr(os, "geteuid") and os.geteuid() == 0, reason="Root ignores mode bits"
+)
+def test_daemon_spawn_does_not_rotate_a_read_only_log(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _set_runtime_dir_env(monkeypatch, tmp_path)
+    project_dir = tmp_path / "project"
+    project_dir.mkdir()
+    discovery = DaemonDiscovery(project_dir)
+    log_path = discovery.get_daemon_log_path()
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_path.write_text("previous daemon output", encoding="utf-8")
+    args = argparse.Namespace(command="_daemon", verbose=False, debug=False)
+    os.chmod(log_path, 0o444)
+    try:
+        with patch.object(subprocess, "Popen"), pytest.raises(PermissionError):
+            discovery._start_daemon_subprocess(args, socket_path="tcp:127.0.0.1:54999")
+
+        assert not log_path.with_name("daemon.log.1").exists()
+        assert list(log_path.parent.glob("daemon.log.*.rotating")) == []
+    finally:
+        for p in log_path.parent.glob("daemon.log*"):
+            os.chmod(p, 0o644)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Symlinks require privileges")
