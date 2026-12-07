@@ -232,6 +232,8 @@ def test_daemon_spawn_does_not_rotate_a_read_only_log(
     args = argparse.Namespace(command="_daemon", verbose=False, debug=False)
     os.chmod(log_path, 0o444)
     try:
+        if os.access(log_path, os.W_OK):
+            pytest.skip("Process can still write a read-only file")
         with patch.object(subprocess, "Popen"), pytest.raises(PermissionError):
             discovery._start_daemon_subprocess(args, socket_path="tcp:127.0.0.1:54999")
 
@@ -239,7 +241,8 @@ def test_daemon_spawn_does_not_rotate_a_read_only_log(
         assert list(log_path.parent.glob("daemon.log.*.rotating")) == []
     finally:
         for p in log_path.parent.glob("daemon.log*"):
-            os.chmod(p, 0o644)
+            with contextlib.suppress(OSError):
+                os.chmod(p, 0o644)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Symlinks require privileges")

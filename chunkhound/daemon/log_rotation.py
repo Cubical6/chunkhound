@@ -8,13 +8,9 @@ from pathlib import Path
 
 DAEMON_LOG_BACKUPS = 3
 _BLOCKING_FLAGS = (
-    stat.UF_IMMUTABLE
-    | stat.UF_APPEND
-    | stat.UF_NOUNLINK
-    | stat.SF_IMMUTABLE
-    | stat.SF_APPEND
-    | stat.SF_NOUNLINK
+    stat.UF_IMMUTABLE | stat.UF_APPEND | stat.SF_IMMUTABLE | stat.SF_APPEND
 )
+_NOUNLINK_FLAGS = stat.UF_NOUNLINK | stat.SF_NOUNLINK
 
 
 def rotate_daemon_log(log_path: Path, backups: int = DAEMON_LOG_BACKUPS) -> None:
@@ -23,7 +19,8 @@ def rotate_daemon_log(log_path: Path, backups: int = DAEMON_LOG_BACKUPS) -> None
         return
     try:
         st = log_path.stat()
-        # Skip logs the caller cannot truncate or whose copy cannot be renamed.
+        # Skip logs with immutable or append-only flags or that cannot be
+        # opened for writing.
         if st.st_size == 0 or getattr(st, "st_flags", 0) & _BLOCKING_FLAGS:
             return
         os.close(os.open(log_path, os.O_WRONLY))
@@ -44,6 +41,17 @@ def rotate_daemon_log(log_path: Path, backups: int = DAEMON_LOG_BACKUPS) -> None
                 shutil.copymode(log_path, temp)
             except OSError:
                 pass
+
+        chflags = getattr(os, "chflags", None)
+        if chflags is not None:
+            flags = getattr(os.stat(temp), "st_flags", 0)
+            if flags & _NOUNLINK_FLAGS:
+                try:
+                    chflags(temp, flags & ~_NOUNLINK_FLAGS)
+                except OSError:
+                    return
+                if getattr(os.stat(temp), "st_flags", 0) & _NOUNLINK_FLAGS:
+                    return
 
         for index in range(backups - 1, 0, -1):
             try:
