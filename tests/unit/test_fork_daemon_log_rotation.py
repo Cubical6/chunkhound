@@ -217,12 +217,21 @@ def test_daemon_spawn_does_not_rotate_an_append_only_log(
                 os.chflags(p, 0)
 
 
-@pytest.mark.skipif(
-    sys.version_info < (3, 11),
-    reason="Before 3.11, pathlib binds os.stat/os.replace at import time",
+@pytest.mark.parametrize(
+    "clear_behavior",
+    [
+        pytest.param(
+            "clears",
+            marks=pytest.mark.skipif(
+                sys.version_info < (3, 11),
+                reason="Before 3.11, pathlib binds os.stat/os.replace at import time",
+            ),
+        ),
+        "raises",
+        "ignored",
+    ],
 )
-@pytest.mark.parametrize("clear_behavior", ["clears", "raises", "ignored"])
-def test_daemon_spawn_never_leaves_a_no_unlink_backup_or_temp(
+def test_daemon_spawn_never_leaves_a_no_unlink_backup(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, clear_behavior: str
 ) -> None:
     _set_runtime_dir_env(monkeypatch, tmp_path)
@@ -303,14 +312,17 @@ def test_daemon_spawn_never_leaves_a_no_unlink_backup_or_temp(
         backup_flags = getattr(log_path.with_name("daemon.log.1").stat(), "st_flags", 0)
         assert not backup_flags & nounlink_flags
         assert backup_flags & stat.UF_NODUMP
+        assert not list(log_path.parent.glob("daemon.log.*.rotating"))
     else:
+        # On real BSD the temp file keeps NOUNLINK and cannot be removed, so it may
+        # remain; this test only checks that existing backups stay intact and the
+        # log is cleared.
         expected = ("one", "two", "three")
     for index, content in enumerate(expected, start=1):
         assert (
             log_path.with_name(f"daemon.log.{index}").read_text(encoding="utf-8")
             == content
         )
-    assert not list(log_path.parent.glob("daemon.log.*.rotating"))
 
 
 @pytest.mark.skipif(
