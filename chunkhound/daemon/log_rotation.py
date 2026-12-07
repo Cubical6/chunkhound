@@ -2,7 +2,6 @@
 
 import os
 import shutil
-import stat
 import tempfile
 from pathlib import Path
 
@@ -13,6 +12,15 @@ def rotate_daemon_log(log_path: Path, backups: int = DAEMON_LOG_BACKUPS) -> None
     """Save previous output best-effort, leaving truncation to the caller."""
     if backups < 1:
         return
+    try:
+        for stale in log_path.parent.glob(f"{log_path.name}.*.rotating"):
+            try:
+                stale.unlink(missing_ok=True)
+            except OSError:
+                pass
+    except OSError:
+        pass
+
     try:
         if log_path.stat().st_size == 0:
             return
@@ -27,7 +35,7 @@ def rotate_daemon_log(log_path: Path, backups: int = DAEMON_LOG_BACKUPS) -> None
         with os.fdopen(fd, "wb") as destination, log_path.open("rb") as source:
             shutil.copyfileobj(source, destination)
         try:
-            os.chmod(temp, stat.S_IMODE(log_path.stat().st_mode))
+            shutil.copystat(log_path, temp)
         except OSError:
             pass
 

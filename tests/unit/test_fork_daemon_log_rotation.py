@@ -56,9 +56,12 @@ def test_daemon_spawns_without_previous_output_create_no_backup(
         project_dir.mkdir()
         discovery = DaemonDiscovery(project_dir)
         log_path = discovery.get_daemon_log_path()
+        log_path.parent.mkdir(parents=True, exist_ok=True)
         if empty_log:
-            log_path.parent.mkdir(parents=True, exist_ok=True)
             log_path.write_text("", encoding="utf-8")
+        log_path.with_name("daemon.log.abc123.rotating").write_text(
+            "stale output", encoding="utf-8"
+        )
 
         with patch.object(subprocess, "Popen") as popen:
             discovery._start_daemon_subprocess(args, socket_path="tcp:127.0.0.1:54999")
@@ -68,8 +71,9 @@ def test_daemon_spawns_without_previous_output_create_no_backup(
         assert not list(log_path.parent.glob("daemon.log.*"))
 
 
+@pytest.mark.parametrize("final_replace_fails", [False, True])
 def test_daemon_spawn_succeeds_when_log_rotation_fails(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, final_replace_fails: bool
 ) -> None:
     _set_runtime_dir_env(monkeypatch, tmp_path)
     project_dir = tmp_path / "project"
@@ -85,7 +89,11 @@ def test_daemon_spawn_succeeds_when_log_rotation_fails(
     original_replace = Path.replace
 
     def replace_with_failed_shift(source: Path, target: Path) -> Path:
-        if source.name in ("daemon.log.1", "daemon.log.2", "daemon.log.3"):
+        if final_replace_fails or source.name in (
+            "daemon.log.1",
+            "daemon.log.2",
+            "daemon.log.3",
+        ):
             raise OSError("file in use")
         return original_replace(source, target)
 
@@ -98,10 +106,8 @@ def test_daemon_spawn_succeeds_when_log_rotation_fails(
 
     popen.assert_called_once()
     assert log_path.read_text(encoding="utf-8") == ""
-    assert (
-        log_path.with_name("daemon.log.1").read_text(encoding="utf-8")
-        == "previous daemon output"
-    )
+    expected = "backup 1" if final_replace_fails else "previous daemon output"
+    assert log_path.with_name("daemon.log.1").read_text(encoding="utf-8") == expected
     for index in range(2, 4):
         backup = log_path.with_name(f"daemon.log.{index}")
         assert backup.read_text(encoding="utf-8") == f"backup {index}"
