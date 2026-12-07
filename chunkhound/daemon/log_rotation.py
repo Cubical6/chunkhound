@@ -26,13 +26,12 @@ def rotate_daemon_log(log_path: Path, backups: int = DAEMON_LOG_BACKUPS) -> None
         with os.fdopen(fd, "wb") as destination, log_path.open("rb") as source:
             shutil.copyfileobj(source, destination)
         try:
-            shutil.copymode(log_path, temp)
-        except OSError:
-            pass
-        try:
             shutil.copystat(log_path, temp)
         except OSError:
-            pass
+            try:
+                shutil.copymode(log_path, temp)
+            except OSError:
+                pass
 
         for index in range(backups - 1, 0, -1):
             try:

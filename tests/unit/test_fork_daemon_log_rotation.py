@@ -148,18 +148,18 @@ def test_daemon_spawn_preserves_log_mode_and_inode(
     log_path = discovery.get_daemon_log_path()
     log_path.parent.mkdir(parents=True, exist_ok=True)
     log_path.write_text("previous daemon output", encoding="utf-8")
-    log_path.chmod(0o600)
+    log_path.chmod(0o640)
     inode = log_path.stat().st_ino
     args = argparse.Namespace(command="_daemon", verbose=False, debug=False)
     with patch.object(subprocess, "Popen"):
         discovery._start_daemon_subprocess(args, socket_path="tcp:127.0.0.1:54999")
 
     assert log_path.read_text(encoding="utf-8") == ""
-    assert stat.S_IMODE(log_path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(log_path.stat().st_mode) == 0o640
     assert log_path.stat().st_ino == inode
     backup = log_path.with_name("daemon.log.1")
     assert backup.read_text(encoding="utf-8") == "previous daemon output"
-    assert stat.S_IMODE(backup.stat().st_mode) == 0o600
+    assert stat.S_IMODE(backup.stat().st_mode) == 0o640
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Symlinks require privileges")
