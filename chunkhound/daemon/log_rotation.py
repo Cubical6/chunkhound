@@ -33,6 +33,13 @@ def rotate_daemon_log(log_path: Path, backups: int = DAEMON_LOG_BACKUPS) -> None
             except OSError:
                 pass
 
+        chflags = getattr(os, "chflags", None)
+        if chflags is not None:
+            try:
+                chflags(temp, 0)
+            except OSError:
+                pass
+
         for index in range(backups - 1, 0, -1):
             try:
                 log_path.with_name(f"{log_path.name}.{index}").replace(
