@@ -29,6 +29,7 @@ from loguru import logger
 from chunkhound.utils.atomic_write import write_json_atomically
 from chunkhound.utils.python_command import python_module_command
 
+from .log_rotation import rotate_daemon_log
 from .process import pid_alive
 
 # Runtime-scoped lock files keyed by canonical project root hash
@@ -67,7 +68,6 @@ _WINDOWS_PORT_SPAN = 16_384
 # Startup polling interval and timeout
 _STARTUP_POLL_INTERVAL = 0.1
 _STARTUP_TIMEOUT = float(os.environ.get("CHUNKHOUND_DAEMON_STARTUP_TIMEOUT", "60"))
-_DAEMON_LOG_BACKUPS = 3
 
 
 def _canonical_project_dir(project_dir: Path) -> Path:
@@ -1051,26 +1051,6 @@ class DaemonDiscovery:
             },
         )
 
-    def _rotate_daemon_log(self, log_path: Path) -> None:
-        """Keep previous daemon output without blocking a new spawn on errors."""
-        try:
-            if log_path.stat().st_size == 0:
-                return
-        except OSError:
-            return
-
-        for index in range(_DAEMON_LOG_BACKUPS - 1, 0, -1):
-            try:
-                log_path.with_name(f"{log_path.name}.{index}").replace(
-                    log_path.with_name(f"{log_path.name}.{index + 1}")
-                )
-            except OSError:
-                pass
-        try:
-            log_path.replace(log_path.with_name(f"{log_path.name}.1"))
-        except OSError:
-            pass
-
     def _start_daemon_subprocess(
         self,
         args: Any,
@@ -1118,7 +1098,7 @@ class DaemonDiscovery:
         # diagnosable (especially on Windows where the IPC transport may fail).
         log_path = self.get_daemon_log_path()
         log_path.parent.mkdir(parents=True, exist_ok=True)
-        self._rotate_daemon_log(log_path)
+        rotate_daemon_log(log_path)
         with open(log_path, "w") as log_file:
             process = subprocess.Popen(
                 cmd,
