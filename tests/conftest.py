@@ -1,8 +1,8 @@
 import os
 import shutil
-import subprocess
-import tempfile
+import sys
 from collections.abc import Iterator
+from pathlib import Path
 
 import pytest
 from loguru import logger
@@ -80,103 +80,6 @@ def _ignore_user_global_config(tmp_path_factory):
         os.environ["CHUNKHOUND_GLOBAL_CONFIG_FILE"] = previous
 
 
-def _discover_free_opencode_models() -> list[str]:
-    """Discover currently free OpenCode model slugs."""
-    try:
-        result = subprocess.run(
-            ["opencode", "models"],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        if result.returncode != 0:
-            return []
-
-        models = []
-        for line in result.stdout.splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            if "free" in line.lower():
-                # Extract just the model slug (first whitespace-delimited token)
-                slug = line.split()[0]
-                if "/" not in slug:
-                    continue
-                models.append(slug)
-        return models
-    except (subprocess.SubprocessError, FileNotFoundError):
-        return []
-
-
-# Probe timeout: below the integration test's 30s to bound fixture latency.
-_OPENCODE_PROBE_TIMEOUT = 20
-# Tests use models[0] only; probe up to 4 candidates to find one servable model.
-_MAX_OPENCODE_PROBES = 4
-
-
-def _probe_opencode_model(slug: str) -> tuple[bool, str | None]:
-    """Return (servable, reason) by running one minimal JSON-mode request.
-
-    Invokes the CLI the same way OpenCodeCLIProvider does (temp cwd,
-    --format json) and reuses its NDJSON classifier to check the success path.
-    A catalog entry marked free is not proof the
-    upstream serves it, so tests skip rather than fail when no candidate is
-    servable.
-    """
-    from chunkhound.providers.llm.opencode_cli_provider import (
-        OpenCodeCLIProvider,
-    )
-
-    provider = OpenCodeCLIProvider(model=slug, max_retries=1)
-    try:
-        result = subprocess.run(
-            ["opencode", "run", "--model", slug, "--format", "json"],
-            input=b"ping\n",
-            capture_output=True,
-            timeout=_OPENCODE_PROBE_TIMEOUT,
-            cwd=tempfile.gettempdir(),
-        )
-    except subprocess.TimeoutExpired:
-        return False, f"probe timed out after {_OPENCODE_PROBE_TIMEOUT}s"
-    except OSError as exc:
-        return False, f"probe could not run the opencode CLI: {exc}"
-
-    stderr_msg = result.stderr.decode("utf-8", errors="replace")
-    # intentional: reuse production parser so probe and provider agree on "usable"
-    parsed = provider._parse_json_output(
-        result.stdout, stderr_msg, result.returncode, model=slug
-    )
-    if parsed.action == "success":
-        return True, None
-    if parsed.action == "retry_plain":
-        return False, "JSON probe unsupported or returned no text"
-    return False, parsed.error_message or "JSON probe failed without a message"
-
-
-@pytest.fixture(scope="session")
-def free_opencode_models() -> list[str]:
-    """Discover free OpenCode model slugs that actually serve requests."""
-    models = _discover_free_opencode_models()
-    if not models:
-        pytest.skip("No free OpenCode models available")
-
-    servable: list[str] = []
-    rejected: list[tuple[str, str]] = []
-    for slug in models:
-        if len(servable) >= 1 or len(servable) + len(rejected) >= _MAX_OPENCODE_PROBES:
-            break
-        ok, reason = _probe_opencode_model(slug)
-        if ok:
-            servable.append(slug)
-        else:
-            rejected.append((slug, reason))
-
-    if not servable:
-        reasons = "; ".join(f"{slug}: {reason}" for slug, reason in rejected)
-        pytest.skip(f"No servable free OpenCode models ({reasons})")
-    return servable
-
-
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_makereport(item, call):
     outcome = yield
@@ -192,6 +95,7 @@ def isolated_user_config(tmp_path_factory, monkeypatch, request):
     dynamic project metadata against an empty cache in this temporary HOME.
     Live integration tests retain their home-based CLI authentication; API keys
     and integration opt-ins are intentionally left unchanged for every test.
+    Reuse installed Playwright browsers despite temporary HOME isolation.
     The home is removed after a passing test.
     """
     if request.node.get_closest_marker("integration"):
@@ -207,6 +111,22 @@ def isolated_user_config(tmp_path_factory, monkeypatch, request):
         shared_duckdb_home.mkdir(parents=True, exist_ok=True)
         try:
             os.symlink(shared_duckdb_home, home / ".duckdb", target_is_directory=True)
+        except OSError:
+            pass
+    real_home = Path.home()
+    playwright_cache_link = None
+    # Node's site-test environment omits XDG_CACHE_HOME but keeps LOCALAPPDATA.
+    if sys.platform in ("linux", "darwin"):
+        cache_subpath = Path(".cache" if sys.platform == "linux" else "Library/Caches")
+        real_cache = real_home / cache_subpath
+        if sys.platform == "linux" and os.environ.get("XDG_CACHE_HOME"):
+            real_cache = Path(os.environ["XDG_CACHE_HOME"]).absolute()
+        real_cache = real_cache / "ms-playwright"
+        playwright_cache_link = home / cache_subpath / "ms-playwright"
+        try:
+            if real_cache.is_dir():
+                playwright_cache_link.parent.mkdir(parents=True, exist_ok=True)
+                os.symlink(real_cache, playwright_cache_link, target_is_directory=True)
         except OSError:
             pass
     # Windows derives LocalAppData from USERPROFILE; Watchman exits if it
@@ -225,6 +145,11 @@ def isolated_user_config(tmp_path_factory, monkeypatch, request):
         try:
             if os.path.islink(home / ".duckdb"):
                 os.unlink(home / ".duckdb")
+        except OSError:
+            pass
+        try:
+            if playwright_cache_link is not None and playwright_cache_link.is_symlink():
+                playwright_cache_link.unlink()
         except OSError:
             pass
         shutil.rmtree(home, ignore_errors=True)

@@ -9,6 +9,7 @@ from .common_arguments import (
     add_common_arguments,
     add_config_arguments,
 )
+from .doc_metadata import add_documented_argument, set_command_docs
 
 
 def _positive_int(value: str) -> int:
@@ -47,16 +48,29 @@ def add_map_subparser(subparsers: Any) -> argparse.ArgumentParser:
         ),
     )
 
+    set_command_docs(
+        map_parser,
+        examples=(
+            "chunkhound map /path/to/project --out docs/",
+            "chunkhound map /path/to/project --out docs/ --plan",
+            "chunkhound map /path/to/project --out docs/ --high -j 4",
+        ),
+        notes=(
+            "Full topic research needs a database, an embedding provider for "
+            "reranking, and an LLM provider. Set them in the configuration file, or "
+            "with the flags on the configuration page.",
+            "`path` must be inside the project that was indexed. Paths are resolved "
+            "relative to the project root used for indexing.",
+        ),
+    )
+
     # Optional positional argument with default to current directory
     map_parser.add_argument(
         "path",
         nargs="?",
         type=Path,
         default=Path("."),
-        help=(
-            "Directory path to document (scope, default: current directory). "
-            "Paths are resolved relative to the project root used for indexing."
-        ),
+        help="Directory to document (default: current directory)",
     )
 
     # Add common arguments
@@ -66,7 +80,8 @@ def add_map_subparser(subparsers: Any) -> argparse.ArgumentParser:
     add_config_arguments(map_parser, ["database", "embedding", "llm"])
 
     # Optional flag: stop after overview/points-of-interest phase
-    map_parser.add_argument(
+    add_documented_argument(
+        map_parser,
         "--plan",
         "--overview-only",
         dest="overview_only",
@@ -75,43 +90,49 @@ def add_map_subparser(subparsers: Any) -> argparse.ArgumentParser:
             "Run only the planning pass and a deterministic C4 trial. "
             "With --no-markdown, skip planning too (no database or LLM needed)."
         ),
+        examples=("--plan --out docs/",),
     )
 
-    map_parser.add_argument(
+    add_documented_argument(
+        map_parser,
         "--dev-cache",
         action="store_true",
         help="Reuse the HyDE plan during development, even after code changes.",
     )
-    map_parser.add_argument(
+    add_documented_argument(
+        map_parser,
         "--refresh-plan",
         action="store_true",
         help="Generate and store a fresh HyDE plan (requires --dev-cache).",
     )
 
-    map_parser.add_argument(
+    add_documented_argument(
+        map_parser,
         "--audience",
         type=_parse_audience,
         default="balanced",
         help=(
-            "Controls the intended audience for generated map topics. "
-            "Accepted: 1|technical, 2|balanced, 3|end-user."
+            "Audience the generated topics are written for: technical, balanced "
+            "(default), or end-user. 1, 2, and 3 also work"
         ),
+        examples=("--audience end-user",),
     )
 
-    map_parser.add_argument(
+    add_documented_argument(
+        map_parser,
         "--context",
         type=Path,
         default=None,
         help=(
-            "Path to a markdown/text file used as authoritative context for HyDE "
-            "planning. When set, this fully replaces repo-derived HyDE context "
-            "(file lists and sampled code snippets) for both architectural and "
-            "operational maps."
+            "Markdown or text file to use as the only planning context. When set, "
+            "it replaces the context ChunkHound builds from the code (file lists "
+            "and code snippets)"
         ),
     )
 
     # Mandatory destination for the selected output formats.
-    map_parser.add_argument(
+    add_documented_argument(
+        map_parser,
         "--out",
         type=Path,
         required=True,
@@ -122,9 +143,11 @@ def add_map_subparser(subparsers: Any) -> argparse.ArgumentParser:
             "also write a combined Markdown file (or set "
             "CH_CODE_MAPPER_WRITE_COMBINED=1 for backward compatibility)."
         ),
+        examples=("--out docs/",),
     )
 
-    map_parser.add_argument(
+    add_documented_argument(
+        map_parser,
         "--c4-only",
         action="store_true",
         help=(
@@ -161,7 +184,10 @@ def add_map_subparser(subparsers: Any) -> argparse.ArgumentParser:
                 default=True,
                 help=help_text,
             )
-            map_parser.add_argument(f"--no-{name}", dest=name, action="store_false")
+            map_parser.add_argument(
+                f"--no-{name}", dest=name, action="store_false",
+                help=f"Disable {name} output.",
+            )
 
     if boolean_optional_action is not None:
         map_parser.add_argument(
@@ -169,8 +195,8 @@ def add_map_subparser(subparsers: Any) -> argparse.ArgumentParser:
             action=boolean_optional_action,
             default=None,
             help=(
-                "Write a combined Code Mapper markdown file. If omitted, falls back "
-                "to CH_CODE_MAPPER_WRITE_COMBINED for backward compatibility."
+                "Also write one combined markdown file. Without this flag, the "
+                "CH_CODE_MAPPER_WRITE_COMBINED environment variable decides"
             ),
         )
     else:
@@ -179,8 +205,8 @@ def add_map_subparser(subparsers: Any) -> argparse.ArgumentParser:
             action="store_true",
             default=None,
             help=(
-                "Write a combined Code Mapper markdown file. If omitted, falls back "
-                "to CH_CODE_MAPPER_WRITE_COMBINED for backward compatibility."
+                "Also write one combined markdown file. Without this flag, the "
+                "CH_CODE_MAPPER_WRITE_COMBINED environment variable decides"
             ),
         )
 
@@ -190,8 +216,8 @@ def add_map_subparser(subparsers: Any) -> argparse.ArgumentParser:
         type=_positive_int,
         default=None,
         help=(
-            "Max concurrent point-of-interest deep research jobs. Must be >= 1. "
-            "If omitted, falls back to CH_CODE_MAPPER_POI_CONCURRENCY or a default."
+            "Number of points of interest researched in parallel (default: from "
+            "CH_CODE_MAPPER_POI_CONCURRENCY, or a built-in default)"
         ),
     )
 
@@ -202,44 +228,42 @@ def add_map_subparser(subparsers: Any) -> argparse.ArgumentParser:
         action="store_const",
         const="minimal",
         dest="comprehensiveness",
-        help="Alias for: --comprehensiveness minimal",
+        help="Same as --comprehensiveness minimal: 1 point of interest",
     )
     level_group.add_argument(
         "--low",
         action="store_const",
         const="low",
         dest="comprehensiveness",
-        help="Alias for: --comprehensiveness low",
+        help="Same as --comprehensiveness low: 5 points of interest",
     )
     level_group.add_argument(
         "--medium",
         action="store_const",
         const="medium",
         dest="comprehensiveness",
-        help="Alias for: --comprehensiveness medium",
+        help="Same as --comprehensiveness medium: 10 points of interest (default)",
     )
     level_group.add_argument(
         "--high",
         action="store_const",
         const="high",
         dest="comprehensiveness",
-        help="Alias for: --comprehensiveness high",
+        help="Same as --comprehensiveness high: 15 points of interest",
     )
     level_group.add_argument(
         "--ultra",
         action="store_const",
         const="ultra",
         dest="comprehensiveness",
-        help="Alias for: --comprehensiveness ultra",
+        help="Same as --comprehensiveness ultra: 20 points of interest",
     )
     level_group.add_argument(
         "--comprehensiveness",
         choices=["minimal", "low", "medium", "high", "ultra"],
         help=(
-            "Control how many points of interest are generated and how much code is "
-            "sampled for planning: minimal=1, low=5, medium=10, high=15, ultra=20. "
-            "(HyDE file list cap scales: minimal=200, low=500, medium=2000, high=3000, "
-            "ultra=5000.)"
+            "How many points of interest to plan and how much code to sample: "
+            "minimal, low, medium (default), high, or ultra"
         ),
     )
 

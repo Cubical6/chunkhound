@@ -1,8 +1,8 @@
 """A kernel inotify queue overflow requests a realtime resync.
 
-When the kernel inotify queue overflows it drops events and queues one
-IN_Q_OVERFLOW record. watchdog 7.1 rebuilds its watches but emits no event, so
-without a hook ChunkHound never learns that changes were lost.
+watchdog 7.1.1 emits EventsLostEvent after it rebuilds the watches a kernel
+IN_Q_OVERFLOW dropped. ChunkHound accepts that event and asks for a resync.
+A later content write is still a content change. watchdog 6 has no such event.
 """
 
 from __future__ import annotations
@@ -10,7 +10,6 @@ from __future__ import annotations
 import asyncio
 import sys
 import threading
-from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -18,108 +17,54 @@ from typing import Any
 import pytest
 
 from chunkhound.core.config.config import Config
-from chunkhound.services.realtime.inotify_overflow import InotifyOverflowDetection
+from chunkhound.services.realtime.events import (
+    SimpleEventHandler,
+    watchdog_event_filter,
+)
 from chunkhound.services.realtime.service import RealtimeIndexingService
 
 
-@pytest.mark.skipif(
-    not sys.platform.startswith("linux"), reason="inotify is Linux-only"
-)
-def test_kernel_overflow_reaches_the_service() -> None:
-    from watchdog.version import VERSION_INFO
+def test_events_lost_is_in_the_linux_filter_only() -> None:
+    """Linux admits EventsLostEvent. Other platforms keep it out of the filter."""
+    watchdog_events = pytest.importorskip("watchdog.events")
+    events_lost = getattr(watchdog_events, "EventsLostEvent", None)
+    if events_lost is None:
+        pytest.skip("watchdog 6 has no EventsLostEvent")
 
-    if VERSION_INFO < (7, 1):
-        pytest.skip("watchdog < 7.1 drops the overflow record; nothing to hook")
-    # From 7.1 on the hook must install: a renamed or reshaped private
-    # InotifyFD or observer._inotify_fd fails here instead of skipping.
-    from watchdog.observers import inotify_c
+    classes = watchdog_event_filter()
+    if sys.platform.startswith("linux"):
+        assert events_lost in classes
+    else:
+        assert events_lost not in classes
 
-    import chunkhound.services.realtime.startup as startup_module
+
+def test_events_lost_requests_a_resync_and_a_write_stays_a_change(
+    tmp_path: Path,
+) -> None:
+    """EventsLostEvent calls the overflow callback. A content write still queues."""
+    watchdog_events = pytest.importorskip("watchdog.events")
+    events_lost_cls = getattr(watchdog_events, "EventsLostEvent", None)
+    if events_lost_cls is None:
+        pytest.skip("watchdog 6 has no EventsLostEvent")
 
     calls: list[None] = []
-    observer, detection = startup_module._create_watchdog_observer(
-        lambda: calls.append(None)
+    seen: list[str] = []
+    handler = SimpleEventHandler(
+        None,
+        Config(target_dir=tmp_path),
+        None,
+        root_path=tmp_path,
+        source_event_callback=lambda kind, _path: seen.append(kind),
+        events_lost_callback=lambda: calls.append(None),
     )
-    observer.start()
-    try:
-        assert detection == "active"
-        observer._inotify_fd.handle_event(  # type: ignore[attr-defined]
-            inotify_c.InotifyEvent(
-                -1, inotify_c.InotifyConstants.IN_Q_OVERFLOW, 0, b""
-            )
-        )
-        assert len(calls) == 1
-    finally:
-        observer.stop()
-        observer.join(timeout=1.0)
+    source = tmp_path / "module.py"
+    source.write_text("x = 1\n", encoding="utf-8")
 
+    handler.dispatch(watchdog_events.FileModifiedEvent(str(source)))
+    handler.dispatch(events_lost_cls(str(tmp_path), is_directory=True))
 
-@pytest.mark.skipif(
-    not sys.platform.startswith("linux"), reason="inotify is Linux-only"
-)
-def test_watchdog_4_libc_error_name_keeps_inotify_observer(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import importlib
-
-    import watchdog.utils as watchdog_utils
-    from watchdog.observers.inotify import InotifyObserver
-    from watchdog.version import VERSION_INFO
-
-    import chunkhound.services.realtime.startup as startup_module
-
-    # Load watchdog's own imports before simulating 4.x.
-    importlib.import_module("watchdog.observers")
-
-    class UnsupportedLibcError(Exception):
-        pass
-
-    monkeypatch.delattr(watchdog_utils, "UnsupportedLibcError", raising=False)
-    monkeypatch.setattr(
-        watchdog_utils, "UnsupportedLibc", UnsupportedLibcError, raising=False
-    )
-    observer, detection = startup_module._create_watchdog_observer(lambda: None)
-    try:
-        # inotify, not a polling fallback.
-        assert isinstance(observer, InotifyObserver)
-        assert detection == ("active" if VERSION_INFO >= (7, 1) else "unavailable")
-    finally:
-        observer.stop()
-
-
-@pytest.mark.skipif(
-    not sys.platform.startswith("linux"), reason="inotify is Linux-only"
-)
-def test_watchdog_4_unsupported_libc_means_no_hook(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import watchdog.observers as watchdog_observers
-    import watchdog.utils as watchdog_utils
-
-    from chunkhound.services.realtime.inotify_overflow import (
-        create_inotify_observer,
-    )
-
-    class UnsupportedLibc(Exception):  # noqa: N818 - watchdog 4.x exception name
-        pass
-
-    class _NoLibcFinder:
-        def find_spec(self, name: str, path: Any, target: Any = None) -> None:
-            if name == "watchdog.observers.inotify_c":
-                raise UnsupportedLibc("Unsupported libc version found: musl")
-            return None
-
-    # watchdog 4.x: only UnsupportedLibc, and importing inotify_c raises it.
-    monkeypatch.delattr(watchdog_utils, "UnsupportedLibcError", raising=False)
-    monkeypatch.setattr(
-        watchdog_utils, "UnsupportedLibc", UnsupportedLibc, raising=False
-    )
-    monkeypatch.delattr(watchdog_observers, "inotify_c", raising=False)
-    monkeypatch.delitem(sys.modules, "watchdog.observers.inotify_c", raising=False)
-    monkeypatch.delitem(sys.modules, "watchdog.observers.inotify", raising=False)
-    monkeypatch.setattr(sys, "meta_path", [_NoLibcFinder(), *sys.meta_path])
-
-    assert create_inotify_observer(lambda: None) is None
+    assert seen == ["modified"]
+    assert calls == [None]
 
 
 @pytest.mark.asyncio
@@ -140,13 +85,8 @@ async def test_overflow_requests_a_loss_of_sync_resync(
 
         def join(self, timeout: float | None = None) -> None: ...
 
-    captured: list[Callable[[], None]] = []
-
-    def fake_create(
-        on_overflow: Callable[[], None],
-    ) -> tuple[FakeObserver, InotifyOverflowDetection]:
-        captured.append(on_overflow)
-        return FakeObserver(), "active"
+    def fake_create() -> FakeObserver:
+        return FakeObserver()
 
     monkeypatch.setattr(startup_module, "_create_watchdog_observer", fake_create)
     config = Config(target_dir=tmp_path, indexing={"realtime_backend": "watchdog"})
@@ -175,12 +115,15 @@ async def test_overflow_requests_a_loss_of_sync_resync(
             bootstrap.observer,
             bootstrap.event_handler,
             tmp_path,
-            bootstrap.inotify_overflow_detection,
         )
 
-        thread = threading.Thread(target=captured[0])
-        thread.start()
-        thread.join()
+        watchdog_events = pytest.importorskip("watchdog.events")
+        events_lost_cls = getattr(watchdog_events, "EventsLostEvent", None)
+        if events_lost_cls is None:
+            pytest.skip("watchdog 6 has no EventsLostEvent")
+        bootstrap.event_handler.dispatch(
+            events_lost_cls(str(tmp_path), is_directory=True)
+        )
         await asyncio.wait_for(resync_requested.wait(), timeout=5.0)
 
         health = await service.get_health()
@@ -189,7 +132,6 @@ async def test_overflow_requests_a_loss_of_sync_resync(
         details = health["resync"]["last_details"]
         assert details["loss_of_sync_reason"] == "inotify_queue_overflow"
         overflow = health["inotify_overflow"]
-        assert overflow["detection"] == "active"
         assert overflow["count"] == 1
         assert overflow["last_at"] is not None
     finally:

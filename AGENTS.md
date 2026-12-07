@@ -7,9 +7,9 @@ Read `FORK.md` before any git, GitHub or release action, and before designing a 
 ALWAYS add an entry to `CHANGELOG.fork.md` for a user-visible change; NEVER edit `CHANGELOG.md`.
 
 ## PROJECT_IDENTITY
-ChunkHound: Semantic and regex search tool for codebases with MCP integration
+ChunkHound: Free, open-source engineering research for code, git history, rendered web pages, and technical documents—local-first, enterprise-scale, and cited.
 Built: 100% by AI agents - NO human-written code
-Purpose: Transform codebases into searchable knowledge bases for AI assistants
+Purpose: Transform codebases into searchable knowledge bases for AI agents
 
 ## MODIFICATION_RULES
 **NEVER:**
@@ -28,7 +28,7 @@ Purpose: Transform codebases into searchable knowledge bases for AI assistants
 ## KEY_COMMANDS
 ```bash
 # Development
-lint:      uv run ruff check chunkhound
+lint:      make lint
 typecheck: uv run mypy chunkhound
 test:      uv run pytest
 smoke:     uv run pytest tests/test_smoke.py -v -n auto  # MANDATORY before commits
