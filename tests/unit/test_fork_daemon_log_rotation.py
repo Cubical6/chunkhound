@@ -312,17 +312,17 @@ def test_daemon_spawn_never_leaves_a_no_unlink_backup(
         backup_flags = getattr(log_path.with_name("daemon.log.1").stat(), "st_flags", 0)
         assert not backup_flags & nounlink_flags
         assert backup_flags & stat.UF_NODUMP
-        assert not list(log_path.parent.glob("daemon.log.*.rotating"))
     else:
-        # On real BSD the temp file keeps NOUNLINK and cannot be removed, so it may
-        # remain; this test only checks that existing backups stay intact and the
-        # log is cleared.
         expected = ("one", "two", "three")
     for index, content in enumerate(expected, start=1):
         assert (
             log_path.with_name(f"daemon.log.{index}").read_text(encoding="utf-8")
             == content
         )
+    # In raises/ignored, fake chflags never sets NOUNLINK on the real temp file,
+    # so this checks that finally removes the temp after the early return.
+    # On real BSD the temp keeps NOUNLINK and stays behind (accepted design).
+    assert not list(log_path.parent.glob("daemon.log.*.rotating"))
 
 
 @pytest.mark.skipif(
