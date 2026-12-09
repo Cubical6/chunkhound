@@ -618,7 +618,7 @@ async def test_call_report_counts_bundled_rounds_and_retry_outcome(
     line = next(line for line in lines if "C4 classify:" in line)
     assert cli.provider.calls["classify"] == 6
     assert "6 attempts" in line
-    assert "new candidates" in line
+    assert "batch 1/1:" in line
     assert line.count("transient error") == (3 if recover else 6)
     assert ("fallback" in line) is not recover
     assert ("accepted" in line) is recover

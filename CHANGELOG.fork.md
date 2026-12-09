@@ -45,6 +45,7 @@ wrote it.
 
 ## Fixed
 
+- **C4 classification on large projects** — `chunkhound map` no longer classifies every dependency as a library when the model's answer misses or repeats one candidate. Candidates are classified in batches of at most 25; valid votes in an incomplete answer are kept, and only a failed batch or the candidates without a vote are asked again once before they fall back to `library`/`no`. `run.fallback_count` in `<scope>_c4_map_model.json` now includes these classification fallbacks (#109).
 - **Daemon log kept across restarts** — the previous daemon output is copied to `daemon.log.1` (up to `daemon.log.3`) before each daemon start, unless the log cannot be written or carries an immutable or append-only flag, and `daemon.log` is emptied in place so its permissions, a symlink and `tail -f` keep working.
 - **PHP enums and top-level statements** — Re-indexed PHP files make enum declarations and file-level executable statements searchable, including in namespaced files, without indexing control-flow bodies twice (#118).
 - **DuckDuckGo bot checks** — Websearch now reports HTTP 202 bot checks as blocked searches instead of claiming no results were found, in both CLI and MCP. When a later results page hits a bot check, the results of the earlier pages are kept and a warning is shown.
