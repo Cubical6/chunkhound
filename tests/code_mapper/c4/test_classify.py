@@ -203,8 +203,13 @@ async def test_delayed_retry_repeats_bundled_vote_operation(
     "bad_answer",
     [
         {"classifications": []},
-        {"classifications": [{"key": "requests", "value": "library"}] * 2},
-        answer(requests="library", extra="library"),
+        answer(extra="library"),
+        {
+            "classifications": [
+                {"key": "requests", "value": "library"},
+                {"key": "requests", "value": "storage_driver"},
+            ]
+        },
         answer(requests="yes"),
         answer(requests="invented"),
         {"unexpected": []},
@@ -226,6 +231,84 @@ async def test_invalid_rounds_retry_then_fall_back(
     assert result["requests"].votes == (None,) * 3
     assert result["requests"].markers == ("not_classified", "fallback")
     assert result["requests"].fallback
+
+
+@pytest.mark.parametrize("fail_first_batch", [False, True])
+async def test_batch_size_and_isolated_retry(
+    c4_llm_manager, scripted, fail_first_batch
+) -> None:
+    items = [ClassifyItem(str(i), "dependency", {}) for i in range(53)]
+    seen = []
+    first = {str(i) for i in range(25)}
+
+    def respond(prompt):
+        keys = {item["key"] for item in items_from_prompt(prompt)}
+        seen.append(keys)
+        if fail_first_batch and keys == first and seen.count(first) <= 3:
+            raise TimeoutError()
+        return answer(**dict.fromkeys(keys, "external_system"))
+
+    scripted.answers["classify"] = respond
+    llm = C4Llm(c4_llm_manager, concurrency=3, trial=False)
+    queue = RetryQueue()
+    result = await classify(items, llm=llm, lock=None, retries=queue)
+    expected = [
+        {str(i) for i in range(start, min(start + 25, 53))} for start in (0, 25, 50)
+    ]
+    assert seen == [keys for keys in expected for _ in range(3)]
+    assert set(result) == {item.key for item in items} - (
+        first if fail_first_batch else set()
+    )
+    assert await queue.drain() == 0
+    assert seen == [keys for keys in expected for _ in range(3)] + (
+        [first] * 3 if fail_first_batch else []
+    )
+    assert set(result) == {item.key for item in items}
+    assert all(value.votes == ("external_system",) * 3 for value in result.values())
+
+
+async def test_partial_votes_and_combined_missing_retry(c4_llm_manager, scripted):
+    items = [ClassifyItem(str(i), "dependency", {}) for i in range(28)]
+    missing = {"0", "25", "26"}
+    seen = []
+
+    def respond(prompt):
+        keys = {item["key"] for item in items_from_prompt(prompt)}
+        seen.append(keys)
+        if keys == missing:
+            return answer(**{"25": "external_system"})
+        rows = answer(**dict.fromkeys(keys - missing, "storage_driver"))
+        rows["classifications"].append({"key": "extra", "value": "yes"})
+        if "1" in keys:
+            rows["classifications"].extend(
+                [
+                    {"key": "1", "value": "storage_driver"},
+                    {"key": "0", "value": "yes"},
+                    {"key": "0", "value": "library"},
+                ]
+            )
+        if "26" in keys:
+            rows["classifications"].append({"key": "26", "value": "yes"})
+        return rows
+
+    scripted.answers["classify"] = respond
+    llm = C4Llm(c4_llm_manager, concurrency=3, trial=False)
+    queue = RetryQueue()
+    result = await classify(items, llm=llm, lock=None, retries=queue)
+    assert set(result) == {item.key for item in items} - missing
+    assert all(value.votes == ("storage_driver",) * 3 for value in result.values())
+    assert len(seen) == 6
+    assert await queue.drain() == 2
+    assert seen[6:] == [missing] * 3
+    assert result["25"].votes == ("external_system",) * 3
+    for key in ("0", "26"):
+        assert result[key].fallback
+        assert result[key].markers == ("not_classified", "fallback")
+        assert result[key].votes == (None,) * 3
+    line = next(line for line in llm.report_lines() if line.startswith("C4 classify:"))
+    assert "9 attempts" in line
+    assert "accepted (24 of 25 keys valid)" in line
+    assert "missing keys: 3 candidates" in line
 
 
 async def test_all_timeouts_fallback_per_item(c4_llm_manager, scripted) -> None:

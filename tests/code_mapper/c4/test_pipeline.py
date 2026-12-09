@@ -723,6 +723,22 @@ async def test_deferred_classification_precedes_final_runtime(
     assert result.lock.classifications["templates/package.json"].value == "yes"
 
 
+async def test_classification_fallback_counts_in_run(
+    fixture_repo, c4_llm_manager, pipeline_answers
+):
+    def without_requests(prompt):
+        response = classify_answer(prompt)
+        response["classifications"] = [
+            row for row in response["classifications"] if row["key"] != "requests"
+        ]
+        return response
+
+    pipeline_answers.answers["classify"] = without_requests
+    result = await build(fixture_repo, c4_llm_manager)
+    assert result.model.run.fallback_count == result.fallback_count == 1
+    assert not any("fallback" in e.markers for e in result.model.elements)
+
+
 async def test_title_failure_is_not_cached(
     fixture_repo, c4_llm_manager, pipeline_answers
 ):
