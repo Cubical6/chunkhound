@@ -29,6 +29,7 @@ from loguru import logger
 from chunkhound.utils.atomic_write import write_json_atomically
 from chunkhound.utils.python_command import python_module_command
 
+from .log_rotation import rotate_daemon_log
 from .process import pid_alive
 
 # Runtime-scoped lock files keyed by canonical project root hash
@@ -1097,6 +1098,7 @@ class DaemonDiscovery:
         # diagnosable (especially on Windows where the IPC transport may fail).
         log_path = self.get_daemon_log_path()
         log_path.parent.mkdir(parents=True, exist_ok=True)
+        rotate_daemon_log(log_path)
         with open(log_path, "w") as log_file:
             process = subprocess.Popen(
                 cmd,
