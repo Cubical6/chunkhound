@@ -397,6 +397,16 @@ def test_cleanup_never_creates_an_exclusion() -> None:
     ]
 
 
+def test_inch_marks_in_variant_never_create_an_exclusion() -> None:
+    query = 'tips "React 19"'
+    queries = ['27"--cheap "React 19" desk', '27", 32" "React 19"', '(27") "React 19"']
+    assert _expand(query, queries) == [
+        '27 cheap "React 19" desk',
+        '27 , 32 "React 19"',
+        '(27 ) "React 19"',
+    ]
+
+
 def test_spaces_inside_quotes_do_not_hide_a_contradiction() -> None:
     query = '" Redux " guide -"Redux"'
     assert _expand(query, ["a", "b", "c"]) == [
@@ -423,6 +433,14 @@ def test_overlapping_phrases_do_not_depend_on_order(query: str, suffix: str) -> 
     [
         ('27" vs 32" monitor for coding', ""),
         ('27" monitor "Dell U2723"', ' "Dell U2723"'),
+        pytest.param('27"-inch monitor "Dell U2723"', ' "Dell U2723"', id="dash-inch"),
+        pytest.param('27", 32" monitor "Dell U2723"', ' "Dell U2723"', id="comma"),
+        pytest.param('monitor (27") "Dell U2723"', ' "Dell U2723"', id="parenthesis"),
+        pytest.param('27"--cheap "Dell U2723"', ' "Dell U2723"', id="double-dash"),
+        pytest.param(
+            '27"--cheap -"Dell U2723"', ' -"Dell U2723"', id="double-dash-exclusion"
+        ),
+        pytest.param('27"@home or 32" "Dell U2723"', ' "Dell U2723"', id="at-sign"),
     ],
 )
 def test_inch_marks_in_question_are_not_phrases(query: str, suffix: str) -> None:
@@ -498,6 +516,18 @@ def test_long_question_is_never_sent_whole(queries: list[str]) -> None:
         ('"React" state library -" Redux"', '"React" state library -" Redux"'),
         ('"grep -r" recursive', '"grep -r" -r meaning'),
         ('"React" "event based"', '"React"-based  events "event based"'),
+        (
+            'Vue 3"<script setup>"和"defineProps"用法',
+            'vue "<script setup>" "defineProps" guide',
+        ),
+        (
+            'Node 20"--watch" and "test runner"',
+            'node "--watch" "test runner" docs',
+        ),
+        (
+            'Node 20"--watch" and "test runner"',
+            'Node 20"--watch"  "test runner" docs',
+        ),
     ],
     ids=[
         "excluded-title",
@@ -508,6 +538,9 @@ def test_long_question_is_never_sent_whole(queries: list[str]) -> None:
         "leading-space",
         "command-flag",
         "spacing",
+        "code-tag",
+        "code-flag",
+        "code-after-digit",
     ],
 )
 def test_correct_variant_comes_back_unchanged(query: str, variant: str) -> None:
@@ -547,6 +580,18 @@ def test_correct_variant_comes_back_unchanged(query: str, variant: str) -> None:
         ),
         ('ES6"modules"and"classes" guide', "js guide", ' "modules" "classes"'),
         ('size 5½", "foo bar"', "screen size", ' "foo bar"'),
+        (
+            'Vue 3"<script setup>"和"defineProps"用法',
+            "vue setup guide",
+            ' "<script setup>" "defineProps"',
+        ),
+        (
+            'Node 20"--watch" and "test runner"',
+            "node guide",
+            ' "--watch" "test runner"',
+        ),
+        ('Python 3"@dataclass"和"slots"', "python guide", ' "@dataclass" "slots"'),
+        ('PHP 8"#[Attribute]" and "enum"', "php guide", ' "#[Attribute]" "enum"'),
     ],
     ids=[
         "same-text-excluded-title",
@@ -558,6 +603,10 @@ def test_correct_variant_comes_back_unchanged(query: str, variant: str) -> None:
         "adjacent-chinese",
         "adjacent-english",
         "fraction-inch",
+        "code-tag",
+        "code-flag",
+        "code-decorator",
+        "code-attribute",
     ],
 )
 def test_missing_terms_are_added_with_their_operator(

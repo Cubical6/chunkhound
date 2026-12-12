@@ -18,10 +18,13 @@ _WEB_EXPANSION_TOKENS = 800
 _NUM_WEB_QUERIES = 3
 
 _EXCLUDE = r"(?<![^\s(\[{])-"
-# Inch marks come first; consuming trailing hyphens avoids creating exclusions.
+# Inch marks come first, but a closed code snippet after a digit is a phrase.
+# Its closing quote must follow a letter or closing bracket; otherwise the quote
+# may open the next phrase. Consuming trailing hyphens avoids creating exclusions.
 _QUOTE_RE = re.compile(
-    r'(?<=[\d¼½¾])"(?!\w)-*|'
-    rf'((?:{_EXCLUDE})?(?:[A-Za-z]+:)?)"([^"]*)"-*|'
+    r'(?<=[\d¼½¾])"(?!\w|(?:--|</?|#\[?|[@$.])[A-Za-z][^"]*'
+    r'(?<=[A-Za-z>)\]}])")-*|'
+    rf'((?:{_EXCLUDE})?(?:(?<![A-Za-z])[A-Za-z]+:)?)"([^"]*)"-*|'
     r'"-*'
 )
 
