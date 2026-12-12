@@ -217,7 +217,8 @@ async def test_search_both_with_commit_allows_diff_only_path(
         vector_source="both",
         commit_range="HEAD~1..HEAD",
     )
-    assert any(row["file_path"] == "missing/new_file.py" for row in response["results"])
+    expected = str(Path("missing/new_file.py"))
+    assert any(row["file_path"] == expected for row in response["results"])
 
 
 @pytest.mark.asyncio
