@@ -3,9 +3,8 @@
 Covers:
 - None-llm fallback, exception fallback, empty-result fallback
 - Pad-to-3 and truncate-to-3
-- Per-variant quote-preservation filtering with pad-based recovery
-- Multi-quote partial-preservation: variants that drop any user-quoted
-  phrase are filtered; pad fallbacks refill from the raw query.
+- Per-variant repair appends missing user-quoted phrases in place
+- Multi-quote partial-preservation keeps existing phrases and adds only missing ones
 - ``previous_query`` steering: ``<previous_query>`` tag inside
   ``<CURRENT_CONTEXT>``, empty-string coercion, quoted-previous-query
   survival through the prompt.
@@ -115,16 +114,20 @@ def test_empty_and_whitespace_queries_are_stripped_before_padding() -> None:
     assert out == ["real one", f"hello {year}", "hello best practices"]
 
 
-def test_all_variants_drop_quotes_pads_from_raw_query() -> None:
+def test_all_variants_missing_quote_are_repaired() -> None:
     llm = _FakeLLMManager(
         _FakeProvider(
             {"queries": ["React alt 2025", "React vs Vue", "React vs Angular"]}
         )
     )
     query = 'compare "React 19" vs Vue'
-    year = datetime.now().year
     out = _run(we_mod.expand_web_queries(query, llm))
-    assert out == [query, f"{query} {year}", f"{query} best practices"]
+    assert out == [
+        'React alt 2025 "React 19"',
+        'React vs Vue "React 19"',
+        'React vs Angular "React 19"',
+    ]
+    assert all(query not in variant for variant in out)
 
 
 def test_quote_preservation_success_returns_llm_queries() -> None:
@@ -148,7 +151,7 @@ def test_quote_preservation_success_returns_llm_queries() -> None:
     ]
 
 
-def test_partial_quote_preservation_filters_and_pads() -> None:
+def test_mixed_batch_repairs_in_place() -> None:
     llm = _FakeLLMManager(
         _FakeProvider(
             {"queries": ["no quote here", '"React 19" tips', '"React 19" upgrade']}
@@ -157,25 +160,24 @@ def test_partial_quote_preservation_filters_and_pads() -> None:
     query = 'compare "React 19" vs Vue'
     out = _run(we_mod.expand_web_queries(query, llm))
     assert out == [
+        'no quote here "React 19"',
         '"React 19" tips',
         '"React 19" upgrade',
-        f"{query} best practices",
     ]
 
 
-def test_single_quote_preserving_variant_pads_to_three() -> None:
+def test_single_quote_preserving_variant_stays_in_place() -> None:
     llm = _FakeLLMManager(
         _FakeProvider(
             {"queries": ["no quote", '"React 19" upgrade', "another no quote"]}
         )
     )
     query = 'compare "React 19" vs Vue'
-    year = datetime.now().year
     out = _run(we_mod.expand_web_queries(query, llm))
     assert out == [
+        'no quote "React 19"',
         '"React 19" upgrade',
-        f"{query} {year}",
-        f"{query} best practices",
+        'another no quote "React 19"',
     ]
 
 
@@ -187,10 +189,8 @@ def test_unbalanced_quote_passes_through() -> None:
     assert out == ["a", "b", "c"]
 
 
-def test_multi_quote_partial_preservation_filtered_out() -> None:
-    # Multi-quote query: variants that keep only one of the two quoted
-    # phrases are filtered out. Only the variant preserving both survives;
-    # pad fallbacks refill from the raw query (which carries both quotes).
+def test_multi_quote_query_gets_only_missing_phrase() -> None:
+    # Variants that already preserve a phrase receive only the missing one.
     llm = _FakeLLMManager(
         _FakeProvider(
             {
@@ -203,17 +203,14 @@ def test_multi_quote_partial_preservation_filtered_out() -> None:
         )
     )
     query = 'compare "foo" vs "bar"'
-    year = datetime.now().year
     out = _run(we_mod.expand_web_queries(query, llm))
     assert out == [
+        '"foo" migration guide "bar"',
         '"foo" "bar" compatibility',
-        f"{query} {year}",
-        f"{query} best practices",
+        '"bar" best practices "foo"',
     ]
 
-    # Every variant partially preserves — each keeps only one of the two
-    # quoted phrases, so none survive the filter. Slot 0 is seeded with the
-    # raw query and pad fallbacks fill slots 1-2, all carrying both quotes.
+    # Every variant preserves one phrase and receives the other.
     llm = _FakeLLMManager(
         _FakeProvider(
             {
@@ -226,7 +223,59 @@ def test_multi_quote_partial_preservation_filtered_out() -> None:
         )
     )
     out = _run(we_mod.expand_web_queries(query, llm))
-    assert out == [query, f"{query} {year}", f"{query} best practices"]
+    assert out == [
+        '"foo" migration guide "bar"',
+        '"bar" upgrade notes "foo"',
+        '"foo" tutorial "bar"',
+    ]
+
+
+def test_long_question_repairs_stay_within_search_limits() -> None:
+    query = (
+        "How can we diagnose intermittent failures in a distributed service when "
+        + (
+            "the workers process requests behind a load balancer "
+            "and need reliable logs, " * 11
+        )
+        + 'especially when they report "sent no response or progress for 300s" '
+        'and a "timeout" occurs?'
+    )
+    assert len(query) > 800
+    llm = _FakeLLMManager(
+        _FakeProvider(
+            {"queries": ["worker logs", "service failures", "request diagnosis"]}
+        )
+    )
+    out = _run(we_mod.expand_web_queries(query, llm))
+    assert out == [
+        'worker logs "sent no response or progress for 300s" "timeout"',
+        'service failures "sent no response or progress for 300s" "timeout"',
+        'request diagnosis "sent no response or progress for 300s" "timeout"',
+    ]
+    assert all(len(variant) <= 600 and len(variant.split()) <= 75 for variant in out)
+
+
+def test_repair_survives_unmatched_quote_in_model_query() -> None:
+    queries = ['foo "bar', '"React 19', '5" screen "React 19"']
+    llm = _FakeLLMManager(_FakeProvider({"queries": queries}))
+    out = _run(we_mod.expand_web_queries('compare "React 19" vs Vue', llm))
+    assert len(out) == 3
+    for variant, prefix in zip(out, ("foo", "React", '5"')):
+        assert any("React 19" in phrase for phrase in re.findall(r'"([^"]*)"', variant))
+        assert variant.count('"') % 2 == 0
+        assert variant.startswith(prefix)
+
+
+def test_blank_quoted_text_causes_no_repair() -> None:
+    queries = ["Vue comparison", "framework guide", "upgrade tips"]
+    llm = _FakeLLMManager(_FakeProvider({"queries": queries}))
+    for query in ('compare "" vs Vue', 'compare "  " vs Vue'):
+        assert _run(we_mod.expand_web_queries(query, llm)) == queries
+    assert _run(we_mod.expand_web_queries('compare "" vs "React 19"', llm)) == [
+        'Vue comparison "React 19"',
+        'framework guide "React 19"',
+        'upgrade tips "React 19"',
+    ]
 
 
 # ---------------------------------------------------------------------------
