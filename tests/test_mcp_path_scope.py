@@ -2,11 +2,13 @@
 
 import asyncio
 import threading
+from collections.abc import AsyncIterator
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from chunkhound.core.config.config import Config
 from chunkhound.core.types.common import Language
 from chunkhound.database_factory import DatabaseServices
 from chunkhound.embeddings import EmbeddingManager
@@ -28,7 +30,7 @@ from chunkhound.utils.path_scope import validate_path_scope
 from tests.fixtures.fake_providers import FakeEmbeddingProvider
 
 
-async def stream_diff(commit_range, cwd=None):
+async def stream_diff(commit_range: str, cwd: Path | None = None) -> AsyncIterator[str]:
     yield (
         "diff --git a/missing/new_file.py b/missing/new_file.py\n"
         "new file mode 100644\n"
@@ -38,6 +40,15 @@ async def stream_diff(commit_range, cwd=None):
         "+def scope_marker():\n"
         "+    return 42\n"
     )
+
+
+def indexed_embeddings(services: DatabaseServices) -> EmbeddingManager:
+    # Search uses the provider that indexed the files.
+    provider = services.indexing_coordinator._embedding_provider
+    assert provider is not None
+    embeddings = EmbeddingManager()
+    embeddings.register_provider(provider, set_default=True)
+    return embeddings
 
 
 @pytest.fixture(params=["duckdb", "lancedb"])
@@ -84,7 +95,7 @@ async def indexed_scope(tmp_path, request):
     ],
 )
 async def test_unmatched_path_is_invalid_before_search_or_research(
-    indexed_scope, tool, search_type, vector_source, monkeypatch
+    indexed_scope, tool, search_type, vector_source, monkeypatch, tmp_path
 ):
     # A slow database read must leave the loop free to service other requests.
     released = threading.Event()
@@ -133,7 +144,7 @@ async def test_unmatched_path_is_invalid_before_search_or_research(
             embedding_manager,
             arguments,
             llm_manager=llm_manager,
-            config=SimpleNamespace(mcp=SimpleNamespace(search_strategy="auto")),
+            config=Config(target_dir=tmp_path),
         )
     message = str(error.value)
     assert "path 'missing' matches no indexed file" in message
@@ -172,12 +183,11 @@ async def test_cross_repository_search_warns_in_dict_and_mcp_text(
 
 @pytest.mark.asyncio
 async def test_semantic_both_without_commit_warns_across_repositories(
-    indexed_scope, tmp_path
-):
+    indexed_scope: DatabaseServices, tmp_path: Path
+) -> None:
     (tmp_path / "alpha/.git").mkdir()
     (tmp_path / "beta/.git").mkdir()
-    embeddings = EmbeddingManager()
-    embeddings.register_provider(FakeEmbeddingProvider(), set_default=True)
+    embeddings = indexed_embeddings(indexed_scope)
     response = await search_impl(
         indexed_scope,
         embeddings,
@@ -192,13 +202,12 @@ async def test_semantic_both_without_commit_warns_across_repositories(
 
 @pytest.mark.asyncio
 async def test_search_both_with_commit_allows_diff_only_path(
-    indexed_scope, monkeypatch
-):
+    indexed_scope: DatabaseServices, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setattr(
         "chunkhound.core.git_diff.stream_git_diff_fragments", stream_diff
     )
-    embeddings = EmbeddingManager()
-    embeddings.register_provider(FakeEmbeddingProvider(), set_default=True)
+    embeddings = indexed_embeddings(indexed_scope)
     response = await search_impl(
         indexed_scope,
         embeddings,
@@ -213,20 +222,21 @@ async def test_search_both_with_commit_allows_diff_only_path(
 
 @pytest.mark.asyncio
 async def test_research_both_with_commit_allows_diff_only_path(
-    indexed_scope, monkeypatch
-):
+    indexed_scope: DatabaseServices, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setattr(
         "chunkhound.core.git_diff.stream_git_diff_fragments", stream_diff
     )
-    embeddings = EmbeddingManager()
-    embeddings.register_provider(FakeEmbeddingProvider(), set_default=True)
-    captured = {}
+    embeddings = indexed_embeddings(indexed_scope)
+    captured: dict[str, DatabaseServices] = {}
 
-    async def research(query, previous_query=None):
+    async def research(query: str, previous_query: str | None = None) -> dict[str, str]:
         return {"answer": "stub-answer"}
 
-    def create_research(**kwargs):
-        captured["services"] = kwargs["db_services"]
+    def create_research(
+        db_services: DatabaseServices, **kwargs: object
+    ) -> SimpleNamespace:
+        captured["services"] = db_services
         return SimpleNamespace(deep_research=research)
 
     monkeypatch.setattr(
