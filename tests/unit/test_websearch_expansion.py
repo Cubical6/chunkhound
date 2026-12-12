@@ -17,6 +17,8 @@ import re
 from datetime import datetime
 from typing import Any
 
+import pytest
+
 from chunkhound.services import prompts
 from chunkhound.utils import websearch_expansion as we_mod
 
@@ -260,7 +262,7 @@ def test_repair_survives_unmatched_quote_in_model_query() -> None:
     llm = _FakeLLMManager(_FakeProvider({"queries": queries}))
     out = _run(we_mod.expand_web_queries('compare "React 19" vs Vue', llm))
     assert len(out) == 3
-    for variant, prefix in zip(out, ("foo", "React", '5"')):
+    for variant, prefix in zip(out, ("foo", "React", "5 ")):
         assert any("React 19" in phrase for phrase in re.findall(r'"([^"]*)"', variant))
         assert variant.count('"') % 2 == 0
         assert variant.startswith(prefix)
@@ -276,6 +278,211 @@ def test_blank_quoted_text_causes_no_repair() -> None:
         'framework guide "React 19"',
         'upgrade tips "React 19"',
     ]
+
+
+@pytest.mark.parametrize(
+    ("query", "queries", "expected"),
+    [
+        (
+            'tv "OLED" "battery life"',
+            [
+                '5" screen "battery life"',
+                'a "OLED" "battery life"',
+                'b "OLED" "battery life"',
+            ],
+            [
+                '5 screen "battery life" "OLED"',
+                'a "OLED" "battery life"',
+                'b "OLED" "battery life"',
+            ],
+        ),
+        (
+            'tips "React 19"',
+            ['monitor 27" "React 19" tips', 'a "React 19"', 'b "React 19"'],
+            ['monitor 27 "React 19" tips', 'a "React 19"', 'b "React 19"'],
+        ),
+        (
+            'tips "React 19" "hooks"',
+            ['foo "bar "React 19"', "x", "y"],
+            [
+                'foo bar "React 19" "hooks"',
+                'x "React 19" "hooks"',
+                'y "React 19" "hooks"',
+            ],
+        ),
+    ],
+    ids=["missing-phrase", "all-phrases-present", "loose-opener"],
+)
+def test_inch_mark_does_not_break_valid_phrase(
+    query: str, queries: list[str], expected: list[str]
+) -> None:
+    llm = _FakeLLMManager(_FakeProvider({"queries": queries}))
+    assert _run(we_mod.expand_web_queries(query, llm)) == expected
+
+
+@pytest.mark.parametrize(
+    ("query", "queries", "first"),
+    [
+        (
+            'React "React 19" "useTransition"',
+            [
+                "React upgrade",
+                'React upgrade "React 19"',
+                'React upgrade "React 19" "useTransition"',
+            ],
+            'React upgrade "React 19" "useTransition"',
+        ),
+        ("hello", ["a", "a", "a"], "a"),
+    ],
+    ids=["duplicates-after-repair", "duplicates-without-phrases"],
+)
+def test_repaired_duplicates_become_distinct(
+    query: str, queries: list[str], first: str
+) -> None:
+    llm = _FakeLLMManager(_FakeProvider({"queries": queries}))
+    year = datetime.now().year
+    assert _run(we_mod.expand_web_queries(query, llm)) == [
+        first,
+        f"{first} {year}",
+        f"{first} best practices",
+    ]
+
+
+def test_excluded_phrase_stays_excluded() -> None:
+    query = '"React" state library -"Redux"'
+    queries = ["React state library", "react store options", "React state 2026"]
+    llm = _FakeLLMManager(_FakeProvider({"queries": queries}))
+    assert _run(we_mod.expand_web_queries(query, llm)) == [
+        'React state library "React" -"Redux"',
+        'react store options "React" -"Redux"',
+        'React state 2026 "React" -"Redux"',
+    ]
+
+
+def test_repair_never_requires_and_excludes_a_phrase() -> None:
+    query = '"React" state library -"Redux"'
+    queries = [
+        '"React" vs "Redux" state',
+        "React Redux comparison",
+        '-"React" alternatives',
+    ]
+    llm = _FakeLLMManager(_FakeProvider({"queries": queries}))
+    assert _run(we_mod.expand_web_queries(query, llm)) == [
+        '"React" vs state -"Redux"',
+        'React comparison "React" -"Redux"',
+        'alternatives "React" -"Redux"',
+    ]
+
+
+def test_excluded_phrase_inside_required_phrase_is_not_required() -> None:
+    query = '"Redux Toolkit" guide -"Redux"'
+    queries = ['"Redux" setup', '"redux" store', '"Redux Toolkit" guide']
+    llm = _FakeLLMManager(_FakeProvider({"queries": queries}))
+    assert _run(we_mod.expand_web_queries(query, llm)) == [
+        'setup "Redux Toolkit" -"Redux"',
+        'store "Redux Toolkit" -"Redux"',
+        '"Redux Toolkit" guide -"Redux"',
+    ]
+
+
+def test_cleanup_never_creates_an_exclusion() -> None:
+    query = '"React" state library -"Redux"'
+    queries = ['27"-inch "React" panel', '"Redux"-saga guide', '5"-"React" kit']
+    llm = _FakeLLMManager(_FakeProvider({"queries": queries}))
+    assert _run(we_mod.expand_web_queries(query, llm)) == [
+        '27 inch "React" panel -"Redux"',
+        'saga guide "React" -"Redux"',
+        '5 "React" kit -"Redux"',
+    ]
+
+
+def test_spaces_inside_quotes_do_not_hide_a_contradiction() -> None:
+    query = '" Redux " guide -"Redux"'
+    llm = _FakeLLMManager(_FakeProvider({"queries": ["a", "b", "c"]}))
+    assert _run(we_mod.expand_web_queries(query, llm)) == [
+        'a "Redux"',
+        'b "Redux"',
+        'c "Redux"',
+    ]
+
+
+@pytest.mark.parametrize(
+    ("query", "suffix"),
+    [
+        ('compare "JavaScript" vs "Java"', ' "JavaScript" "Java"'),
+        ('compare "Java" vs "JavaScript"', ' "Java" "JavaScript"'),
+    ],
+)
+def test_overlapping_phrases_do_not_depend_on_order(query: str, suffix: str) -> None:
+    queries = ["js guide", "lang compare", "best language"]
+    llm = _FakeLLMManager(_FakeProvider({"queries": queries}))
+    assert _run(we_mod.expand_web_queries(query, llm)) == [
+        variant + suffix for variant in queries
+    ]
+
+
+@pytest.mark.parametrize(
+    ("query", "suffix"),
+    [
+        ('27" vs 32" monitor for coding', ""),
+        ('27" monitor "Dell U2723"', ' "Dell U2723"'),
+    ],
+)
+def test_inch_marks_in_question_are_not_phrases(query: str, suffix: str) -> None:
+    queries = [
+        "27-inch vs 32-inch monitor",
+        "monitor size coding",
+        "best coding monitor",
+    ]
+    llm = _FakeLLMManager(_FakeProvider({"queries": queries}))
+    assert _run(we_mod.expand_web_queries(query, llm)) == [
+        variant + suffix for variant in queries
+    ]
+
+
+@pytest.mark.parametrize(
+    "queries",
+    [
+        ["worker logs", "service failures", "request diagnosis"],
+        [
+            "worker logs",
+            'worker logs "timeout"',
+            'worker logs "timeout" "sent no response or progress for 300s"',
+        ],
+        ['worker "logs', '27" screen "timeout"', 'logs "timeout" and 5" "'],
+        ['"Redux" logs', "Redux", '-"timeout" logs'],
+        ['"Redux"', '"Redux"', '-"timeout"'],
+    ],
+    ids=["plain", "duplicates", "unclear-quotes", "contradiction", "nothing-left"],
+)
+def test_long_question_is_never_sent_whole(queries: list[str]) -> None:
+    query = (
+        "How can we diagnose intermittent failures in a distributed service when "
+        "workers stop responding but the load balancer still reports healthy nodes? "
+        "The workload includes both short requests and background jobs that can run "
+        "for several minutes. During quiet periods the problem is hard to reproduce, "
+        "but after a deployment we sometimes see it across multiple regions at once. "
+        "We already track queue depth, request duration, and the number of open "
+        "connections, yet none of those metrics alone explains the stalls. What "
+        "should we look for in worker logs and traces to separate downstream latency "
+        'from a stuck worker when we see "sent no response or progress for 300s" or '
+        'a "timeout"? We would also like advice on collecting enough evidence before '
+        "restarting the service, without increasing the amount of traffic sent to a "
+        "node that may already be overloaded. Please filter out results about the "
+        'unrelated library using -"Redux"'
+    )
+    assert len(query) > 800
+    llm = _FakeLLMManager(_FakeProvider({"queries": queries}))
+    out = _run(we_mod.expand_web_queries(query, llm))
+    assert len(out) == len(set(out)) == 3
+    for variant in out:
+        assert query not in variant
+        assert len(variant) <= 600
+        assert '"sent no response or progress for 300s"' in variant
+        assert '"timeout"' in variant
+        assert '-"Redux"' in variant
+        assert '-"timeout"' not in variant
+        assert variant.count("Redux") == 1
 
 
 # ---------------------------------------------------------------------------
@@ -314,10 +521,9 @@ def test_empty_previous_query_treated_as_none() -> None:
 def test_quoted_previous_query_survives_in_prompt() -> None:
     """Quoted phrases in previous_query reach the LLM verbatim.
 
-    The `_preserves_quotes` filter only guards the current `query` — this
-    test locks the guarantee that at minimum the raw quoted text of
-    `previous_query` reaches the LLM. Tag delimiters (not quotes) frame the
-    value so embedded caller quotes don't collide with the delimiter.
+    Expansion repairs model queries using phrases from the current `query`,
+    not `previous_query`. Tag delimiters frame `previous_query` so its quoted
+    text reaches the LLM verbatim.
     """
     provider = _FakeProvider({"queries": ["a", "b", "c"]})
     llm = _FakeLLMManager(provider)
