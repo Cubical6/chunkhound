@@ -19,8 +19,10 @@ from typing import Any
 
 import pytest
 
+from chunkhound.llm_manager import LLMManager
 from chunkhound.services import prompts
 from chunkhound.utils import websearch_expansion as we_mod
+from tests.fixtures.scripted_structured import ScriptedStructuredLLM
 
 
 class _FakeProvider:
@@ -48,6 +50,18 @@ class _FakeLLMManager:
 
     def get_utility_provider(self) -> _FakeProvider:
         return self._provider
+
+
+class _ScriptedLLMManager(LLMManager):
+    def __init__(self, queries: list[str]) -> None:
+        # Skip real provider setup; expansion only uses the utility provider.
+        self._utility_provider = ScriptedStructuredLLM(
+            lambda _prompt, _call: {"queries": queries}
+        )
+
+
+def _expand(query: str, queries: list[str]) -> list[str]:
+    return asyncio.run(we_mod.expand_web_queries(query, _ScriptedLLMManager(queries)))
 
 
 def _run(coro):
@@ -243,12 +257,7 @@ def test_long_question_repairs_stay_within_search_limits() -> None:
         'and a "timeout" occurs?'
     )
     assert len(query) > 800
-    llm = _FakeLLMManager(
-        _FakeProvider(
-            {"queries": ["worker logs", "service failures", "request diagnosis"]}
-        )
-    )
-    out = _run(we_mod.expand_web_queries(query, llm))
+    out = _expand(query, ["worker logs", "service failures", "request diagnosis"])
     assert out == [
         'worker logs "sent no response or progress for 300s" "timeout"',
         'service failures "sent no response or progress for 300s" "timeout"',
@@ -259,8 +268,7 @@ def test_long_question_repairs_stay_within_search_limits() -> None:
 
 def test_repair_survives_unmatched_quote_in_model_query() -> None:
     queries = ['foo "bar', '"React 19', '5" screen "React 19"']
-    llm = _FakeLLMManager(_FakeProvider({"queries": queries}))
-    out = _run(we_mod.expand_web_queries('compare "React 19" vs Vue', llm))
+    out = _expand('compare "React 19" vs Vue', queries)
     assert len(out) == 3
     for variant, prefix in zip(out, ("foo", "React", "5 ")):
         assert any("React 19" in phrase for phrase in re.findall(r'"([^"]*)"', variant))
@@ -270,10 +278,9 @@ def test_repair_survives_unmatched_quote_in_model_query() -> None:
 
 def test_blank_quoted_text_causes_no_repair() -> None:
     queries = ["Vue comparison", "framework guide", "upgrade tips"]
-    llm = _FakeLLMManager(_FakeProvider({"queries": queries}))
     for query in ('compare "" vs Vue', 'compare "  " vs Vue'):
-        assert _run(we_mod.expand_web_queries(query, llm)) == queries
-    assert _run(we_mod.expand_web_queries('compare "" vs "React 19"', llm)) == [
+        assert _expand(query, queries) == queries
+    assert _expand('compare "" vs "React 19"', queries) == [
         'Vue comparison "React 19"',
         'framework guide "React 19"',
         'upgrade tips "React 19"',
@@ -316,8 +323,7 @@ def test_blank_quoted_text_causes_no_repair() -> None:
 def test_inch_mark_does_not_break_valid_phrase(
     query: str, queries: list[str], expected: list[str]
 ) -> None:
-    llm = _FakeLLMManager(_FakeProvider({"queries": queries}))
-    assert _run(we_mod.expand_web_queries(query, llm)) == expected
+    assert _expand(query, queries) == expected
 
 
 @pytest.mark.parametrize(
@@ -339,9 +345,8 @@ def test_inch_mark_does_not_break_valid_phrase(
 def test_repaired_duplicates_become_distinct(
     query: str, queries: list[str], first: str
 ) -> None:
-    llm = _FakeLLMManager(_FakeProvider({"queries": queries}))
     year = datetime.now().year
-    assert _run(we_mod.expand_web_queries(query, llm)) == [
+    assert _expand(query, queries) == [
         first,
         f"{first} {year}",
         f"{first} best practices",
@@ -351,8 +356,7 @@ def test_repaired_duplicates_become_distinct(
 def test_excluded_phrase_stays_excluded() -> None:
     query = '"React" state library -"Redux"'
     queries = ["React state library", "react store options", "React state 2026"]
-    llm = _FakeLLMManager(_FakeProvider({"queries": queries}))
-    assert _run(we_mod.expand_web_queries(query, llm)) == [
+    assert _expand(query, queries) == [
         'React state library "React" -"Redux"',
         'react store options "React" -"Redux"',
         'React state 2026 "React" -"Redux"',
@@ -366,8 +370,7 @@ def test_repair_never_requires_and_excludes_a_phrase() -> None:
         "React Redux comparison",
         '-"React" alternatives',
     ]
-    llm = _FakeLLMManager(_FakeProvider({"queries": queries}))
-    assert _run(we_mod.expand_web_queries(query, llm)) == [
+    assert _expand(query, queries) == [
         '"React" vs state -"Redux"',
         'React comparison "React" -"Redux"',
         'alternatives "React" -"Redux"',
@@ -377,8 +380,7 @@ def test_repair_never_requires_and_excludes_a_phrase() -> None:
 def test_excluded_phrase_inside_required_phrase_is_not_required() -> None:
     query = '"Redux Toolkit" guide -"Redux"'
     queries = ['"Redux" setup', '"redux" store', '"Redux Toolkit" guide']
-    llm = _FakeLLMManager(_FakeProvider({"queries": queries}))
-    assert _run(we_mod.expand_web_queries(query, llm)) == [
+    assert _expand(query, queries) == [
         'setup "Redux Toolkit" -"Redux"',
         'store "Redux Toolkit" -"Redux"',
         '"Redux Toolkit" guide -"Redux"',
@@ -388,8 +390,7 @@ def test_excluded_phrase_inside_required_phrase_is_not_required() -> None:
 def test_cleanup_never_creates_an_exclusion() -> None:
     query = '"React" state library -"Redux"'
     queries = ['27"-inch "React" panel', '"Redux"-saga guide', '5"-"React" kit']
-    llm = _FakeLLMManager(_FakeProvider({"queries": queries}))
-    assert _run(we_mod.expand_web_queries(query, llm)) == [
+    assert _expand(query, queries) == [
         '27 inch "React" panel -"Redux"',
         'saga guide "React" -"Redux"',
         '5 "React" kit -"Redux"',
@@ -398,8 +399,7 @@ def test_cleanup_never_creates_an_exclusion() -> None:
 
 def test_spaces_inside_quotes_do_not_hide_a_contradiction() -> None:
     query = '" Redux " guide -"Redux"'
-    llm = _FakeLLMManager(_FakeProvider({"queries": ["a", "b", "c"]}))
-    assert _run(we_mod.expand_web_queries(query, llm)) == [
+    assert _expand(query, ["a", "b", "c"]) == [
         'a "Redux"',
         'b "Redux"',
         'c "Redux"',
@@ -415,10 +415,7 @@ def test_spaces_inside_quotes_do_not_hide_a_contradiction() -> None:
 )
 def test_overlapping_phrases_do_not_depend_on_order(query: str, suffix: str) -> None:
     queries = ["js guide", "lang compare", "best language"]
-    llm = _FakeLLMManager(_FakeProvider({"queries": queries}))
-    assert _run(we_mod.expand_web_queries(query, llm)) == [
-        variant + suffix for variant in queries
-    ]
+    assert _expand(query, queries) == [variant + suffix for variant in queries]
 
 
 @pytest.mark.parametrize(
@@ -434,10 +431,7 @@ def test_inch_marks_in_question_are_not_phrases(query: str, suffix: str) -> None
         "monitor size coding",
         "best coding monitor",
     ]
-    llm = _FakeLLMManager(_FakeProvider({"queries": queries}))
-    assert _run(we_mod.expand_web_queries(query, llm)) == [
-        variant + suffix for variant in queries
-    ]
+    assert _expand(query, queries) == [variant + suffix for variant in queries]
 
 
 @pytest.mark.parametrize(
@@ -472,8 +466,7 @@ def test_long_question_is_never_sent_whole(queries: list[str]) -> None:
         'unrelated library using -"Redux"'
     )
     assert len(query) > 800
-    llm = _FakeLLMManager(_FakeProvider({"queries": queries}))
-    out = _run(we_mod.expand_web_queries(query, llm))
+    out = _expand(query, queries)
     assert len(out) == len(set(out)) == 3
     for variant in out:
         assert query not in variant
@@ -483,6 +476,133 @@ def test_long_question_is_never_sent_whole(queries: list[str]) -> None:
         assert '-"Redux"' in variant
         assert '-"timeout"' not in variant
         assert variant.count("Redux") == 1
+
+
+@pytest.mark.parametrize(
+    ("query", "variant"),
+    [
+        (
+            '"Python" tutorials -intitle:"Python"',
+            '"Python" tutorials -intitle:"Python"',
+        ),
+        (
+            '"github.com" outage -site:"github.com"',
+            '"github.com" outage -site:"github.com"',
+        ),
+        ('"C++" templates -C', '"C++" templates -C'),
+        ('"Redux Toolkit" guide -Redux', '"Redux Toolkit" guide -Redux'),
+        (
+            '"export to pdf" library -filetype:pdf',
+            '"export to pdf" library -filetype:pdf',
+        ),
+        ('"React" state library -" Redux"', '"React" state library -" Redux"'),
+        ('"grep -r" recursive', '"grep -r" -r meaning'),
+        ('"React" "event based"', '"React"-based  events "event based"'),
+    ],
+    ids=[
+        "excluded-title",
+        "excluded-site",
+        "cpp",
+        "redux-toolkit",
+        "filetype",
+        "leading-space",
+        "command-flag",
+        "spacing",
+    ],
+)
+def test_correct_variant_comes_back_unchanged(query: str, variant: str) -> None:
+    queries = [variant, variant + " a", variant + " b"]
+    assert _expand(query, queries) == queries
+
+
+@pytest.mark.parametrize(
+    ("query", "variant", "expected"),
+    [
+        (
+            '"Python" tutorials -intitle:"Python"',
+            "python lessons",
+            ' "Python" -intitle:"Python"',
+        ),
+        (
+            '"React hooks" -intitle:"tutorial"',
+            "React hooks tutorial alternatives",
+            ' "React hooks" -intitle:"tutorial"',
+        ),
+        ('"React" docs site:"react.dev"', "react docs", ' "React" site:"react.dev"'),
+        ('systems language -"C"', "C++ vs Rust", ' -"C"'),
+        (
+            'Why does it say "unexpected token ("? Compare "syntax error".',
+            "js parse failure",
+            ' "unexpected token (" "syntax error"',
+        ),
+        (
+            'Why does it say "unexpected token ("? Compare "syntax error":',
+            "js parse failure",
+            ' "unexpected token (" "syntax error"',
+        ),
+        (
+            'React 19"并发渲染"和"Suspense"教程',
+            "React tutorial",
+            ' "并发渲染" "Suspense"',
+        ),
+        ('ES6"modules"and"classes" guide', "js guide", ' "modules" "classes"'),
+        ('size 5½", "foo bar"', "screen size", ' "foo bar"'),
+    ],
+    ids=[
+        "same-text-excluded-title",
+        "missing-excluded-title",
+        "included-site",
+        "c-exclusion",
+        "period-after-quote",
+        "colon-after-quote",
+        "adjacent-chinese",
+        "adjacent-english",
+        "fraction-inch",
+    ],
+)
+def test_missing_terms_are_added_with_their_operator(
+    query: str, variant: str, expected: str
+) -> None:
+    queries = [variant, variant + " a", variant + " b"]
+    assert _expand(query, queries) == [q + expected for q in queries]
+
+
+def test_space_after_quote_keeps_the_exclusion() -> None:
+    query = '"React" state library -" Redux"'
+    queries = ["React Redux comparison", "react store options", '"React" state']
+    assert _expand(query, queries) == [
+        'React comparison "React" -"Redux"',
+        'react store options "React" -"Redux"',
+        '"React" state -"Redux"',
+    ]
+
+
+def test_unclear_variant_keeps_terms_and_pairs() -> None:
+    query = '"React 19" setup -"Redux"'
+    queries = [
+        '27" "React 19" desk -filetype:pdf -"Vue"',
+        '"React 19" "open',
+        '27" "React 19" 32"',
+    ]
+    assert _expand(query, queries) == [
+        '27 "React 19" desk -filetype:pdf -"Vue" -"Redux"',
+        '"React 19" open -"Redux"',
+        '27 "React 19" 32 -"Redux"',
+    ]
+
+
+def test_unclear_quotes_never_exclude_a_required_phrase() -> None:
+    query = '"Redux Toolkit" "React" docs'
+    queries = [
+        '27" Redux Toolkit" React -"Redux Toolkit"',
+        'x "Redux Toolkit" "React"',
+        'y "Redux Toolkit" "React"',
+    ]
+    assert _expand(query, queries) == [
+        '27 Redux Toolkit React "Redux Toolkit" "React"',
+        queries[1],
+        queries[2],
+    ]
 
 
 # ---------------------------------------------------------------------------

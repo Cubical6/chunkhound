@@ -6,7 +6,6 @@ Kept out of ``websearch_core.py`` so that module stays LLM-agnostic.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
 from datetime import datetime
 from textwrap import shorten
 
@@ -18,173 +17,85 @@ from chunkhound.services import prompts
 _WEB_EXPANSION_TOKENS = 800
 _NUM_WEB_QUERIES = 3
 
-# A minus inside a term isn't an exclusion operator.
-_EXCLUSION = r"(?<![^\s(\[{])-(?:[\w-]+:)?"
-_QUOTE_RE = re.compile(rf'({_EXCLUSION})?"')
-_BARE_EXCLUSION_RE = re.compile(rf'{_EXCLUSION}(\w[^\s"()\[\]{{}}]*)')
-_WORD_RE = re.compile(r"\w")
-# Clearing a quote must not turn adjoining hyphens into an exclusion.
-_LOOSE_QUOTE_RE = re.compile(r'"-*')
+_EXCLUDE = r"(?<![^\s(\[{])-"
+# Inch marks come first; consuming trailing hyphens avoids creating exclusions.
+_QUOTE_RE = re.compile(
+    r'(?<=[\d¼½¾])"(?!\w)-*|'
+    rf'((?:{_EXCLUDE})?(?:[A-Za-z]+:)?)"([^"]*)"-*|'
+    r'"-*'
+)
 
 
-@dataclass(frozen=True)
-class _Phrase:
-    start: int
-    end: int
-    operator: str
-    text: str
-
-
-def _quoted_phrases(text: str) -> list[_Phrase]:
-    phrases: list[_Phrase] = []
-    quotes = list(_QUOTE_RE.finditer(text))
-    opener: re.Match[str] | None = None
-    for index, quote in enumerate(quotes):
-        end = quote.end()
-        before = text[end - 2] if end > 1 else ""
-        after = text[end : end + 1]
-        opener_only = bool(after and not after.isspace()) and (
-            not before or before.isspace() or before in "([{" or bool(quote[1])
+def _terms(text: str) -> list[tuple[str, str]]:
+    return list(
+        dict.fromkeys(
+            (operator, term)
+            for operator, quoted in _QUOTE_RE.findall(text)
+            if (term := quoted.strip())
         )
-        closer_only = bool(before and not before.isspace()) and (
-            not after or after.isspace()
-        )
-        if opener is None:
-            if not closer_only and not before.isdigit():
-                opener = quote
-        elif opener_only and index + 1 < len(quotes):
-            # A new opener supersedes a loose one if it can still form a pair.
-            opener = quote
-        else:
-            content = text[opener.end() : end - 1].strip()
-            if content:
-                phrases.append(_Phrase(opener.start(), end, opener[1] or "", content))
-            opener = None
-    return phrases
+    )
 
 
-def _question_phrases(query: str) -> list[_Phrase]:
-    phrases = _quoted_phrases(query)
-    required = {p.text.casefold() for p in phrases if not p.operator}
-    unique: dict[tuple[str, str], _Phrase] = {}
-    for phrase in phrases:
-        if not phrase.operator or phrase.text.casefold() not in required:
-            unique.setdefault((phrase.operator, phrase.text), phrase)
-    return list(unique.values())
-
-
-def _whole_words(text: str) -> re.Pattern[str]:
-    words = r"\s+".join(re.escape(word) for word in text.split())
-    return re.compile(rf"(?<!\w){words}(?!\w)", re.IGNORECASE)
-
-
-def _remove_terms(text: str, forbidden: list[re.Pattern[str]]) -> str:
-    spans = [match.span() for pattern in forbidden for match in pattern.finditer(text)]
-    if not spans:
-        return text
-
-    def replace(token: re.Match[str]) -> str:
-        # Drop whole tokens so removing Redux from Redux-saga can't create -saga.
-        start, end = token.span()
-        return " " if any(start < hi and lo < end for lo, hi in spans) else token[0]
-
-    return re.sub(r"\S+", replace, text)
-
-
-def _contradicts_required(term: str, required: list[str], excluded: set[str]) -> bool:
-    if term.casefold() in excluded:
-        return False
-    pattern = _whole_words(term)
-    return any(pattern.search(phrase) for phrase in required)
-
-
-def _clean_unquoted(
-    text: str,
-    forbidden: list[re.Pattern[str]],
-    required: list[str],
-    excluded: set[str],
-) -> str:
-    parts: list[str] = []
-    cursor = 0
-    for match in _BARE_EXCLUSION_RE.finditer(text):
-        parts.append(_remove_terms(text[cursor : match.start()], forbidden))
-        contradicts = _contradicts_required(match[1], required, excluded)
-        parts.append(" " if contradicts else match[0])
-        cursor = match.end()
-    parts.append(_remove_terms(text[cursor:], forbidden))
-    return "".join(parts)
-
-
-def _short_excerpt(query: str, exclusions: list[re.Pattern[str]]) -> str:
-    parts: list[str] = []
-    cursor = 0
-    for phrase in _quoted_phrases(query):
-        parts.append(query[cursor : phrase.start])
-        cursor = phrase.end
-    parts.append(query[cursor:])
-    text = _LOOSE_QUOTE_RE.sub(" ", '"'.join(parts))
-    words = _remove_terms(text, exclusions).split()[:12]
-    return shorten(" ".join(words), width=100, placeholder="")
-
-
-def _collapse_edited_gap(cleaned: str, original: str) -> str:
-    cleaned = _LOOSE_QUOTE_RE.sub(" ", cleaned)
-    return re.sub(r"\s+", " ", cleaned) if cleaned != original else original
-
-
-def _repair_quotes(variant: str, query: str, user_phrases: list[_Phrase]) -> str:
-    required = [p.text for p in user_phrases if not p.operator]
-    excluded = {p.text for p in user_phrases if p.operator}
+def _repair_quotes(variant: str, query: str, terms: list[tuple[str, str]]) -> str:
+    required = {text for operator, text in terms if not operator}
+    excluded = {text for operator, text in terms if operator == "-"}
     excluded_folded = {text.casefold() for text in excluded}
-    exclusions = [_whole_words(text) for text in excluded]
-    # Don't remove a required phrase just because it contains an excluded term.
-    forbidden = [p for p in exclusions if not any(p.search(text) for text in required)]
-    kept: list[_Phrase] = []
-    parts: list[str] = []
-    gap: list[str] = []
-    gap_start = cursor = 0
-    for phrase in _quoted_phrases(variant):
-        gap.append(
-            _clean_unquoted(
-                variant[cursor : phrase.start], forbidden, required, excluded_folded
-            )
+    original = variant
+
+    if any(match[2] is None for match in _QUOTE_RE.finditer(variant)):
+        literals = "|".join(
+            rf'{re.escape(operator)}"\s*{re.escape(text)}\s*"'
+            for operator, text in terms
         )
-        cursor = phrase.end
-        if phrase.operator:
-            contradicts = _contradicts_required(phrase.text, required, excluded_folded)
-        else:
-            contradicts = phrase.text.casefold() in excluded_folded or any(
-                pattern.search(phrase.text) for pattern in forbidden
+        pieces = re.split(rf"(?<![\d¼½¾])({literals})", variant)
+        for index in range(0, len(pieces), 2):
+            pieces[index] = _QUOTE_RE.sub(
+                lambda match: " " if match[2] is None else match[0], pieces[index]
             )
-        if contradicts:
-            gap.append('"')
-        else:
-            original_gap = variant[gap_start : phrase.start]
-            parts.append(_collapse_edited_gap("".join(gap), original_gap))
-            parts.append(variant[phrase.start : phrase.end])
-            gap_start = cursor
-            gap.clear()
-            kept.append(phrase)
-    gap.append(_clean_unquoted(variant[cursor:], forbidden, required, excluded_folded))
-    parts.append(_collapse_edited_gap("".join(gap), variant[gap_start:]))
-    variant = "".join(parts).strip()
+        variant = "".join(pieces)
 
-    positives = [p.text for p in kept if not p.operator]
-    negatives = {p.text for p in kept if p.operator}
-    if not any(_WORD_RE.search(text) for text in positives) and not any(
-        _WORD_RE.search(_BARE_EXCLUSION_RE.sub(" ", part)) for part in parts[::2]
-    ):
-        variant = f"{_short_excerpt(query, exclusions)} {variant}".strip()
+    loose_terms = excluded | {f"-{text}" for text in required}
+    loose = "|".join(
+        re.escape(text) for text in sorted(loose_terms, key=len, reverse=True)
+    )
+    contradictions = rf"{_QUOTE_RE.pattern}|(?<!\S)({loose or '(?!)'})(?!\S)"
 
-    # Check the cleaned model query, not additions, so overlaps don't hide a phrase.
+    def remove_contradiction(match: re.Match[str]) -> str:
+        if match[3] is not None:
+            return " "
+        if match[2] is not None:
+            operator, text = match[1], match[2].strip()
+            if operator == "-" and text in required:
+                return " "
+            if (
+                not operator
+                and text.casefold() in excluded_folded
+                and text not in required
+            ):
+                return " "
+        return match[0]
+
+    variant = re.sub(contradictions, remove_contradiction, variant)
+    if not re.search(r"\w", variant):
+        excerpt = shorten(_QUOTE_RE.sub(" ", query), width=100, placeholder="")
+        variant = re.sub(contradictions, remove_contradiction, excerpt)
+    if variant != original:
+        variant = re.sub(
+            rf"{_QUOTE_RE.pattern}|(\s+)",
+            lambda match: " " if match[3] is not None else match[0],
+            variant,
+        ).strip()
+
+    # Check presence before appending, so overlapping terms stay independent.
+    kept = _terms(variant)
     parts = [variant] if variant else []
-    for phrase in user_phrases:
-        if phrase.operator:
-            present = phrase.text in negatives
+    for operator, text in terms:
+        if operator:
+            present = (operator, text) in kept
         else:
-            present = any(phrase.text in text for text in positives)
+            present = any(text in value for op, value in kept if not op.startswith("-"))
         if not present:
-            parts.append(f'{phrase.operator}"{phrase.text}"')
+            parts.append(f'{operator}"{text}"')
     return " ".join(parts)
 
 
@@ -293,9 +204,10 @@ async def expand_web_queries(
     - Success: exactly 3 distinct queries. LLM-produced when possible; padded
       from the raw ``query`` when the LLM returns fewer than 3. Duplicates
       are made distinct by suffixing the duplicate itself.
-    - When the question contains quoted phrases, clean loose quotes and
-      contradictions from model variants, then append only missing phrases
-      in question order, preserving exclusions.
+    - When the question contains quoted terms, keep complete pairs unless
+      directly contradicted and clean loose quotes and inch marks from model
+      variants. Append only missing terms in question order with their
+      original operators.
     - When ``previous_query`` is set, the expansion prompt steers the LLM
       toward *new* dimensions relative to the prior topic. Empty string is
       coerced to ``None`` — no chaining, baseline prompt path.
@@ -359,9 +271,11 @@ async def expand_web_queries(
     queries = [q.strip() for q in raw_queries if isinstance(q, str) and q.strip()]
     if queries:
         queries = queries[:_NUM_WEB_QUERIES]
-        user_phrases = _question_phrases(query)
-        if user_phrases:
-            repaired = [_repair_quotes(q, query, user_phrases) for q in queries]
+        terms = _terms(query)
+        required = {text for operator, text in terms if not operator}
+        terms = [(op, text) for op, text in terms if op != "-" or text not in required]
+        if terms:
+            repaired = [_repair_quotes(q, query, terms) for q in queries]
             repaired_count = sum(q != r for q, r in zip(queries, repaired))
             if repaired_count:
                 logger.debug(f"Repaired {repaired_count} expansion variant(s)")
