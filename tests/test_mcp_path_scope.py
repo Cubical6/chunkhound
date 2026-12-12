@@ -13,6 +13,7 @@ from chunkhound.embeddings import EmbeddingManager
 from chunkhound.mcp_server.tools import (
     MAX_RESPONSE_TOKENS,
     TOOL_REGISTRY,
+    deep_research_impl,
     estimate_tokens,
     execute_tool,
     search_impl,
@@ -22,7 +23,21 @@ from chunkhound.providers.database.duckdb_provider import DuckDBProvider
 from chunkhound.providers.database.lancedb_provider import LanceDBProvider
 from chunkhound.services.indexing_coordinator import IndexingCoordinator
 from chunkhound.services.search_service import SearchService
+from chunkhound.services.transient_search_service import TransientSearchService
+from chunkhound.utils.path_scope import validate_path_scope
 from tests.fixtures.fake_providers import FakeEmbeddingProvider
+
+
+async def stream_diff(commit_range, cwd=None):
+    yield (
+        "diff --git a/missing/new_file.py b/missing/new_file.py\n"
+        "new file mode 100644\n"
+        "--- /dev/null\n"
+        "+++ b/missing/new_file.py\n"
+        "@@ -0,0 +1,2 @@\n"
+        "+def scope_marker():\n"
+        "+    return 42\n"
+    )
 
 
 @pytest.fixture(params=["duckdb", "lancedb"])
@@ -58,9 +73,18 @@ async def indexed_scope(tmp_path, request):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("tool", ["search", "code_research"])
+@pytest.mark.parametrize(
+    ("tool", "search_type", "vector_source"),
+    [
+        pytest.param("search", "regex", None, id="regex-default"),
+        pytest.param("code_research", None, None, id="research-default"),
+        pytest.param("search", "semantic", "db", id="semantic-db"),
+        pytest.param("search", "semantic", "both", id="semantic-both"),
+        pytest.param("code_research", None, "both", id="research-both"),
+    ],
+)
 async def test_unmatched_path_is_invalid_before_search_or_research(
-    indexed_scope, tool, monkeypatch
+    indexed_scope, tool, search_type, vector_source, monkeypatch
 ):
     # A slow database read must leave the loop free to service other requests.
     released = threading.Event()
@@ -82,9 +106,15 @@ async def test_unmatched_path_is_invalid_before_search_or_research(
     monkeypatch.setattr(
         indexed_scope.search_service, "search_semantic", unexpected_call
     )
+    monkeypatch.setattr(
+        "chunkhound.services.research.factory.ResearchServiceFactory.create",
+        unexpected_call,
+    )
     embedding_manager = SimpleNamespace(
         list_providers=lambda: ["fake"],
-        get_provider=lambda: SimpleNamespace(supports_reranking=lambda: True),
+        get_provider=lambda: SimpleNamespace(
+            name="fake", model="fake-model", supports_reranking=lambda: True
+        ),
     )
     llm_manager = SimpleNamespace(
         is_configured=lambda: True,
@@ -92,11 +122,18 @@ async def test_unmatched_path_is_invalid_before_search_or_research(
         get_synthesis_provider=unexpected_call,
     )
     arguments = {"query": "scope_marker", "path": "missing"}
-    if tool == "search":
-        arguments["type"] = "regex"
+    if search_type:
+        arguments["type"] = search_type
+    if vector_source:
+        arguments["vector_source"] = vector_source
     with pytest.raises(ValueError) as error:
         await execute_tool(
-            tool, indexed_scope, embedding_manager, arguments, llm_manager=llm_manager
+            tool,
+            indexed_scope,
+            embedding_manager,
+            arguments,
+            llm_manager=llm_manager,
+            config=SimpleNamespace(mcp=SimpleNamespace(search_strategy="auto")),
         )
     message = str(error.value)
     assert "path 'missing' matches no indexed file" in message
@@ -134,6 +171,83 @@ async def test_cross_repository_search_warns_in_dict_and_mcp_text(
 
 
 @pytest.mark.asyncio
+async def test_semantic_both_without_commit_warns_across_repositories(
+    indexed_scope, tmp_path
+):
+    (tmp_path / "alpha/.git").mkdir()
+    (tmp_path / "beta/.git").mkdir()
+    embeddings = EmbeddingManager()
+    embeddings.register_provider(FakeEmbeddingProvider(), set_default=True)
+    response = await search_impl(
+        indexed_scope,
+        embeddings,
+        "semantic",
+        "scope_marker",
+        path="tests",
+        vector_source="both",
+    )
+    assert len(response["results"]) == 2
+    assert "matches files in 2 repositories (alpha, beta)" in response["warnings"][0]
+
+
+@pytest.mark.asyncio
+async def test_search_both_with_commit_allows_diff_only_path(
+    indexed_scope, monkeypatch
+):
+    monkeypatch.setattr(
+        "chunkhound.core.git_diff.stream_git_diff_fragments", stream_diff
+    )
+    embeddings = EmbeddingManager()
+    embeddings.register_provider(FakeEmbeddingProvider(), set_default=True)
+    response = await search_impl(
+        indexed_scope,
+        embeddings,
+        "semantic",
+        "scope_marker",
+        path="missing",
+        vector_source="both",
+        commit_range="HEAD~1..HEAD",
+    )
+    assert any(row["file_path"] == "missing/new_file.py" for row in response["results"])
+
+
+@pytest.mark.asyncio
+async def test_research_both_with_commit_allows_diff_only_path(
+    indexed_scope, monkeypatch
+):
+    monkeypatch.setattr(
+        "chunkhound.core.git_diff.stream_git_diff_fragments", stream_diff
+    )
+    embeddings = EmbeddingManager()
+    embeddings.register_provider(FakeEmbeddingProvider(), set_default=True)
+    captured = {}
+
+    async def research(query, previous_query=None):
+        return {"answer": "stub-answer"}
+
+    def create_research(**kwargs):
+        captured["services"] = kwargs["db_services"]
+        return SimpleNamespace(deep_research=research)
+
+    monkeypatch.setattr(
+        "chunkhound.services.research.factory.ResearchServiceFactory.create",
+        create_research,
+    )
+    result = await deep_research_impl(
+        indexed_scope,
+        embeddings,
+        SimpleNamespace(is_configured=lambda: True),
+        "scope_marker",
+        path="missing",
+        vector_source="both",
+        commit_range="HEAD~1..HEAD",
+        config=SimpleNamespace(),
+    )
+    assert isinstance(captured["services"].search_service, TransientSearchService)
+    assert result["answer"] == "stub-answer"
+
+
+@pytest.mark.asyncio
 async def test_single_repository_layout_does_not_warn(indexed_scope, tmp_path):
     (tmp_path / ".git").mkdir()
     response = await search_impl(
@@ -168,6 +282,7 @@ async def test_path_search_on_empty_index_returns_no_results(tmp_path, provider_
     db.connect()
     try:
         services = DatabaseServices(db, None, SearchService(db), None)
+        assert validate_path_scope(services, "missing", "both") is None
         response = await search_impl(
             services, None, "regex", "scope_marker", path="missing"
         )
