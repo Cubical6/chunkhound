@@ -4587,18 +4587,20 @@ class DuckDBProvider(SerialDatabaseProvider):
                 )
                 return []
 
-            # Scope before scoring when filtered; unscoped, eligible-first makes
-            # DuckDB hash vectors (4177 vs 1483 MiB peak at 58,857 x 2560-dim).
-            # Sort only ids and distances, never a bare embeddings scan (no VSS
-            # HNSW rewrite). Chunk ids break score ties for repeatable results.
+            # Scope before scoring. Take eligible ids only from embedded chunks
+            # and apply the threshold after LIMIT to keep vectors out of join
+            # hash tables. Unscoped, starting with eligible ids would hash vectors.
+            # Sort ids and distances, never a bare embeddings scan (no VSS HNSW
+            # rewrite). Chunk ids break score ties for repeatable results.
             distance = _guarded_cosine_sql("distance", dims)
             params: list[Any] = [target_embedding, provider, model, chunk_id]
             if normalized_path is not None:
                 params.insert(0, self._build_path_like_pattern(normalized_path))
                 ranked = f"""
                 eligible AS (
-                    SELECT c.id AS chunk_id
-                    FROM chunks c
+                    SELECT scoped.chunk_id
+                    FROM {table_name} scoped
+                    JOIN chunks c ON scoped.chunk_id = c.id
                     JOIN files f ON c.file_id = f.id
                     WHERE CONCAT('/', f.path) LIKE ? ESCAPE '\\'
                 ),
@@ -4623,14 +4625,13 @@ class DuckDBProvider(SerialDatabaseProvider):
                 )"""
 
             threshold_condition = (
-                f"WHERE distance <= {threshold}" if threshold is not None else ""
+                f"WHERE page.distance <= {threshold}" if threshold is not None else ""
             )
             query = f"""
                 WITH {ranked},
                 page AS MATERIALIZED (
                     SELECT chunk_id, distance
                     FROM candidates
-                    {threshold_condition}
                     ORDER BY distance ASC NULLS LAST, chunk_id ASC
                     LIMIT ?
                 )
@@ -4648,6 +4649,7 @@ class DuckDBProvider(SerialDatabaseProvider):
                 FROM page
                 JOIN chunks c ON page.chunk_id = c.id
                 JOIN files f ON c.file_id = f.id
+                {threshold_condition}
                 ORDER BY page.distance ASC NULLS LAST, page.chunk_id ASC
             """
 

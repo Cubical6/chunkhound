@@ -224,18 +224,15 @@ def _walk_plan(nodes: list[dict[str, Any]]) -> Iterator[dict[str, Any]]:
         yield from _walk_plan(node["children"])
 
 
-@pytest.mark.parametrize("scope", [None, "beta"])
-def test_neighbour_top_n_has_no_payload_or_hnsw_scan(
-    indexed: _Index, scope: str | None, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    db = indexed.db
-    beta = indexed.ids["beta"]
-    db.insert_embeddings_batch([_embedding(cid, _SOURCE) for cid in beta])
-    assert db.execute_query(
-        "SELECT index_name FROM pragma_hnsw_index_info() WHERE index_name = ?",
-        [f"idx_hnsw_{_DIMS}"],
-    ), "plan must be tested with a live HNSW index"
-
+def _find_and_explain(
+    db: DuckDBProvider,
+    monkeypatch: pytest.MonkeyPatch,
+    source: int,
+    *,
+    limit: int,
+    scope: str | None,
+    threshold: float | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     plans: list[dict[str, Any]] = []
     executor = db._executor_find_similar_chunks
 
@@ -261,9 +258,32 @@ def test_neighbour_top_n_has_no_payload_or_hnsw_scan(
         return hits
 
     # The provider dispatches this wrapper on its normal connection-owning thread.
-    monkeypatch.setattr(db, "_executor_find_similar_chunks", explain_on_db_thread)
-    db.find_similar_chunks(beta[0], _PROVIDER, _MODEL, limit=_LIMIT, path_filter=scope)
+    with monkeypatch.context() as patch:
+        patch.setattr(db, "_executor_find_similar_chunks", explain_on_db_thread)
+        hits = db.find_similar_chunks(
+            source,
+            _PROVIDER,
+            _MODEL,
+            limit=limit,
+            threshold=threshold,
+            path_filter=scope,
+        )
+    return hits, plans
 
+
+@pytest.mark.parametrize("scope", [None, "beta"])
+def test_neighbour_top_n_has_no_payload_or_hnsw_scan(
+    indexed: _Index, scope: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = indexed.db
+    beta = indexed.ids["beta"]
+    db.insert_embeddings_batch([_embedding(cid, _SOURCE) for cid in beta])
+    assert db.execute_query(
+        "SELECT index_name FROM pragma_hnsw_index_info() WHERE index_name = ?",
+        [f"idx_hnsw_{_DIMS}"],
+    ), "plan must be tested with a live HNSW index"
+
+    _, plans = _find_and_explain(db, monkeypatch, beta[0], limit=_LIMIT, scope=scope)
     nodes = list(_walk_plan(plans))
     assert all("HNSW_INDEX_SCAN" not in node["name"] for node in nodes)
     top_nodes = [node for node in nodes if node["name"].strip() == "TOP_N"]
@@ -282,3 +302,127 @@ def test_neighbour_top_n_has_no_payload_or_hnsw_scan(
     for node in _walk_plan([*top_nodes, candidates["children"][0]]):
         details = str(node["extra_info"])
         assert not re.search(r"\b(?:code|metadata)\b", details, re.IGNORECASE), node
+
+
+@pytest.fixture(scope="module", params=[1, 20], ids=["dense", "sparse"])
+def plan_index(
+    tmp_path_factory: pytest.TempPathFactory, request: pytest.FixtureRequest
+) -> Iterator[tuple[DuckDBProvider, dict[str, list[int]], dict[int, list[float]]]]:
+    root = tmp_path_factory.mktemp("neighbour-plan")
+    db = DuckDBProvider(db_path=root / "db.duckdb", base_directory=root)
+    db.connect()
+    try:
+        stride = int(request.param)
+        rng = np.random.default_rng(127)
+        ids: dict[str, list[int]] = {"selective": [], "broad": []}
+        files = db.execute_query(
+            """
+            INSERT INTO files (path, name, language)
+            SELECT (CASE WHEN i < 2 THEN 'selective/' ELSE 'broad/' END)
+                       || 'file_' || i || '.py',
+                   'file_' || i || '.py', 'python'
+            FROM range(20) AS r(i)
+            RETURNING id, path
+            """
+        )
+        for file in files:
+            scope = str(file["path"]).split("/", 1)[0]
+            file_id = FileId(int(file["id"]))
+            ids[scope].extend(
+                db.insert_chunks_batch(
+                    [
+                        Chunk(
+                            symbol=f"item_{i}",
+                            start_line=LineNumber(i + 1),
+                            end_line=LineNumber(i + 1),
+                            code=f"item_{i} = {i}",
+                            chunk_type=ChunkType.FUNCTION,
+                            file_id=file_id,
+                            language=Language.PYTHON,
+                        )
+                        for i in range(100)
+                    ]
+                )
+            )
+
+        embedded = [cids[::stride] for cids in ids.values()]
+        vectors = {cids[0]: _SOURCE for cids in embedded}
+        count = sum(len(cids) for cids in embedded)
+        for cids in embedded:
+            # Stratify randomly oriented vectors by cosine to the source axis:
+            # each scope has both signs and no nearly tied floating-point scores.
+            cosines = np.arange(len(vectors), len(vectors) + len(cids) - 1) / count
+            cosines[::2] *= -1
+            rng.shuffle(cosines)
+            for cid, cosine in zip(cids[1:], cosines):
+                tail = rng.standard_normal(_DIMS - 1)
+                tail *= np.sqrt(1 - cosine**2) / np.linalg.norm(tail)
+                vectors[cid] = [float(cosine), *tail.astype(np.float32).tolist()]
+        db.insert_embeddings_batch(
+            [_embedding(cid, vec) for cid, vec in vectors.items()]
+        )
+        yield db, ids, vectors
+    finally:
+        db.disconnect()
+
+
+def _projections(node: dict[str, Any]) -> list[str]:
+    values = node["extra_info"].get("Projections", [])
+    if isinstance(values, str):
+        return [values]
+    return [str(value) for value in values]
+
+
+def _scans_embedding(node: dict[str, Any]) -> bool:
+    return "SCAN" in node["name"] and "embedding" in _projections(node)
+
+
+def _carries_embedding(node: dict[str, Any]) -> bool:
+    if _scans_embedding(node):
+        return True
+    if node["name"].strip() == "PROJECTION":
+        projections = _projections(node)
+        # DuckDB may show only the alias of the cosine expression.
+        if "embedding" not in projections and any(
+            col == "distance" or "array_cosine_distance(" in col for col in projections
+        ):
+            return False
+    return any(_carries_embedding(child) for child in node["children"])
+
+
+def _assert_no_vector_build_sides(plans: list[dict[str, Any]]) -> None:
+    nodes = list(_walk_plan(plans))
+    assert any(_scans_embedding(node) for node in nodes), "expected a raw vector scan"
+    joins = [node for node in nodes if "JOIN" in node["name"]]
+    assert joins, "expected joins in the executed query plan"
+    for node in joins:
+        assert not _carries_embedding(node["children"][1]), node
+
+
+@pytest.mark.parametrize("scope", [None, "selective", "broad"])
+@pytest.mark.parametrize("threshold", [None, 1.0])
+def test_neighbour_lookup_never_hashes_vectors(
+    plan_index: tuple[DuckDBProvider, dict[str, list[int]], dict[int, list[float]]],
+    scope: str | None,
+    threshold: float | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db, ids, vectors = plan_index
+    source = ids[scope or "selective"][0]
+    eligible = ids["selective"] + ids["broad"] if scope is None else ids[scope]
+    reference = _rank(vectors, source, eligible)
+    limit = len(reference) * 2 // 3
+    expected = reference[:limit]
+    if threshold is not None:
+        expected = [(cid, score) for cid, score in expected if score >= 1 - threshold]
+        assert 0 < len(expected) < limit, "threshold must drop some but not all hits"
+
+    hits, plans = _find_and_explain(
+        db, monkeypatch, source, limit=limit, scope=scope, threshold=threshold
+    )
+    assert [hit["chunk_id"] for hit in hits] == [cid for cid, _ in expected]
+    assert [hit["score"] for hit in hits] == pytest.approx(
+        [score for _, score in expected], abs=1e-5
+    )
+
+    _assert_no_vector_build_sides(plans)
