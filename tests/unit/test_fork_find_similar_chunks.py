@@ -304,66 +304,92 @@ def test_neighbour_top_n_has_no_payload_or_hnsw_scan(
         assert not re.search(r"\b(?:code|metadata)\b", details, re.IGNORECASE), node
 
 
-@pytest.fixture(scope="module", params=[1, 20], ids=["dense", "sparse"])
-def plan_index(
-    tmp_path_factory: pytest.TempPathFactory, request: pytest.FixtureRequest
-) -> Iterator[tuple[DuckDBProvider, dict[str, list[int]], dict[int, list[float]]]]:
-    root = tmp_path_factory.mktemp("neighbour-plan")
-    db = DuckDBProvider(db_path=root / "db.duckdb", base_directory=root)
+@pytest.fixture
+def plan_db(
+    tmp_path: Path,
+    tmp_path_factory: pytest.TempPathFactory,
+    isolated_user_config: None,
+) -> Iterator[DuckDBProvider]:
+    home = Path.home().resolve()
+    assert home.is_relative_to(tmp_path_factory.getbasetemp().resolve()), home
+    db = DuckDBProvider(db_path=tmp_path / "plan.duckdb", base_directory=tmp_path)
     db.connect()
     try:
-        stride = int(request.param)
-        rng = np.random.default_rng(127)
-        ids: dict[str, list[int]] = {"selective": [], "broad": []}
-        files = db.execute_query(
-            """
-            INSERT INTO files (path, name, language)
-            SELECT (CASE WHEN i < 2 THEN 'selective/' ELSE 'broad/' END)
-                       || 'file_' || i || '.py',
-                   'file_' || i || '.py', 'python'
-            FROM range(20) AS r(i)
-            RETURNING id, path
-            """
-        )
-        for file in files:
-            scope = str(file["path"]).split("/", 1)[0]
-            file_id = FileId(int(file["id"]))
-            ids[scope].extend(
-                db.insert_chunks_batch(
-                    [
-                        Chunk(
-                            symbol=f"item_{i}",
-                            start_line=LineNumber(i + 1),
-                            end_line=LineNumber(i + 1),
-                            code=f"item_{i} = {i}",
-                            chunk_type=ChunkType.FUNCTION,
-                            file_id=file_id,
-                            language=Language.PYTHON,
-                        )
-                        for i in range(100)
-                    ]
-                )
-            )
-
-        embedded = [cids[::stride] for cids in ids.values()]
-        vectors = {cids[0]: _SOURCE for cids in embedded}
-        count = sum(len(cids) for cids in embedded)
-        for cids in embedded:
-            # Stratify randomly oriented vectors by cosine to the source axis:
-            # each scope has both signs and no nearly tied floating-point scores.
-            cosines = np.arange(len(vectors), len(vectors) + len(cids) - 1) / count
-            cosines[::2] *= -1
-            rng.shuffle(cosines)
-            for cid, cosine in zip(cids[1:], cosines):
-                tail = rng.standard_normal(_DIMS - 1)
-                tail *= np.sqrt(1 - cosine**2) / np.linalg.norm(tail)
-                vectors[cid] = [float(cosine), *tail.astype(np.float32).tolist()]
-        db.insert_embeddings_batch(
-            [_embedding(cid, vec) for cid, vec in vectors.items()]
-        )
-        yield db, ids, vectors
+        yield db
     finally:
         db.disconnect()
+
+
+def _insert_plan_chunks(
+    db: DuckDBProvider, *, file_count: int, selective_files: int, chunks_per_file: int
+) -> dict[str, list[int]]:
+    ids: dict[str, list[int]] = {"selective": [], "broad": []}
+    files = db.execute_query(
+        """
+        INSERT INTO files (path, name, language)
+        SELECT (CASE WHEN i < ? THEN 'selective/' ELSE 'broad/' END)
+                   || 'file_' || i || '.py',
+               'file_' || i || '.py', 'python'
+        FROM range(?) AS r(i)
+        RETURNING id, path
+        """,
+        [selective_files, file_count],
+    )
+    for file in files:
+        scope = str(file["path"]).split("/", 1)[0]
+        file_id = FileId(int(file["id"]))
+        ids[scope].extend(
+            db.insert_chunks_batch(
+                [
+                    Chunk(
+                        symbol=f"item_{i}",
+                        start_line=LineNumber(i + 1),
+                        end_line=LineNumber(i + 1),
+                        code=f"item_{i} = {i}",
+                        chunk_type=ChunkType.FUNCTION,
+                        file_id=file_id,
+                        language=Language.PYTHON,
+                    )
+                    for i in range(chunks_per_file)
+                ]
+            )
+        )
+    return ids
+
+
+# With few files, filtering before LIMIT can flip the scoped join to RIGHT_SEMI.
+@pytest.fixture(
+    params=[(1, 20, 2, 100), (20, 20, 2, 100), (1, 2, 1, 500)],
+    ids=["dense", "sparse", "few-files"],
+)
+def plan_index(
+    plan_db: DuckDBProvider, request: pytest.FixtureRequest
+) -> tuple[DuckDBProvider, dict[str, list[int]], dict[int, list[float]]]:
+    stride, file_count, selective_files, chunks_per_file = request.param
+    rng = np.random.default_rng(127)
+    ids = _insert_plan_chunks(
+        plan_db,
+        file_count=file_count,
+        selective_files=selective_files,
+        chunks_per_file=chunks_per_file,
+    )
+    embedded = [cids[::stride] for cids in ids.values()]
+    vectors = {cids[0]: _SOURCE for cids in embedded}
+    count = sum(len(cids) for cids in embedded)
+    for cids in embedded:
+        # Stratify randomly oriented vectors by cosine to the source axis:
+        # each scope has both signs and no nearly tied floating-point scores.
+        cosines = np.arange(len(vectors), len(vectors) + len(cids) - 1) / count
+        cosines[::2] *= -1
+        rng.shuffle(cosines)
+        for cid, cosine in zip(cids[1:], cosines):
+            tail = rng.standard_normal(_DIMS - 1)
+            tail *= np.sqrt(1 - cosine**2) / np.linalg.norm(tail)
+            vectors[cid] = [float(cosine), *tail.astype(np.float32).tolist()]
+    plan_db.insert_embeddings_batch(
+        [_embedding(cid, vec) for cid, vec in vectors.items()]
+    )
+    return plan_db, ids, vectors
 
 
 def _projections(node: dict[str, Any]) -> list[str]:
@@ -399,6 +425,16 @@ def _assert_no_vector_build_sides(plans: list[dict[str, Any]]) -> None:
         assert not _carries_embedding(node["children"][1]), node
 
 
+def _assert_semi_vector_probe(plans: list[dict[str, Any]]) -> None:
+    joins = [
+        node
+        for node in _walk_plan(plans)
+        if "JOIN" in node["name"] and _carries_embedding(node["children"][0])
+    ]
+    # The semi join keeps one hit per chunk even if eligible repeats ids.
+    assert [join["extra_info"]["Join Type"] for join in joins] == ["SEMI"], joins
+
+
 @pytest.mark.parametrize("scope", [None, "selective", "broad"])
 @pytest.mark.parametrize("threshold", [None, 1.0])
 def test_neighbour_lookup_never_hashes_vectors(
@@ -426,3 +462,73 @@ def test_neighbour_lookup_never_hashes_vectors(
     )
 
     _assert_no_vector_build_sides(plans)
+    if scope is not None:
+        _assert_semi_vector_probe(plans)
+
+
+def test_scoped_neighbours_do_not_hash_vectors_from_mixed_models(
+    plan_db: DuckDBProvider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ids = _insert_plan_chunks(
+        plan_db, file_count=3, selective_files=1, chunks_per_file=500
+    )
+    scoped = ids["selective"]
+    source = scoped[0]
+    vectors = {
+        cid: [float(i - 250), 250.0, *([0.0] * (_DIMS - 2))]
+        for i, cid in enumerate(scoped + ids["broad"])
+    }
+    vectors[source] = _SOURCE
+    plan_db.insert_embeddings_batch(
+        [_embedding(cid, vec) for cid, vec in vectors.items()]
+    )
+    # The TOP_N plan test separately covers a live HNSW index.
+    plan_db.execute_query(f"DROP INDEX idx_hnsw_{_DIMS}")
+    table = f"embeddings_{_DIMS}"
+    foreign_models = [f"model_{i}" for i in range(1, 12)]
+    plan_db.execute_query(
+        f"""
+        INSERT INTO {table} (chunk_id, provider, model, embedding)
+        SELECT e.chunk_id, foreign_pair.provider, foreign_pair.model, ?::FLOAT[{_DIMS}]
+        FROM {table} e
+        CROSS JOIN (
+            SELECT ? AS provider, unnest(?::VARCHAR[]) AS model
+            UNION ALL SELECT ?, ?
+        ) AS foreign_pair
+        WHERE e.provider = ? AND e.model = ?
+        """,
+        [_SOURCE, _PROVIDER, foreign_models, "other", _MODEL, _PROVIDER, _MODEL],
+    )
+    counts = plan_db.execute_query(
+        f"SELECT count(*) AS row_count, count(DISTINCT (provider, model)) AS pairs "
+        f"FROM {table}"
+    )[0]
+    pair_count = len(foreign_models) + 2
+    assert counts["row_count"] == len(vectors) * pair_count
+    assert counts["pairs"] == pair_count
+
+    limit = 350
+    reference = _rank(vectors, source, scoped)[:limit]
+    for threshold in (None, 1.0):
+        expected = reference
+        if threshold is not None:
+            expected = [
+                (cid, score) for cid, score in reference if score >= 1 - threshold
+            ]
+            assert 0 < len(expected) < limit
+        hits, plans = _find_and_explain(
+            plan_db,
+            monkeypatch,
+            source,
+            limit=limit,
+            scope="selective",
+            threshold=threshold,
+        )
+        hit_ids = [hit["chunk_id"] for hit in hits]
+        assert len(hit_ids) == len(set(hit_ids))
+        assert hit_ids == [cid for cid, _ in expected]
+        assert [hit["score"] for hit in hits] == pytest.approx(
+            [score for _, score in expected], abs=1e-5
+        )
+        _assert_no_vector_build_sides(plans)
+        _assert_semi_vector_probe(plans)

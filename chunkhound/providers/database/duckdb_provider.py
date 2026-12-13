@@ -4587,15 +4587,20 @@ class DuckDBProvider(SerialDatabaseProvider):
                 )
                 return []
 
-            # Scope before scoring. Take eligible ids only from embedded chunks
-            # and apply the threshold after LIMIT to keep vectors out of join
-            # hash tables. Unscoped, starting with eligible ids would hash vectors.
+            # Scope before scoring. Take eligible ids only from chunks embedded
+            # with the same provider and model, and apply the threshold after LIMIT
+            # to keep vectors out of join hash tables. Unscoped, starting with
+            # eligible ids would hash vectors.
             # Sort ids and distances, never a bare embeddings scan (no VSS HNSW
             # rewrite). Chunk ids break score ties for repeatable results.
             distance = _guarded_cosine_sql("distance", dims)
             params: list[Any] = [target_embedding, provider, model, chunk_id]
             if normalized_path is not None:
-                params.insert(0, self._build_path_like_pattern(normalized_path))
+                params[:0] = [
+                    self._build_path_like_pattern(normalized_path),
+                    provider,
+                    model,
+                ]
                 ranked = f"""
                 eligible AS (
                     SELECT scoped.chunk_id
@@ -4603,6 +4608,7 @@ class DuckDBProvider(SerialDatabaseProvider):
                     JOIN chunks c ON scoped.chunk_id = c.id
                     JOIN files f ON c.file_id = f.id
                     WHERE CONCAT('/', f.path) LIKE ? ESCAPE '\\'
+                    AND scoped.provider = ? AND scoped.model = ?
                 ),
                 candidates AS MATERIALIZED (
                     SELECT e.chunk_id, {distance} AS distance
