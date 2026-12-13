@@ -4587,22 +4587,53 @@ class DuckDBProvider(SerialDatabaseProvider):
                 )
                 return []
 
-            # Use the embedding to find similar chunks
-            similarity_metric = "cosine"  # Default for semantic search
-            threshold_condition = (
-                f"AND distance <= {threshold}" if threshold is not None else ""
-            )
-
-            # Optional path scoping condition
-            path_condition = ""
+            # Scope before scoring when filtered; unscoped, eligible-first makes
+            # DuckDB hash vectors (4177 vs 1483 MiB peak at 58,857 x 2560-dim).
+            # Sort only ids and distances, never a bare embeddings scan (no VSS
+            # HNSW rewrite). Chunk ids break score ties for repeatable results.
+            distance = _guarded_cosine_sql("distance", dims)
             params: list[Any] = [target_embedding, provider, model, chunk_id]
             if normalized_path is not None:
-                path_condition = "AND CONCAT('/', f.path) LIKE ? ESCAPE '\\'"
-                params.append(self._build_path_like_pattern(normalized_path))
+                params.insert(0, self._build_path_like_pattern(normalized_path))
+                ranked = f"""
+                eligible AS (
+                    SELECT c.id AS chunk_id
+                    FROM chunks c
+                    JOIN files f ON c.file_id = f.id
+                    WHERE CONCAT('/', f.path) LIKE ? ESCAPE '\\'
+                ),
+                candidates AS MATERIALIZED (
+                    SELECT e.chunk_id, {distance} AS distance
+                    FROM {table_name} e
+                    SEMI JOIN eligible ON e.chunk_id = eligible.chunk_id
+                    WHERE e.provider = ? AND e.model = ? AND e.chunk_id != ?
+                )"""
+            else:
+                ranked = f"""
+                scored AS (
+                    SELECT e.chunk_id, {distance} AS distance
+                    FROM {table_name} e
+                    WHERE e.provider = ? AND e.model = ? AND e.chunk_id != ?
+                ),
+                candidates AS MATERIALIZED (
+                    SELECT scored.chunk_id, scored.distance
+                    FROM scored
+                    JOIN chunks c ON scored.chunk_id = c.id
+                    JOIN files f ON c.file_id = f.id
+                )"""
 
-            # Query for similar chunks (exclude the original chunk)
-            # Cast the target embedding to match the table's embedding type
+            threshold_condition = (
+                f"WHERE distance <= {threshold}" if threshold is not None else ""
+            )
             query = f"""
+                WITH {ranked},
+                page AS MATERIALIZED (
+                    SELECT chunk_id, distance
+                    FROM candidates
+                    {threshold_condition}
+                    ORDER BY distance ASC NULLS LAST, chunk_id ASC
+                    LIMIT ?
+                )
                 SELECT
                     c.id as chunk_id,
                     c.symbol as name,
@@ -4613,17 +4644,11 @@ class DuckDBProvider(SerialDatabaseProvider):
                     f.path as file_path,
                     f.language,
                     c.metadata,
-                    {_guarded_cosine_sql("distance", dims)} as distance
-                FROM {table_name} e
-                JOIN chunks c ON e.chunk_id = c.id
+                    page.distance
+                FROM page
+                JOIN chunks c ON page.chunk_id = c.id
                 JOIN files f ON c.file_id = f.id
-                WHERE e.provider = ?
-                AND e.model = ?
-                AND c.id != ?
-                {path_condition}
-                {threshold_condition}
-                ORDER BY distance ASC NULLS LAST
-                LIMIT ?
+                ORDER BY page.distance ASC NULLS LAST, page.chunk_id ASC
             """
 
             params.append(limit)

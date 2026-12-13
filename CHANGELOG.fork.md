@@ -45,6 +45,7 @@ wrote it.
 
 ## Fixed
 
+- **Lower peak memory for multi-hop neighbour lookups** — Code research on large DuckDB indexes uses less peak memory, with unchanged results except that equal-score neighbours now have a fixed order (#127).
 - **Daemon log kept across restarts** — the previous daemon output is copied to `daemon.log.1` (up to `daemon.log.3`) before each daemon start, unless the log cannot be written or carries an immutable or append-only flag, and `daemon.log` is emptied in place so its permissions, a symlink and `tail -f` keep working.
 - **PHP enums and top-level statements** — Re-indexed PHP files make enum declarations and file-level executable statements searchable, including in namespaced files, without indexing control-flow bodies twice (#118).
 - **DuckDuckGo bot checks** — Websearch now reports HTTP 202 bot checks as blocked searches instead of claiming no results were found, in both CLI and MCP. When a later results page hits a bot check, the results of the earlier pages are kept and a warning is shown.
