@@ -319,6 +319,8 @@ class CitationManager:
         chunks: list[dict[str, Any]],
         files: dict[str, str],
         file_reference_map: dict[str, int] | None = None,
+        *,
+        show_all_ranges: bool = False,
     ) -> str:
         """Build footer section with source file and chunk information.
 
@@ -329,6 +331,8 @@ class CitationManager:
             chunks: List of chunks used in synthesis
             files: Dictionary of files used in synthesis (file_path -> content)
             file_reference_map: Optional mapping of file_path -> reference number
+            show_all_ranges: Include every range in final answers. Exploration
+                context keeps the compact three-range preview by default.
 
         Returns:
             Formatted markdown footer with source information
@@ -363,6 +367,21 @@ class CitationManager:
             if file_path not in chunks_by_file:
                 chunks_by_file[file_path] = []
             chunks_by_file[file_path].append(chunk)
+
+        def format_ranges(selected: list[dict[str, Any]]) -> str:
+            def start_key(chunk: dict[str, Any]) -> int:
+                start = chunk.get("start_line")
+                return start if isinstance(start, int) else 0
+
+            ordered = sorted(selected, key=start_key)
+            visible = ordered if show_all_ranges else ordered[:3]
+            ranges = [
+                f"L{chunk.get('start_line', '?')}-{chunk.get('end_line', '?')}"
+                for chunk in visible
+            ]
+            if len(ordered) > len(visible):
+                ranges.append(f"+{len(ordered) - len(visible)} more")
+            return ", ".join(ranges)
 
         # Build footer header
         footer_lines = [
@@ -434,23 +453,7 @@ class CitationManager:
                         file_chunks = chunks_by_file[node.full_path]
                         chunk_count = len(file_chunks)
 
-                        # Get line ranges
-                        ranges = []
-                        for chunk in sorted(
-                            file_chunks, key=lambda c: c.get("start_line", 0)
-                        ):
-                            start = chunk.get("start_line", "?")
-                            end = chunk.get("end_line", "?")
-                            ranges.append(f"L{start}-{end}")
-
-                        # Compact format: show first 3 ranges + count if more
-                        if len(ranges) <= 3:
-                            range_str = ", ".join(ranges)
-                        else:
-                            range_str = (
-                                f"{', '.join(ranges[:3])}, +{len(ranges) - 3} more"
-                            )
-
+                        range_str = format_ranges(file_chunks)
                         line += f" ({chunk_count} chunks: {range_str})"
                     else:
                         # Full file analyzed without specific chunks
@@ -483,15 +486,7 @@ class CitationManager:
             line = f"{connector}{display_name}"
             if file_path in chunks_by_file:
                 file_chunks = chunks_by_file[file_path]
-                ranges = [
-                    f"L{chunk.get('start_line', '?')}-{chunk.get('end_line', '?')}"
-                    for chunk in sorted(
-                        file_chunks, key=lambda chunk: chunk.get("start_line", 0)
-                    )
-                ]
-                range_str = ", ".join(ranges[:3])
-                if len(ranges) > 3:
-                    range_str += f", +{len(ranges) - 3} more"
+                range_str = format_ranges(file_chunks)
                 line += f" ({len(file_chunks)} chunks: {range_str})"
             else:
                 line += " (full file)"
