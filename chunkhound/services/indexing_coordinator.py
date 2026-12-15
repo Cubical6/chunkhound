@@ -264,6 +264,7 @@ class IndexingCoordinator(BaseService):
         self._base_directory: Path = base_directory
         self._root_identity_validated = False
         self._skip_compaction = False
+        self._files_seen_during_discovery: set[Path] | None = None
 
     def _get_relative_path(self, file_path: Path) -> Path:
         """Get relative path, preserving symlink logical paths.
@@ -527,6 +528,9 @@ class IndexingCoordinator(BaseService):
         Returns:
             Dictionary with processing results including status, chunks, and embeddings
         """
+        if self._files_seen_during_discovery is not None:
+            self._files_seen_during_discovery.add(file_path)
+
         # CRITICAL: File-level locking prevents concurrent async processing
         # PATTERN: All processing happens inside the lock
         # PREVENTS: Race conditions in read-modify-write operations
@@ -1289,12 +1293,58 @@ class IndexingCoordinator(BaseService):
                 )
 
             # Phase 1: Discovery - Discover files in directory (now parallelized)
-            files = await self._discover_files(
-                directory,
-                patterns,
-                exclude_patterns,
-                discovery_task_id=discovery_task,
-            )
+            realtime_files: set[Path] = set()
+            self._files_seen_during_discovery = realtime_files
+            try:
+                files = await self._discover_files(
+                    directory,
+                    patterns,
+                    exclude_patterns,
+                    discovery_task_id=discovery_task,
+                )
+            finally:
+                self._files_seen_during_discovery = None
+            if realtime_files:
+                # Realtime can add or remove files after discovery lists them.
+                def _reconcile_realtime_files() -> list[Path]:
+                    root = directory.resolve()
+                    regular: dict[Path, Path] = {}
+                    gone: set[Path] = set()
+                    for path in realtime_files:
+                        try:
+                            resolved = path.resolve()
+                            if path.is_file():
+                                regular[path] = resolved
+                            else:
+                                gone.add(resolved)
+                        except (OSError, RuntimeError):
+                            continue
+
+                    reconciled = []
+                    seen = set()
+                    for path in files:
+                        try:
+                            resolved = path.resolve()
+                        except (OSError, RuntimeError):
+                            reconciled.append(path)
+                            continue
+                        if resolved not in gone:
+                            reconciled.append(path)
+                            seen.add(resolved)
+
+                    normalized_patterns = self._normalize_discovery_patterns(
+                        patterns or []
+                    )
+                    for path in self._filter_unsupported_extensions(
+                        sorted(regular), normalized_patterns
+                    ):
+                        resolved = regular[path]
+                        if resolved not in seen and resolved.is_relative_to(root):
+                            reconciled.append(path)
+                            seen.add(resolved)
+                    return reconciled
+
+                files = await asyncio.to_thread(_reconcile_realtime_files)
             _t1 = _t.perf_counter()
             if discovery_task is not None and self.progress:
                 self.progress.update(
@@ -2110,6 +2160,8 @@ class IndexingCoordinator(BaseService):
         try:
             # Convert path to relative format for database lookup
             file_path_obj = Path(file_path)
+            if self._files_seen_during_discovery is not None:
+                self._files_seen_during_discovery.add(file_path_obj)
             relative_path = self._get_relative_path(file_path_obj).as_posix()
 
             # Get file record to get chunk count before deletion
@@ -2354,6 +2406,102 @@ class IndexingCoordinator(BaseService):
         Raises:
             Logs warnings and returns None on errors
         """
+        setup = await asyncio.to_thread(
+            self._prepare_parallel_discovery, directory, exclude_patterns
+        )
+        if setup is None:
+            return None
+        subtrees, parent_gitignores, effective_excludes, num_workers = setup
+
+        # Now that parallel mode is confirmed, switch the discovery task from
+        # an indeterminate spinner to a determinate per-subtree count. The
+        # +1 accounts for the root-directory-itself scan below — folded into
+        # the same denominator as the bar's total so the info text's count
+        # never disagrees with the bar (see the root-scan tick further down).
+        _discovery_units = len(subtrees) + 1
+        if discovery_task_id is not None and self.progress is not None:
+            self.progress.update(
+                discovery_task_id,
+                total=_discovery_units,
+                completed=0,
+                info=f"0/{_discovery_units} subtrees",
+            )
+
+        # Process subtrees in parallel
+        loop = asyncio.get_running_loop()
+        executor = ProcessPoolExecutor(
+            max_workers=num_workers,
+            mp_context=multiprocessing.get_context("spawn"),
+            initializer=exit_when_parent_dies,
+        )
+        try:
+            futures = []
+            for subtree, engine_args in subtrees:
+                fut = loop.run_in_executor(
+                    executor,
+                    walk_subtree_worker,
+                    subtree,
+                    directory,
+                    patterns,
+                    exclude_patterns,
+                    parent_gitignores,
+                    use_inode_ordering,
+                    engine_args,
+                )
+                futures.append(fut)
+
+            # Wait for all subtrees to complete, ticking progress as each one
+            # finishes. Completion order doesn't matter here — the
+            # aggregation below re-sorts/merges results regardless of the
+            # order they arrive in.
+            subtree_results = []
+            for _fut in asyncio.as_completed(futures):
+                subtree_results.append(await _fut)
+                if discovery_task_id is not None and self.progress is not None:
+                    self.progress.update(
+                        discovery_task_id,
+                        advance=1,
+                        info=f"{len(subtree_results)}/{_discovery_units} subtrees",
+                    )
+        finally:
+            # Waiting for workers (including after a worker failure) can block.
+            await asyncio.to_thread(executor.shutdown)
+
+        def _scan_root() -> list[Path]:
+            # Aggregate and log worker errors
+            all_errors = []
+            for files, errors in subtree_results:
+                all_errors.extend(errors)
+            if all_errors:
+                logger.error(
+                    f"Parallel discovery encountered {len(all_errors)} worker errors:"
+                )
+                for error in all_errors[:5]:  # Log first 5 errors
+                    logger.error(f"  - {error}")
+                if len(all_errors) > 5:
+                    logger.error(f"  ... and {len(all_errors) - 5} more errors")
+
+            return self._scan_parallel_discovery_root(
+                directory, patterns, exclude_patterns, effective_excludes
+            )
+
+        root_files = await asyncio.to_thread(_scan_root)
+        if discovery_task_id is not None and self.progress is not None:
+            self.progress.update(
+                discovery_task_id,
+                advance=1,
+                info=f"{_discovery_units}/{_discovery_units} subtrees",
+            )
+
+        return await asyncio.to_thread(
+            self._merge_parallel_discovery_results, subtree_results, root_files
+        )
+
+    def _prepare_parallel_discovery(
+        self, directory: Path, exclude_patterns: list[str]
+    ) -> tuple[
+        list[tuple[Path, dict[str, Any]]], dict[Path, list[str]], list[str], int
+    ] | None:
         # Get top-level directories (first level subdirectories)
         # RACE CONDITION SAFETY: Handle directories deleted/modified during iteration
         top_level_items = []
@@ -2473,109 +2621,59 @@ class IndexingCoordinator(BaseService):
             f"{num_workers} workers (max: {max_workers})"
         )
 
-        # Now that parallel mode is confirmed, switch the discovery task from
-        # an indeterminate spinner to a determinate per-subtree count. The
-        # +1 accounts for the root-directory-itself scan below — folded into
-        # the same denominator as the bar's total so the info text's count
-        # never disagrees with the bar (see the root-scan tick further down).
-        _discovery_units = len(top_level_items) + 1
-        if discovery_task_id is not None and self.progress is not None:
-            self.progress.update(
-                discovery_task_id,
-                total=_discovery_units,
-                completed=0,
-                info=f"0/{_discovery_units} subtrees",
-            )
-
-        # Process subtrees in parallel
-        loop = asyncio.get_running_loop()
-        with ProcessPoolExecutor(
-            max_workers=num_workers,
-            mp_context=multiprocessing.get_context("spawn"),
-            initializer=exit_when_parent_dies,
-        ) as executor:
-            futures = []
-            for subtree in top_level_items:
-                # Filter precomputed repo roots to those under this subtree
-                roots_for_subtree = []
-                try:
-                    sres = subtree.resolve()
-                    for rr in precomputed_roots:
+        subtrees: list[tuple[Path, dict[str, Any]]] = []
+        for subtree in top_level_items:
+            # Filter precomputed repo roots to those under this subtree
+            roots_for_subtree = []
+            try:
+                sres = subtree.resolve()
+                for rr in precomputed_roots:
+                    try:
+                        if rr.resolve().is_relative_to(sres):
+                            roots_for_subtree.append(rr)
+                    except Exception:
+                        # Fallback for Python versions without is_relative_to or resolution issues
                         try:
-                            if rr.resolve().is_relative_to(sres):
-                                roots_for_subtree.append(rr)
+                            rr.resolve().relative_to(sres)
+                            roots_for_subtree.append(rr)
                         except Exception:
-                            # Fallback for Python versions without is_relative_to or resolution issues
-                            try:
-                                rr.resolve().relative_to(sres)
-                                roots_for_subtree.append(rr)
-                            except Exception:
-                                pass
-                except Exception:
-                    roots_for_subtree = precomputed_roots
+                            pass
+            except Exception:
+                roots_for_subtree = precomputed_roots
 
-                fut = loop.run_in_executor(
-                    executor,
-                    walk_subtree_worker,
+            subtrees.append(
+                (
                     subtree,
-                    directory,
-                    patterns,
-                    exclude_patterns,
-                    parent_gitignores,
-                    use_inode_ordering,
-                    (
-                        {
-                            "mode": "repo_aware",
-                            "root": directory,
-                            "sources": (
-                                self.config.indexing.resolve_ignore_sources()
-                                if getattr(self, "config", None)
-                                and getattr(self.config, "indexing", None)
-                                else ["config"]
-                            ),
-                            "chf": (
-                                getattr(
-                                    self._indexing_config_or_none(),
-                                    "chignore_file",
-                                    ".chignore",
-                                )
-                            ),  # deprecated; ignored
-                            "cfg": list(effective_excludes),
-                            "roots": roots_for_subtree,
-                        }
-                    ),
+                    {
+                        "mode": "repo_aware",
+                        "root": directory,
+                        "sources": (
+                            self.config.indexing.resolve_ignore_sources()
+                            if getattr(self, "config", None)
+                            and getattr(self.config, "indexing", None)
+                            else ["config"]
+                        ),
+                        "chf": (
+                            getattr(
+                                self._indexing_config_or_none(),
+                                "chignore_file",
+                                ".chignore",
+                            )
+                        ),  # deprecated; ignored
+                        "cfg": list(effective_excludes),
+                        "roots": roots_for_subtree,
+                    },
                 )
-                futures.append(fut)
-
-            # Wait for all subtrees to complete, ticking progress as each one
-            # finishes. Completion order doesn't matter here — the
-            # aggregation below re-sorts/merges results regardless of the
-            # order they arrive in.
-            subtree_results = []
-            for _fut in asyncio.as_completed(futures):
-                subtree_results.append(await _fut)
-                if discovery_task_id is not None and self.progress is not None:
-                    self.progress.update(
-                        discovery_task_id,
-                        advance=1,
-                        info=f"{len(subtree_results)}/{_discovery_units} subtrees",
-                    )
-
-        # Aggregate and log worker errors
-        all_errors = []
-        for files, errors in subtree_results:
-            all_errors.extend(errors)
-        if all_errors:
-            logger.error(
-                f"Parallel discovery encountered {len(all_errors)} worker errors:"
             )
-            for error in all_errors[:5]:  # Log first 5 errors
-                logger.error(f"  - {error}")
-            if len(all_errors) > 5:
-                logger.error(f"  ... and {len(all_errors) - 5} more errors")
+        return subtrees, parent_gitignores, effective_excludes, num_workers
 
-        # Scan files in the root directory itself (not in subdirs) using helper
-        root_gitignore_patterns = parent_gitignores.get(directory, [])
+    def _scan_parallel_discovery_root(
+        self,
+        directory: Path,
+        patterns: list[str],
+        exclude_patterns: list[str],
+        effective_excludes: list[str],
+    ) -> list[Path]:
         # Build or reuse local repo-aware engine for the root directory scan
         local_engine = self._get_or_build_ignore_engine(
             root=directory,
@@ -2600,20 +2698,18 @@ class IndexingCoordinator(BaseService):
             ),
         )
 
-        root_files = scan_directory_files(
+        return scan_directory_files(
             directory,
             patterns,
             exclude_patterns,
             None,
             local_engine,
         )
-        if discovery_task_id is not None and self.progress is not None:
-            self.progress.update(
-                discovery_task_id,
-                advance=1,
-                info=f"{_discovery_units}/{_discovery_units} subtrees",
-            )
 
+    @staticmethod
+    def _merge_parallel_discovery_results(
+        subtree_results: list[tuple[list[Path], list[str]]], root_files: list[Path]
+    ) -> list[Path]:
         # Merge sorted worker results efficiently using heap-based merge
         # Workers already sort their results, so we merge k sorted lists
         import heapq
@@ -2679,12 +2775,89 @@ class IndexingCoordinator(BaseService):
             )
 
         # Default exclude patterns if not provided
-        if not exclude_patterns:
-            exclude_patterns = []
+        discovery_excludes = exclude_patterns or []
 
+        # Use default (enabled) if not explicitly specified
+        if parallel_discovery is None:
+            parallel_discovery = True  # Default: parallel discovery enabled
+
+        (
+            directory,
+            normalized_patterns,
+            engine_args,
+            git_files,
+        ) = await asyncio.to_thread(
+            self._prepare_discovery, directory, patterns, discovery_excludes
+        )
+        if git_files is not None:
+            return git_files
+
+        # Try parallel discovery if enabled
+        if parallel_discovery:
+            try:
+                discovered_files = await self._discover_files_parallel(
+                    directory,
+                    normalized_patterns,
+                    discovery_excludes,
+                    use_inode_ordering,
+                    discovery_task_id=discovery_task_id,
+                )
+                # Check if parallel succeeded (returns files) or signaled fallback (returns None)
+                if discovered_files is not None:
+                    # Parallel discovery returns pre-sorted results (via heapq.merge)
+                    try:
+                        # mark for startup profile that parallel was used
+                        setattr(self, "_profile_parallel_used", True)
+                    except Exception:
+                        pass
+                    return await asyncio.to_thread(
+                        self._filter_unsupported_extensions,
+                        discovered_files,
+                        normalized_patterns,
+                    )
+                # Otherwise fall through to sequential (None signal)
+            except Exception as e:
+                # Preserve full error context for debugging large repo issues
+                import traceback
+
+                error_traceback = traceback.format_exc()
+                logger.warning(
+                    f"Parallel discovery failed for {directory}, falling back to sequential:\n"
+                    f"  Error: {type(e).__name__}: {e}\n"
+                    f"  Traceback (last 3 frames):\n"
+                    f"{''.join(traceback.format_tb(e.__traceback__)[-3:])}"
+                )
+                logger.debug(f"Full traceback:\n{error_traceback}")
+                # Fall through to sequential
+
+        def _discover_sequential() -> list[Path]:
+            ignore_engine_obj = self._build_sequential_discovery_engine(engine_args)
+            logger.debug("Falling through to sequential walker")
+            discovered_files = self._walk_directory_with_excludes(
+                directory,
+                normalized_patterns,
+                discovery_excludes,
+                use_inode_ordering,
+                ignore_engine_obj,
+                engine_args,
+            )
+            logger.debug(f"Sequential walker found {len(discovered_files)} files")
+            try:
+                setattr(self, "_profile_parallel_used", False)
+            except Exception:
+                pass
+            return self._filter_unsupported_extensions(
+                sorted(discovered_files), normalized_patterns
+            )
+
+        return await asyncio.to_thread(_discover_sequential)
+
+    def _prepare_discovery(
+        self, directory: Path, patterns: list[str], exclude_patterns: list[str]
+    ) -> tuple[Path, list[str], dict[str, Any] | None, list[Path] | None]:
+        """Prepare traversal and return the filtered Git listing if it suffices."""
         # Prepare IgnoreEngine parameters (defer heavy engine build unless sequential path is taken)
         engine_args: dict[str, Any] | None = None
-        ignore_engine_obj: _IgnoreMatcher | None = None
         indexing_config = self._indexing_config_or_none()
         if indexing_config is not None:
             # Resolve ignore sources/config with backward-compatible fallbacks
@@ -2772,22 +2945,10 @@ class IndexingCoordinator(BaseService):
             except Exception:
                 pass
 
-        # Use default (enabled) if not explicitly specified
-        if parallel_discovery is None:
-            parallel_discovery = True  # Default: parallel discovery enabled
-
         # Resolve directory once for consistent path handling
         directory = directory.resolve()
 
-        # Normalize include patterns for consistent matching
-        try:
-            from chunkhound.utils.file_patterns import (
-                normalize_include_patterns as _norm,
-            )
-
-            patterns = _norm(list(patterns)) if patterns else patterns
-        except Exception:
-            pass
+        patterns = self._normalize_discovery_patterns(patterns)
 
         # If configured, try Git-backed discovery first (fast path)
         try:
@@ -2915,51 +3076,20 @@ class IndexingCoordinator(BaseService):
                         setattr(self, "_profile_parallel_used", False)
                     except Exception:
                         pass
-                    return self._filter_unsupported_extensions(
+                    filtered = self._filter_unsupported_extensions(
                         sorted(files_git), patterns
                     )
+                    return directory, patterns, engine_args, filtered
 
-        # Try parallel discovery if enabled
-        if parallel_discovery:
-            try:
-                discovered_files = await self._discover_files_parallel(
-                    directory,
-                    patterns,
-                    exclude_patterns,
-                    use_inode_ordering,
-                    discovery_task_id=discovery_task_id,
-                )
-                # Check if parallel succeeded (returns files) or signaled fallback (returns None)
-                if discovered_files is not None:
-                    # Parallel discovery returns pre-sorted results (via heapq.merge)
-                    try:
-                        # mark for startup profile that parallel was used
-                        setattr(self, "_profile_parallel_used", True)
-                    except Exception:
-                        pass
-                    return self._filter_unsupported_extensions(
-                        discovered_files, patterns
-                    )
-                # Otherwise fall through to sequential (None signal)
-            except Exception as e:
-                # Preserve full error context for debugging large repo issues
-                import traceback
+        return directory, patterns, engine_args, None
 
-                error_traceback = traceback.format_exc()
-                logger.warning(
-                    f"Parallel discovery failed for {directory}, falling back to sequential:\n"
-                    f"  Error: {type(e).__name__}: {e}\n"
-                    f"  Traceback (last 3 frames):\n"
-                    f"{''.join(traceback.format_tb(e.__traceback__)[-3:])}"
-                )
-                logger.debug(f"Full traceback:\n{error_traceback}")
-                # Fall through to sequential
-
-        # Sequential discovery (fallback or explicitly requested)
+    def _build_sequential_discovery_engine(
+        self, engine_args: dict[str, Any] | None
+    ) -> _IgnoreMatcher | None:
         # Build the ignore engine only now (avoid heavy pre-build when parallel succeeds)
-        if engine_args is not None and ignore_engine_obj is None:
+        if engine_args is not None:
             try:
-                ignore_engine_obj = self._get_or_build_ignore_engine(
+                return self._get_or_build_ignore_engine(
                     root=engine_args["root"],
                     sources=engine_args["sources"],
                     chf=engine_args["chf"],
@@ -2968,23 +3098,17 @@ class IndexingCoordinator(BaseService):
                     overlay=engine_args.get("workspace_nonrepo_overlay", False),
                 )
             except Exception:
-                ignore_engine_obj = None
+                pass
+        return None
 
-        logger.debug("Falling through to sequential walker")
-        discovered_files = self._walk_directory_with_excludes(
-            directory,
-            patterns,
-            exclude_patterns,
-            use_inode_ordering,
-            ignore_engine_obj,
-            engine_args,
-        )
-        logger.debug(f"Sequential walker found {len(discovered_files)} files")
+    @staticmethod
+    def _normalize_discovery_patterns(patterns: list[str]) -> list[str]:
         try:
-            setattr(self, "_profile_parallel_used", False)
+            from chunkhound.utils.file_patterns import normalize_include_patterns
+
+            return normalize_include_patterns(list(patterns)) if patterns else patterns
         except Exception:
-            pass
-        return self._filter_unsupported_extensions(sorted(discovered_files), patterns)
+            return patterns
 
     def _filter_unsupported_extensions(
         self, files: list[Path], patterns: list[str]

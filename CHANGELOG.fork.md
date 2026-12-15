@@ -46,6 +46,7 @@ wrote it.
 
 ## Fixed
 
+- **Daemon responsive during file discovery** — The daemon keeps answering new MCP clients, liveness pings and open sessions while a scan discovers files, so clients no longer time out on the registration ack after a cold start on a large or multi-repo root. Files that realtime indexes or removes during discovery keep their correct index state.
 - **Imported source paths** — Research keeps the project-relative path on imported chunks so they can be filtered and cited even when the database returns only a file ID.
 - **Lower peak memory for multi-hop neighbour lookups** — Code research on large DuckDB indexes uses less peak memory, with unchanged results except that equal-score neighbours now have a fixed order (#127).
 - **Daemon log kept across restarts** — the previous daemon output is copied to `daemon.log.1` (up to `daemon.log.3`) before each daemon start, unless the log cannot be written or carries an immutable or append-only flag, and `daemon.log` is emptied in place so its permissions, a symlink and `tail -f` keep working.
