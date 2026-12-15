@@ -325,7 +325,7 @@ class SynthesisEngine:
         # Append sources footer with file and chunk information
         try:
             footer = self._parent._citation_manager.build_sources_footer(
-                budgeted_chunks, files, file_reference_map
+                budgeted_chunks, files, file_reference_map, show_all_ranges=True
             )
             if footer:
                 answer = f"{answer}\n\n{footer}"
@@ -701,7 +701,7 @@ Provide a complete, integrated analysis that addresses the original query."""
         # Append sources footer (aggregate all sources from all clusters)
         try:
             footer = self._parent._citation_manager.build_sources_footer(
-                budgeted_chunks, all_files, file_reference_map
+                budgeted_chunks, all_files, file_reference_map, show_all_ranges=True
             )
             if footer:
                 answer = f"{answer}\n\n{footer}"
