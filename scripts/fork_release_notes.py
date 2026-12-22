@@ -10,8 +10,9 @@ from dataclasses import dataclass
 
 INSTALL = (
     "Python 3.14 is required. Download the archive for your platform, verify its "
-    "hash against manifest.json, and extract it. In the extracted directory on Linux: "
-    "uv venv --python 3.14 && uv pip install --python .venv -c constraints.txt ./*.whl\n"
+    "hash against manifest.json, and extract it. In the extracted directory on "
+    "Linux: uv venv --python 3.14 && uv pip install --python .venv -c constraints.txt "
+    "./*.whl\n"
     "Intel macOS: the archive supplies wheels only; manage dependencies separately "
     "(locked pins are not Intel-compatible)."
 )
