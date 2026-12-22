@@ -1380,10 +1380,10 @@ def search(
 ) -> EngineResponse:
     """Run one query against DDG HTML and classify the response.
 
-    Verdict rules: parsed rows -> SERVED; non-200 -> ``verdict_from_status``;
-    page 1 with 0 rows and the no-results sentinel -> EMPTY; page 1 with 0
-    rows and no sentinel -> DRIFT. An empty page after page 1 is the normal
-    end of pagination, not a signal.
+    Verdict rules: non-200 -> ``verdict_from_status``, keeping parsed rows
+    and stopping pagination; 200 with parsed rows -> SERVED. A 200 on page 1
+    with 0 rows and the no-results sentinel -> EMPTY, or DRIFT without the
+    sentinel. An empty 200 page after page 1 is the normal end of pagination.
     """
     results: list[tuple[str, str, str]] = []
     params: dict[str, str] = {"q": query, "b": ""}  # b = submit button name
@@ -1413,9 +1413,10 @@ def search(
         if cancel_event is not None and cancel_event.is_set():
             cancelled = True
             break
+        results.extend(rp.results)
+        if status != 200:
+            return _status_response(results[:limit], status)
         if not rp.results:
-            if status != 200:
-                return _status_response(results, status)
             if page_num > 1:
                 break  # empty later page = end of pagination
             if _DDG_EMPTY_SENTINEL in page:
@@ -1428,7 +1429,6 @@ def search(
             return EngineResponse(
                 (), Verdict.DRIFT, status, "missing no-results sentinel; layout drift"
             )
-        results.extend(rp.results)
         if len(results) >= limit:
             break
         nfp = _NextFormParser()

@@ -104,6 +104,22 @@ async def test_partial_search_block_is_visible(monkeypatch, patched) -> None:
 
 
 @pytest.mark.asyncio
+async def test_search_block_with_rows_keeps_answer_and_warning(
+    monkeypatch, patched
+) -> None:
+    monkeypatch.setattr(websearch_core, "search_multi", real_search_multi)
+    body = (
+        b'<a class="result__a" href="https://example.invalid/page">Title</a>'
+        b'<a class="result__snippet">Snippet</a>'
+    )
+    monkeypatch.setattr(websearch_core, "_http_request", lambda *a, **kw: (202, body))
+
+    answer = await invoke()
+    assert answer.startswith("ANSWER")
+    assert answer.count("> - Search query failed ('query'): refused status 202") == 1
+
+
+@pytest.mark.asyncio
 async def test_empty_results_raises_mcperror(monkeypatch, patched) -> None:
     monkeypatch.setattr(websearch_core, "search_multi", AsyncMock(return_value=[]))
 
