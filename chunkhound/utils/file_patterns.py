@@ -691,6 +691,11 @@ def walk_subtree_worker(
                         )
             except Exception:
                 ignore_engine_obj = None
+        # A worker's subtree was chosen by the planner, not requested directly.
+        if ignore_engine_obj is not None and ignore_engine_obj.matches(
+            subtree_path, is_dir=True
+        ):
+            return [], errors
         files, _ = walk_directory_tree(
             subtree_path,
             root_directory,

@@ -370,6 +370,28 @@ async def test_parallel_discovery_keeps_excludes_root_relative(coordinator, tmp_
 
 
 @pytest.mark.asyncio
+async def test_parallel_discovery_prunes_ignored_subtree_root(coordinator, tmp_path):
+    root = tmp_path.resolve()
+    kept = root / "src/main.py"
+    ignored = root / "vendor/keep.py"
+    for path in (kept, ignored):
+        path.parent.mkdir()
+        path.write_text("value = 1\n", encoding="utf-8")
+    indexing = coordinator.config.indexing
+    indexing.exclude = ["vendor/", "!vendor/keep.py"]
+    # The planner must queue both directories to reach the worker-side check.
+    indexing.min_dirs_for_parallel = 2
+    excludes = indexing.get_effective_config_excludes()
+
+    serial = await coordinator._discover_files(
+        root, ["*.py"], excludes, parallel_discovery=False
+    )
+    parallel = await coordinator._discover_files_parallel(root, ["*.py"], excludes)
+
+    assert serial == parallel == [kept]
+
+
+@pytest.mark.asyncio
 async def test_parallel_discovery_fallback_signal(coordinator, tmp_path):
     """Verify parallel discovery returns None for fallback to sequential."""
     patterns = ["**/*.py"]
