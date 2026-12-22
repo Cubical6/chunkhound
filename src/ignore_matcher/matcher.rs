@@ -446,21 +446,26 @@ fn info_exclude_file(repo: &Path) -> Option<PathBuf> {
 /// Reads `gitdir: <path>` from a `.git` file. A relative path is relative to
 /// the directory that holds the `.git` file.
 fn read_gitdir_pointer(dot_git: &Path) -> Option<PathBuf> {
-    let text = std::fs::read_to_string(dot_git).ok()?;
-    let line = text.strip_suffix("\n").unwrap_or(&text);
-    let line = line.strip_suffix('\r').unwrap_or(line);
-    let target = line.strip_prefix("gitdir: ")?;
-    if target.is_empty() || target.contains('\n') {
-        return None;
-    }
-    Some(dot_git.parent()?.join(target))
+    let bytes = std::fs::read(dot_git).ok()?;
+    let target = strip_path_line_ending(&bytes).strip_prefix(b"gitdir: ")?;
+    Some(dot_git.parent()?.join(parse_path_line(target)?))
 }
 
 fn read_single_path_line(file: &Path) -> Option<OsString> {
-    let text = std::fs::read_to_string(file).ok()?;
-    let line = text.strip_suffix("\n").unwrap_or(&text);
-    let line = line.strip_suffix('\r').unwrap_or(line);
-    (!line.is_empty() && !line.contains('\n')).then(|| OsString::from(line))
+    let bytes = std::fs::read(file).ok()?;
+    parse_path_line(strip_path_line_ending(&bytes))
+}
+
+fn strip_path_line_ending(bytes: &[u8]) -> &[u8] {
+    let line = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+    line.strip_suffix(b"\r").unwrap_or(line)
+}
+
+fn parse_path_line(line: &[u8]) -> Option<OsString> {
+    if line.is_empty() || line.contains(&b'\n') {
+        return None;
+    }
+    path_from_bytes(line.to_vec())
 }
 
 /// Ask Git for the effective excludes path in one repository. The outer
@@ -499,16 +504,18 @@ fn git_output_path(mut bytes: Vec<u8>) -> Option<Option<PathBuf>> {
     if bytes.is_empty() {
         return Some(None);
     }
+    path_from_bytes(bytes).map(|path| Some(PathBuf::from(path)))
+}
+
+fn path_from_bytes(bytes: Vec<u8>) -> Option<OsString> {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStringExt;
-        Some(Some(PathBuf::from(OsString::from_vec(bytes))))
+        Some(OsString::from_vec(bytes))
     }
     #[cfg(not(unix))]
     {
-        String::from_utf8(bytes)
-            .ok()
-            .map(|path| Some(PathBuf::from(path)))
+        String::from_utf8(bytes).ok().map(OsString::from)
     }
 }
 
@@ -1409,6 +1416,31 @@ mod tests {
         let lg = m(&wt, Backend::Libgit2, &[], &["gitignore"]);
         assert!(lg.matches(&wt.join("secret/a.key"), false));
         assert!(!lg.matches(&wt.join("pub/a.key"), false));
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn linked_worktree_reads_info_exclude_with_non_utf8_git_paths() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let t = tempfile::tempdir().expect("tmp");
+        let r = t.path();
+        let main = r.join(OsStr::from_bytes(b"main-\xff"));
+        git_init(&main);
+        write(&main, ".git/info/exclude", "/x.py\n");
+        let wt_git = main.join(".git/worktrees/wt");
+        fs::create_dir_all(&wt_git).expect("wt gitdir");
+        let mut common = main.join(".git").as_os_str().as_bytes().to_vec();
+        common.extend_from_slice(b"\r\n");
+        fs::write(wt_git.join("commondir"), common).expect("commondir");
+        let wt = r.join("wt");
+        write(&wt, "x.py", "x");
+        write(&wt, "a.py", "a");
+        let pointer = b"gitdir: ../main-\xff/.git/worktrees/wt\r\n";
+        fs::write(wt.join(".git"), pointer).expect("gitfile");
+        let mx = m(&wt, Backend::Python, &[], &["gitignore", "map_scope"]);
+        assert!(mx.matches(&wt.join("x.py"), false));
+        assert!(!mx.matches(&wt.join("a.py"), false));
     }
 
     #[test]
