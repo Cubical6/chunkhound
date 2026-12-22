@@ -40,6 +40,7 @@ from chunkhound.providers.database.duckdb.embedding_repository import (
     DuckDBEmbeddingRepository,
 )
 from chunkhound.providers.database.duckdb.file_repository import DuckDBFileRepository
+from chunkhound.utils.duckdb_paths import duckdb_compaction_paths
 from chunkhound.utils.logging_guard import log_if_not_mcp
 from chunkhound.utils.mtime import clamp_mtime
 from chunkhound.providers.database.like_utils import escape_like_pattern
@@ -465,8 +466,8 @@ class DuckDBProvider(SerialDatabaseProvider):
 
         if _write_indexed_root_sidecar(sidecar, current_root):
             logger.warning(
-                "DuckDB indexed-root sidecar was missing for %s; treated as legacy "
-                "DB migration and claimed current root %s. Future opens under a "
+                "DuckDB indexed-root sidecar was missing for {}; treated as legacy "
+                "DB migration and claimed current root {}. Future opens under a "
                 "different root will fail.",
                 self._connection_manager.db_path,
                 current_root,
@@ -1510,8 +1511,9 @@ class DuckDBProvider(SerialDatabaseProvider):
         self._executor.set_compaction_in_progress(True)
         _t0 = time.monotonic()
         db_path = Path(cast(str, self._connection_manager.db_path))
-        backup_path = db_path.with_suffix(db_path.suffix + ".compact_backup")
-        compacted_path = db_path.with_suffix(db_path.suffix + ".compact_new")
+        compaction_paths = duckdb_compaction_paths(db_path)
+        backup_path = compaction_paths.compact_backup
+        compacted_path = compaction_paths.compact_new
 
         original_indexes: list[dict[str, Any]] | None = None
         prepared = False

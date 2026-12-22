@@ -15,7 +15,7 @@ keywords = [
     "CAST algorithm",
     "vector search",
 ]
-requires-python = ">=3.10,<3.15"
+requires-python = ">=3.14,<3.15"
 authors = [
     {name = "Ofri Wolfus"},
 ]
@@ -24,10 +24,6 @@ classifiers = [
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
-    "Programming Language :: Python :: 3.11",
-    "Programming Language :: Python :: 3.12",
-    "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
     "Topic :: Software Development :: Libraries :: Python Modules",
     "Topic :: Text Processing :: Indexing",
@@ -54,7 +50,7 @@ dependencies = [
     "tree-sitter-markdown>=0.5.1",
     "tree-sitter-language-pack>=0.7.3,<1.0.0",
     "pydantic>=2.12.0",
-    "pydantic-settings>=2.0.0",
+    "pydantic-settings>=2.7.0",
     "loguru>=0.6.0",
     # SDK 2.x, constructor-callback API. All mcp imports live in
     # chunkhound/mcp_server/base.py (single dispatch point); enforced by
@@ -77,10 +73,7 @@ dependencies = [
     "tree-sitter-lua>=0.4.0",
     "tree-sitter-make>=0.1.0",
     # 7.1.1 adds WindowsApiObserver(notify_filter=...) and EventsLostEvent.
-    # 7.x requires Python 3.11, so 3.10 keeps the 6.x line and the startup
-    # fallback that edits the global.
-    "watchdog>=7.1.1; python_version >= '3.11'",
-    "watchdog>=4.0.0; python_version < '3.11'",
+    "watchdog>=7.1.1",
     "xxhash>=3.0.0",
     "tree-sitter-bash>=0.25.0",
     "tree-sitter-c>=0.24.1",
@@ -117,13 +110,11 @@ dependencies = [
     "scikit-learn>=1.3.0",
     "scipy>=1.7.0",
     "numpy>=1.24.0",
-    "pathspec>=0.12.1",
-    "pygit2>=1.12.0",
+    "pathspec>=0.12.1,<2",
     "google-genai>=1.51.0",
     "anthropic>=0.96.0,<1.0.0",
     "msgpack>=1.0",
     "zstandard>=0.23.0",
-    "tomli>=2.0.0; python_version < '3.11'",
     "tree-sitter-html>=0.23.2",
     "tree-sitter-css>=0.25.0",
     "lark>=1.1.0",
@@ -138,6 +129,7 @@ dependencies = [
     # chunkhound/core/analytics/recorder.py calls on every analytics-wrapped
     # command; an older native satisfies a lower bound and then fails there.
     "chunkhound-native>=6.1.0",
+    "curl-cffi>=0.9.0",
 ]
 
 [project.optional-dependencies]
@@ -212,10 +204,10 @@ supported_platforms = [
 
 [tool.black]
 line-length = 88
-target-version = ["py310"]
+target-version = ["py314"]
 
 [tool.ruff]
-target-version = "py310"
+target-version = "py314"
 line-length = 88
 
 [tool.ruff.lint]
@@ -227,7 +219,11 @@ select = [
     "N",  # pep8-naming
     "UP", # pyupgrade
 ]
-ignore = []
+ignore = [
+    # Quoted annotations still name TYPE_CHECKING-only symbols. Python 3.14
+    # defers evaluation, but the lookup is still the module globals.
+    "UP037",
+]
 
 [tool.ruff.lint.per-file-ignores]
 # Tool descriptions are LLM-facing strings — wrapping them breaks formatting
@@ -238,7 +234,7 @@ ignore = []
 "chunkhound/code_mapper/c4/codeboarding/**" = ["E501"]
 
 [tool.mypy]
-python_version = "3.10"
+python_version = "3.14"
 warn_return_any = true
 warn_unused_configs = true
 disallow_untyped_defs = true
@@ -295,6 +291,9 @@ dev = [
     "mypy>=1.16.0",
     "nuitka>=2.7.7",
     "pillow>=11",
+    # Only the libgit2-backend ignore tests use pygit2 (via importorskip); the
+    # runtime ignore path no longer imports it.
+    "pygit2>=1.12.0",
     "pyinstaller>=6.14.1",
     "pytest>=8.4.0",
     "pytest-asyncio>=1.0.0",

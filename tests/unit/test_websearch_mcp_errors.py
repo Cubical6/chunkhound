@@ -2,15 +2,20 @@
 
 import asyncio
 import urllib.error
-from io import BytesIO
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from chunkhound.core.config.websearch_config import WebSearchConfig
 from chunkhound.mcp_server import tools
 from chunkhound.mcp_server.common import MCPError
 from chunkhound.services import web_research_service
-from chunkhound.utils import websearch_core, websearch_expansion
+from chunkhound.utils import websearch_backends, websearch_core, websearch_expansion
+from chunkhound.utils.websearch_backends import (
+    AllEnginesBlockedError,
+    AllEnginesUnavailableError,
+)
 
 real_search_multi = websearch_core.search_multi
 
@@ -19,6 +24,9 @@ real_search_multi = websearch_core.search_multi
 def isolated_provider(monkeypatch):
     monkeypatch.delenv("CHUNKHOUND_WEBSEARCH_PROVIDER", raising=False)
     monkeypatch.delenv("CHUNKHOUND_WEBSEARCH_BRAVE_API_KEY", raising=False)
+    monkeypatch.setattr(
+        websearch_backends, "_REGISTRY", websearch_backends.EngineRegistry()
+    )
 
 
 @pytest.fixture
@@ -51,7 +59,7 @@ async def invoke(limit: int = 30) -> str:
     return await tools.websearch_impl(
         embedding_manager=MagicMock(),
         llm_manager=MagicMock(),
-        config=MagicMock(),
+        config=SimpleNamespace(websearch=WebSearchConfig(backends=["duckduckgo"])),
         query="query",
         limit=limit,
     )
@@ -71,37 +79,28 @@ async def test_urlerror_from_search_raises_mcperror(monkeypatch, patched) -> Non
 
 @pytest.mark.asyncio
 async def test_bot_check_raises_mcperror(monkeypatch) -> None:
-    response = MagicMock(status=202)
-    response.__enter__.return_value = response
-    monkeypatch.setattr(
-        websearch_core.urllib.request, "urlopen", lambda *a, **kw: response
-    )
+    monkeypatch.setattr(websearch_core, "_http_request", lambda *a, **kw: (202, b""))
     monkeypatch.setattr(
         websearch_expansion, "expand_web_queries", AsyncMock(return_value=["query"])
     )
-    with pytest.raises(MCPError, match="Web search blocked:.*HTTP 202"):
+    with pytest.raises(MCPError, match="Blocked by duckduckgo.*refused status 202"):
         await invoke()
 
 
 @pytest.mark.asyncio
 async def test_partial_search_block_is_visible(monkeypatch, patched) -> None:
     monkeypatch.setattr(websearch_core, "search_multi", real_search_multi)
-    first = BytesIO(
+    first = (
         b'<a class="result__a" href="https://example.invalid/page">Title</a>'
         b'<a class="result__snippet">Snippet</a>'
         b'<form><input type="hidden" name="q" value="query">'
         b'<input type="submit" value="Next"></form>'
     )
-    first.status = 200
-    blocked = BytesIO()
-    blocked.status = 202
-    responses = iter([first, blocked])
-    monkeypatch.setattr(
-        websearch_core.urllib.request, "urlopen", lambda *a, **kw: next(responses)
-    )
+    responses = iter([(200, first), (202, b"")])
+    monkeypatch.setattr(websearch_core, "_http_request", lambda *a, **kw: next(responses))
     answer = await invoke()
     assert answer.startswith("ANSWER")
-    assert "> - " in answer and "HTTP 202" in answer
+    assert answer.count("> - Search query failed ('query'): refused status 202") == 1
 
 
 @pytest.mark.asyncio
@@ -109,6 +108,38 @@ async def test_empty_results_raises_mcperror(monkeypatch, patched) -> None:
     monkeypatch.setattr(websearch_core, "search_multi", AsyncMock(return_value=[]))
 
     with pytest.raises(MCPError, match="No results found"):
+        await invoke()
+
+
+@pytest.mark.asyncio
+async def test_all_engines_blocked_raises_mcperror(monkeypatch, patched) -> None:
+    monkeypatch.setattr(
+        websearch_core,
+        "search_multi",
+        AsyncMock(
+            side_effect=AllEnginesBlockedError(
+                [("duckduckgo", "refused status 202"), ("bing", "refused status 429")]
+            )
+        ),
+    )
+
+    with pytest.raises(MCPError, match="Blocked by"):
+        await invoke()
+
+
+@pytest.mark.asyncio
+async def test_all_engines_unavailable_raises_mcperror(monkeypatch, patched) -> None:
+    monkeypatch.setattr(
+        websearch_core,
+        "search_multi",
+        AsyncMock(
+            side_effect=AllEnginesUnavailableError(
+                [("duckduckgo", "transient failure"), ("bing", "drift")]
+            )
+        ),
+    )
+
+    with pytest.raises(MCPError, match="engines unavailable"):
         await invoke()
 
 

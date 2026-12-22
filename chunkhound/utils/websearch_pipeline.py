@@ -7,17 +7,14 @@ import urllib.error
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from typing import Any
 
-from chunkhound.utils.websearch_core import (
-    WebSearchQueryError,
-    websearch_provider,
-    websearch_timeout,
-)
+from chunkhound.utils.websearch_core import websearch_timeout
+from chunkhound.utils.websearch_verdict import QueryFailureCallback
 
 _DISCOVERY_TIMEOUT_CAP_SECONDS = 60.0
 
 
 class EmptyWebSearchError(Exception):
-    """The search provider returned no rows."""
+    """No engine served; any genuine-empty signal counts, even alongside refusals."""
 
 
 class NoPagesFetchedError(Exception):
@@ -25,11 +22,12 @@ class NoPagesFetchedError(Exception):
 
 
 class WebSearchTimeoutError(TimeoutError):
-    """Phase timeout; distinct from wait_for so 3.11 does not remap it."""
+    """Phase-deadline timeout, distinct from a provider or socket TimeoutError."""
 
 
 def websearch_discovery_timeout(total: float) -> float:
-    """Cap discovery time so it cannot consume the research budget."""
+    """Cap time spent on query expansion + engine search so it cannot
+    consume research."""
     return min(_DISCOVERY_TIMEOUT_CAP_SECONDS, max(0.0, total / 4.0))
 
 
@@ -67,7 +65,7 @@ async def _cancel_and_wait(task: asyncio.Task[Any], *, deadline: float) -> None:
 
 
 async def _close_pages_by_deadline(
-    pages: AsyncGenerator[Any, None], *, deadline: float
+    pages: AsyncGenerator[Any], *, deadline: float
 ) -> None:
     """Close a page stream without delaying a timeout response past its deadline."""
     close_task = asyncio.create_task(pages.aclose())
@@ -89,21 +87,23 @@ async def run_websearch(
     previous_query: str | None = None,
     progress_callback: Callable[[str], None] | None = None,
     progress: Any = None,
-    failure_callback: Callable[[str, WebSearchQueryError], None] | None = None,
+    failure_callback: QueryFailureCallback | None = None,
     timeout_s: float | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
     """Expand, search, fetch, and research under one response deadline.
 
-    Discovery (expansion + provider search) is capped at a quarter of the total,
+    Discovery (expansion + engine search) is capped at a quarter of the total,
     at most 60s. Fetch overlaps research under whatever time remains. Research
-    stays on the same task as the page async generator: wrapping only
-    research in wait_for moves iteration to a child task and hangs on 3.10.
+    and the page stream run in one child task awaited with asyncio.wait:
+    wait_for and asyncio.timeout wait for the cancelled work's cleanup, which
+    would push the timeout response past the deadline.
 
     When the total deadline expires, this function responds immediately and
     lets cooperative task/generator cleanup finish in the background. Callers
     using a short-lived event loop should keep it alive if that cleanup must
     complete before shutdown.
     """
+    from chunkhound.core.config.websearch_config import WebSearchConfig
     from chunkhound.services.web_research_service import Page, research_web_pages
     from chunkhound.utils.websearch_core import fetch_pages, search_multi
     from chunkhound.utils.websearch_expansion import expand_web_queries
@@ -113,29 +113,34 @@ async def run_websearch(
     deadline = loop.time() + total
 
     async def _run() -> tuple[dict[str, Any], list[str]]:
-        provider = websearch_provider()
         warnings: list[str] = []
 
-        def report_failure(q: str, error: WebSearchQueryError) -> None:
-            if failure_callback is not None:
-                failure_callback(q, error)
-            else:
-                detail = (
-                    error.reason if isinstance(error, urllib.error.URLError) else error
-                )
-                warnings.append(f"{provider} query failed ({q!r}): {detail}")
+        def report_failure(q: str, error: urllib.error.URLError | RuntimeError) -> None:
+            detail = error.reason if isinstance(error, urllib.error.URLError) else error
+            warnings.append(f"Search query failed ({q!r}): {detail}")
 
+        on_failure = report_failure if failure_callback is None else failure_callback
         discovery_s = websearch_discovery_timeout(total)
+        discovery_start = loop.time()
 
         async def discover() -> list[tuple[str, str, str]]:
+            websearch_config = getattr(config, "websearch", None)
+            if websearch_config is None:
+                websearch_config = WebSearchConfig()
             queries = await expand_web_queries(
                 query, llm_manager, previous_query=previous_query
             )
+            # Cap engine search at the remaining discovery-phase window.
+            remaining = max(0.0, deadline - loop.time())
+            elapsed = loop.time() - discovery_start
+            engine_timeout = max(0.0, min(remaining, discovery_s - elapsed))
             return await search_multi(
                 queries,
                 limit,
                 progress_callback,
-                failure_callback=report_failure,
+                failure_callback=on_failure,
+                websearch_config=websearch_config,
+                timeout_s=engine_timeout,
             )
 
         discovery_task = asyncio.create_task(discover())
@@ -148,12 +153,7 @@ async def run_websearch(
             await _cancel_and_wait(discovery_task, deadline=deadline)
 
         if not results:
-            hint = (
-                "Brave Search returned no web results; try a broader query"
-                if websearch_provider() == "brave"
-                else "DDG HTML structure may have changed"
-            )
-            raise EmptyWebSearchError(f"No results found for {query!r} — {hint}")
+            raise EmptyWebSearchError(f"No results found for {query!r}")
         if progress_callback is not None:
             progress_callback(f"Found {len(results)} results, fetching content...")
 
@@ -217,9 +217,8 @@ async def run_websearch(
         raise
     except WebSearchTimeoutError:
         raise
-    except (asyncio.TimeoutError, TimeoutError):
-        # On 3.11+ asyncio.TimeoutError is the builtin, so provider/socket
-        # timeouts are indistinguishable by type. Only the budget decides.
+    except TimeoutError:
+        # Provider and socket timeouts share this class. Only the budget decides.
         if loop.time() >= deadline:
             raise _timeout("research", total) from None
         raise

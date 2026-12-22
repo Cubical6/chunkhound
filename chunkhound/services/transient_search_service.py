@@ -342,7 +342,7 @@ class TransientSearchService:
                 ),
                 timeout=_TRANSIENT_SEARCH_TIMEOUT_SECONDS,
             )
-        except asyncio.TimeoutError:
+        except TimeoutError:
             raise TimeoutError(
                 f"Diff/web search timed out after "
                 f"{_TRANSIENT_SEARCH_TIMEOUT_SECONDS}s streaming and embedding "
@@ -438,7 +438,7 @@ class TransientSearchService:
                 ),
                 timeout=_TRANSIENT_SEARCH_TIMEOUT_SECONDS,
             )
-        except asyncio.TimeoutError:
+        except TimeoutError:
             raise TimeoutError(
                 f"Diff/web search timed out after "
                 f"{_TRANSIENT_SEARCH_TIMEOUT_SECONDS}s streaming and embedding "
@@ -1078,7 +1078,7 @@ class TransientSearchService:
 
         try:
             await asyncio.wait_for(scan(), timeout=_TRANSIENT_SEARCH_TIMEOUT_SECONDS)
-        except (asyncio.TimeoutError, TimeoutError):
+        except TimeoutError:
             raise TimeoutError(
                 f"Diff/web regex search timed out after "
                 f"{_TRANSIENT_SEARCH_TIMEOUT_SECONDS}s streaming transient content. "

@@ -68,6 +68,31 @@ def test_collect_scope_files_stops_at_max_scope_files(tmp_path: Path) -> None:
     assert len(file_paths) == 3
 
 
+def _add_linked_worktree(repository: Path, worktree: Path) -> None:
+    run_git(
+        [
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "seed",
+        ],
+        cwd=repository,
+    ).check_returncode()
+    run_git(
+        ["worktree", "add", "-qb", "linked", str(worktree)], cwd=repository
+    ).check_returncode()
+
+
+def _info_exclude(repository: Path) -> Path:
+    metadata = run_git(["rev-parse", "--git-path", "info/exclude"], cwd=repository)
+    metadata.check_returncode()
+    return repository / metadata.stdout.strip()
+
+
 @pytest.mark.parametrize("repository_kind", ["ordinary", "worktree", "workspace"])
 @pytest.mark.parametrize("gitignore_enabled", [True, False])
 @pytest.mark.parametrize("max_scope_files", [0, 200])
@@ -79,34 +104,15 @@ def test_map_scope_honors_local_git_excludes(
     run_git(["init", "-q"], cwd=repository).check_returncode()
     project_root = repository
     if repository_kind == "worktree":
-        (repository / "seed.txt").write_text("seed\n")
-        run_git(["add", "seed.txt"], cwd=repository).check_returncode()
-        run_git(
-            [
-                "-c",
-                "user.name=Test",
-                "-c",
-                "user.email=test@example.invalid",
-                "commit",
-                "-qm",
-                "seed",
-            ],
-            cwd=repository,
-        ).check_returncode()
         project_root = tmp_path / "linked"
-        run_git(
-            ["worktree", "add", "-qb", "linked", str(project_root)], cwd=repository
-        ).check_returncode()
+        _add_linked_worktree(repository, project_root)
         repository = project_root
     elif repository_kind == "workspace":
         project_root = tmp_path
 
-    metadata = run_git(["rev-parse", "--git-path", "info/exclude"], cwd=repository)
-    metadata.check_returncode()
-    exclude = Path(metadata.stdout.strip())
-    if not exclude.is_absolute():
-        exclude = repository / exclude
-    exclude.write_text("/local.py\n/restored.py\n/reopened/*\n/pruned/\n")
+    _info_exclude(repository).write_text(
+        "/local.py\n/restored.py\n/reopened/*\n/pruned/\n"
+    )
     (repository / ".gitignore").write_text(
         "!/restored.py\n/reopened/*\n!/reopened/keep.py\n"
         "!/pruned/keep.py\n/blocked.py\n"
@@ -156,27 +162,43 @@ def test_map_scope_honors_local_git_excludes(
     }
 
 
-def test_map_scope_keeps_nested_repository_ignore_boundaries(tmp_path: Path) -> None:
-    for root in (tmp_path, tmp_path / "nested"):
-        root.mkdir(exist_ok=True)
-        run_git(["init", "-q"], cwd=root).check_returncode()
+@pytest.mark.parametrize(
+    ("repository_kind", "exclude_nested"),
+    [("ordinary", True), ("worktree", True), ("worktree", False)],
+)
+def test_map_scope_keeps_nested_repository_ignore_boundaries(
+    tmp_path: Path, repository_kind: str, exclude_nested: bool
+) -> None:
+    project_root = tmp_path / "project"
+    nested = project_root / "nested"
+    for root in (project_root, nested):
+        repository = (
+            tmp_path / f"{root.name}-main" if repository_kind == "worktree" else root
+        )
+        repository.mkdir()
+        run_git(["init", "-q"], cwd=repository).check_returncode()
+        if repository_kind == "worktree":
+            _add_linked_worktree(repository, root)
         for relative in ("source.py", "parent-only.py", "nested-only.py"):
             (root / relative).write_text("value = 1\n")
-    (tmp_path / ".git/info/exclude").write_text("parent-only.py\nnested-only.py\n")
-    (tmp_path / ".gitignore").write_text("/nested/gitignore-only.py\n")
-    (tmp_path / "nested/.git/info/exclude").write_text("/nested-only.py\n")
-    (tmp_path / "nested/gitignore-only.py").write_text("value = 1\n")
+    parent_excludes = "parent-only.py\nnested-only.py\n"
+    if exclude_nested:
+        parent_excludes += "/nested/\n"
+    _info_exclude(project_root).write_text(parent_excludes)
+    (project_root / ".gitignore").write_text("/nested/gitignore-only.py\n")
+    _info_exclude(nested).write_text("/nested-only.py\n")
+    (nested / "gitignore-only.py").write_text("value = 1\n")
     selected = collect_scope_files(
-        scope_path=tmp_path,
-        project_root=tmp_path,
+        scope_path=project_root,
+        project_root=project_root,
         hyde_cfg=HydeConfig.from_env(),
         include_patterns=["**/*.py"],
         indexing_excludes=["**/.git/**"],
         ignore_sources=["gitignore"],
     )
-    assert set(selected) == {
-        "source.py",
-        "nested/source.py",
-        "nested/parent-only.py",
-        "nested/gitignore-only.py",
-    }
+    expected = {"source.py"}
+    if repository_kind == "ordinary" or not exclude_nested:
+        expected.update(
+            {"nested/source.py", "nested/parent-only.py", "nested/gitignore-only.py"}
+        )
+    assert set(selected) == expected
