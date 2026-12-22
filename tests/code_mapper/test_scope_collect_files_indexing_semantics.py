@@ -104,6 +104,16 @@ def test_collect_scope_files_honors_exclude_negation_in_requested_scope(
         ),
         (".", ["./src/**/*.xyzunk"], 0, ["src/a.xyzunk", "src/d/b.xyzunk"]),
         (".", ["/src/**/*.xyzunk"], 0, ["src/a.xyzunk", "src/d/b.xyzunk"]),
+        (".", ["/src/*.xyzunk"], 0, ["src/a.xyzunk"]),
+        (".", ["./src/*.xyzunk"], 0, ["src/a.xyzunk"]),
+        (".", ["src/*.xyzunk"], 0, ["src/a.xyzunk"]),
+        (
+            ".",
+            ["{project_root}/src/**/*.xyzunk"],
+            0,
+            ["src/a.xyzunk", "src/d/b.xyzunk"],
+        ),
+        (".", ["**/b/" * 40 + "*.xyzunk"], 0, []),
     ],
 )
 def test_collect_scope_files_applies_include_directories_before_cap(
@@ -132,7 +142,10 @@ def test_collect_scope_files_applies_include_directories_before_cap(
         scope_path=tmp_path / scope,
         project_root=tmp_path,
         hyde_cfg=hyde_cfg,
-        include_patterns=patterns,
+        include_patterns=[
+            pattern.replace("{project_root}", tmp_path.as_posix())
+            for pattern in patterns
+        ],
         indexing_excludes=[],
         ignore_sources=["config"],
     )
