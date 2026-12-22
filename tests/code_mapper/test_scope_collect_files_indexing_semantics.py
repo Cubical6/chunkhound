@@ -95,6 +95,15 @@ def test_collect_scope_files_honors_exclude_negation_in_requested_scope(
         ),
         (".", ["src/**/*.xyzunk"], 1, ["src/a.xyzunk"]),
         (".", ["src/**/*.py", "SRC/**/*.xyzunk"], 0, ["src/U.PY"]),
+        (".", ["src/**/*Dockerfile"], 0, ["src/sub/api.Dockerfile"]),
+        (
+            ".",
+            ["a/**/b/**/*.xyzunk"],
+            0,
+            ["a/x/b/f.xyzunk", "a/b/g.xyzunk", "a/x/b/y/h.xyzunk"],
+        ),
+        (".", ["./src/**/*.xyzunk"], 0, ["src/a.xyzunk", "src/d/b.xyzunk"]),
+        (".", ["/src/**/*.xyzunk"], 0, ["src/a.xyzunk", "src/d/b.xyzunk"]),
     ],
 )
 def test_collect_scope_files_applies_include_directories_before_cap(
@@ -106,6 +115,12 @@ def test_collect_scope_files_applies_include_directories_before_cap(
         "other/c.xyzunk",
         "other/Sibling.PY",
         "src/U.PY",
+        "lib/src/d/f.xyzunk",
+        "src/sub/api.Dockerfile",
+        "a/x/b/f.xyzunk",
+        "a/b/g.xyzunk",
+        "a/x/b/y/h.xyzunk",
+        "a/x/c/n.xyzunk",
     ):
         path = tmp_path / relative
         path.parent.mkdir(parents=True, exist_ok=True)

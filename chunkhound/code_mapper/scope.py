@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from re import Pattern
+from re import Pattern, split
 
 from chunkhound.code_mapper.models import HydeConfig
 
@@ -30,15 +30,18 @@ def collect_scope_files(
     try:
         from chunkhound.core.config.indexing_config import IndexingConfig
         from chunkhound.utils.file_patterns import (
+            compile_pattern,
             normalize_include_patterns,
-            should_include_file,
             walk_directory_tree,
         )
         from chunkhound.utils.ignore_engine import build_repo_aware_ignore_engine
 
         if include_patterns is None:
             include_patterns = list(IndexingConfig().include)
-        patterns = normalize_include_patterns(list(include_patterns))
+        cleaned_includes = [
+            pattern.removeprefix("./").removeprefix("/") for pattern in include_patterns
+        ]
+        patterns = normalize_include_patterns(cleaned_includes)
 
         if indexing_excludes is None:
             indexing_excludes = IndexingConfig().get_effective_config_excludes()
@@ -71,28 +74,42 @@ def collect_scope_files(
             max_files=None if anchored else max_files,
         )
 
-        filter_patterns: list[str] = []
+        filters: list[tuple[Pattern[str], Pattern[str]]] = []
         if anchored:
-            for original in include_patterns:
-                pattern = _lower_extension(original)
-                filter_patterns.append(pattern)
-                if "/**/" in pattern:
-                    filter_patterns.append(pattern.replace("/**/", "/"))
+            cache: dict[str, Pattern[str]] = {}
+            for original, cleaned in zip(
+                include_patterns, cleaned_includes, strict=True
+            ):
+                pattern = f"/{cleaned}" if "/" in original else f"/**/{cleaned}"
+                first, *rest = split(r"(?:/\*\*)+/", pattern)
+                variants = [first]
+                for part in rest:
+                    variants = [
+                        prefix + separator + part
+                        for prefix in variants
+                        for separator in ("/**/", "/")
+                    ]
+                filters.extend(
+                    (
+                        compile_pattern(p, cache),
+                        compile_pattern(_lower_extension(p), cache),
+                    )
+                    for p in variants
+                )
 
-        cache: dict[str, Pattern[str]] = {}
         selected: list[Path] = []
         for path in files:
             try:
                 rel = path.relative_to(project_root)
             except ValueError:
                 continue
-            if filter_patterns and not should_include_file(
-                project_root / _lower_extension(rel.as_posix()),
-                project_root,
-                filter_patterns,
-                cache,
-            ):
-                continue
+            if anchored:
+                text = "/" + rel.as_posix()
+                folded = _lower_extension(text)
+                if not any(
+                    raw.match(text) or lower.match(folded) for raw, lower in filters
+                ):
+                    continue
             selected.append(rel)
         if anchored:
             selected.sort()
