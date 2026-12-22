@@ -47,6 +47,7 @@ wrote it.
 
 ## Fixed
 
+- **Root-relative excludes in subtree scans** — `chunkhound map` and parallel index discovery apply exclusions relative to the project or index root, so a rule like `tmp/**` no longer drops `src/tmp/worker.py`.
 - **Daemon responsive during file discovery** — The daemon keeps answering new MCP clients, liveness pings and open sessions while a scan discovers files, so clients no longer time out on the registration ack after a cold start on a large or multi-repo root. Files that realtime indexes or removes during discovery keep their correct index state.
 - **Imported source paths** — Research keeps the project-relative path on imported chunks so they can be filtered and cited even when the database returns only a file ID.
 - **Lower peak memory for multi-hop neighbour lookups** — Code research on large DuckDB indexes uses less peak memory, with unchanged results except that equal-score neighbours now have a fixed order (#127).

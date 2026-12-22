@@ -38,13 +38,17 @@ struct ScanInputs {
     /// include filter as a full scan, which a Python-side listing could not do
     /// without duplicating it (see `walk_directory_tree`'s `max_depth`).
     max_depth: Option<usize>,
+    /// Base for native ignore rules; defaults to the scan root when unset.
+    matcher_root: Option<String>,
 }
 
+/// Scan files under `root`. For a native backend, `matcher_root` optionally
+/// sets the base for ignore rules without changing where the walk starts.
 #[pyfunction]
 // PyO3 maps one Python parameter to one Rust argument, so this boundary function
 // cannot group them into a struct without changing the Python signature.
 #[allow(clippy::too_many_arguments)]
-#[pyo3(signature = (root, extensions, skip_dirs=None, exclude_patterns=None, exact_names=None, include_all=false, sources=None, gitignore_backend=None, workspace_root_only_gitignore=None, max_depth=None))]
+#[pyo3(signature = (root, extensions, skip_dirs=None, exclude_patterns=None, exact_names=None, include_all=false, sources=None, gitignore_backend=None, workspace_root_only_gitignore=None, max_depth=None, matcher_root=None))]
 fn scan_files(
     py: Python<'_>,
     root: String,
@@ -57,15 +61,17 @@ fn scan_files(
     gitignore_backend: Option<String>,
     workspace_root_only_gitignore: Option<bool>,
     max_depth: Option<usize>,
+    matcher_root: Option<String>,
 ) -> PyResult<Vec<String>> {
     let inputs = ScanInputs {
         sources,
         gitignore_backend,
         workspace_root_only_gitignore,
         max_depth,
+        matcher_root,
     };
 
-    py.allow_threads(|| {
+    py.allow_threads(move || {
         scan_files_impl(
             root,
             extensions,
@@ -144,7 +150,7 @@ fn scan_files_impl(
                 .clone()
                 .unwrap_or_else(|| vec!["gitignore".to_string()]);
             Arc::new(IgnoreMatcher::new(
-                Path::new(&root),
+                Path::new(inputs.matcher_root.as_deref().unwrap_or(&root)),
                 &sources,
                 &config_exclude,
                 backend,
@@ -336,6 +342,7 @@ mod tests {
             gitignore_backend: None,
             workspace_root_only_gitignore: None,
             max_depth: None,
+            matcher_root: None,
         }
     }
 
@@ -346,6 +353,7 @@ mod tests {
             gitignore_backend: backend.map(str::to_string),
             workspace_root_only_gitignore: None,
             max_depth: None,
+            matcher_root: None,
         }
     }
 
@@ -727,6 +735,38 @@ mod tests {
                 .into_iter()
                 .collect::<HashSet<String>>(),
             "a native-backend scan must drop gitignored files through the matcher"
+        );
+    }
+
+    #[test]
+    fn native_backend_scan_applies_excludes_relative_to_matcher_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        create_file(&tmp, "outside.py");
+        create_file(&tmp, "src/settings.py");
+        create_file(&tmp, "src/tmp/worker.py");
+        create_file(&tmp, "src/generated/drop.py");
+
+        let results = scan_files_impl(
+            tmp.path().join("src").to_string_lossy().into_owned(),
+            vec!["py".to_string()],
+            None,
+            Some(vec![
+                "tmp/**".to_string(),
+                "/settings.py".to_string(),
+                "src/generated/**".to_string(),
+            ]),
+            None,
+            false,
+            ScanInputs {
+                matcher_root: Some(tmp.path().to_string_lossy().into_owned()),
+                ..inputs(Some("python"))
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            file_names(&results),
+            HashSet::from(["settings.py".to_string(), "worker.py".to_string()])
         );
     }
 

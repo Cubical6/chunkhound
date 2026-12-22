@@ -39,6 +39,24 @@ def test_collect_scope_files_respects_include_and_exclude(tmp_path: Path) -> Non
     assert "scope/src/notes.xyz" not in file_paths
 
 
+def test_collect_scope_files_keeps_excludes_project_relative(tmp_path: Path) -> None:
+    for relative in ("src/settings.py", "src/tmp/worker.py", "src/generated/drop.py"):
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("value = 1\n", encoding="utf-8")
+
+    selected = collect_scope_files(
+        scope_path=tmp_path / "src",
+        project_root=tmp_path,
+        hyde_cfg=HydeConfig.from_env(),
+        include_patterns=["**/*.py"],
+        indexing_excludes=["tmp/**", "/settings.py", "src/generated/**"],
+        ignore_sources=["config"],
+    )
+
+    assert set(selected) == {"src/settings.py", "src/tmp/worker.py"}
+
+
 def test_collect_scope_files_stops_at_max_scope_files(tmp_path: Path) -> None:
     project_root = tmp_path / "workspace"
     scope_path = project_root / "scope"

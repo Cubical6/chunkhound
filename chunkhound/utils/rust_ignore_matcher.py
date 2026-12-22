@@ -44,13 +44,15 @@ class RustIgnoreMatcher:
 
         Kept beside the constructor so the Rust ``scan_files`` signature and this
         Python wrapper cannot drift: every field here is one the native
-        ``scan_files`` accepts.
+        ``scan_files`` accepts. ``matcher_root`` keeps rules relative to this
+        matcher even when the walk starts in a subtree.
         """
         return {
             "sources": list(self.sources),
             "gitignore_backend": self.backend,
             "workspace_root_only_gitignore": self.workspace_root_only_gitignore,
             "exclude_patterns": list(self.config_exclude),
+            "matcher_root": str(self.root),
         }
 
     def matches(self, path: Path, is_dir: bool = False) -> MatchInfo | None:

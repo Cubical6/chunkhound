@@ -355,6 +355,21 @@ async def test_symlink_loop_protection(coordinator, tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_parallel_discovery_keeps_excludes_root_relative(coordinator, tmp_path):
+    root = tmp_path.resolve()
+    included = root / "src/tmp/worker.py"
+    excluded = root / "tmp/worker.py"
+    for path in (included, excluded):
+        path.parent.mkdir(parents=True)
+        path.write_text("value = 1\n", encoding="utf-8")
+    coordinator.config.indexing.min_dirs_for_parallel = 1
+
+    files = await coordinator._discover_files_parallel(root, ["**/*.py"], ["tmp/**"])
+
+    assert files == [included]
+
+
+@pytest.mark.asyncio
 async def test_parallel_discovery_fallback_signal(coordinator, tmp_path):
     """Verify parallel discovery returns None for fallback to sequential."""
     patterns = ["**/*.py"]
