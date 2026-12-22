@@ -47,6 +47,8 @@ wrote it.
 
 ## Fixed
 
+- **`map` includes with a directory** — An include such as `src/**/*.xyz` in `chunkhound map` now also selects files directly in `src/`; files outside `src/` stay out.
+- **Brave results kept when a later page fails** — When a later Brave results page fails, websearch keeps the results of the earlier pages and shows a warning instead of dropping them. A rejected API key still stops the search.
 - **Root-relative excludes in subtree scans** — `chunkhound map` and parallel index discovery apply exclusions relative to the project or index root, so a rule like `tmp/**` no longer drops `src/tmp/worker.py`.
 - **Daemon responsive during file discovery** — The daemon keeps answering new MCP clients, liveness pings and open sessions while a scan discovers files, so clients no longer time out on the registration ack after a cold start on a large or multi-repo root. Files that realtime indexes or removes during discovery keep their correct index state.
 - **Imported source paths** — Research keeps the project-relative path on imported chunks so they can be filtered and cited even when the database returns only a file ID.
