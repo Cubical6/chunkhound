@@ -213,25 +213,18 @@ fn scan_files_impl(
                     None => return WalkState::Continue,
                 };
                 if ft.is_dir() {
-                    // The scan root itself is never skipped by name: the caller
-                    // asked for this directory, so `chunkhound index ~/proj/build`
-                    // (or dist/target/venv) must still find its files. A skip
-                    // list applies to subtrees *below* the root, which is depth
-                    // 1 and deeper; `ignore` yields the root at depth 0. Skipping
-                    // the root reported an empty scan for the whole workspace,
-                    // which the pipeline treats as license to delete every DB
-                    // row for the files it did not see.
+                    // Prune by name or ignore rule only below the scan root.
+                    // The caller explicitly requested that directory; let the
+                    // per-file matcher decide which of its files are admitted.
                     if entry.depth() > 0 {
                         let name = entry.file_name().to_string_lossy();
                         if skip_set.contains(name.as_ref()) {
                             return WalkState::Skip;
                         }
-                    }
-                    // A native matcher treats an ignored directory as hiding
-                    // everything below it, exactly as the Python engine does.
-                    if let Some(m) = matcher.as_ref() {
-                        if m.matches(entry.path(), true) {
-                            return WalkState::Skip;
+                        if let Some(m) = matcher.as_ref() {
+                            if m.matches(entry.path(), true) {
+                                return WalkState::Skip;
+                            }
                         }
                     }
                     return WalkState::Continue;
@@ -768,6 +761,35 @@ mod tests {
             file_names(&results),
             HashSet::from(["settings.py".to_string(), "worker.py".to_string()])
         );
+    }
+
+    #[test]
+    fn explicitly_requested_scan_root_does_not_prune_reincluded_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        create_file(&tmp, "vendor/keep/a.py");
+        create_file(&tmp, "vendor/drop.py");
+
+        let scan = |subtree| {
+            scan_files_impl(
+                tmp.path().join(subtree).to_string_lossy().into_owned(),
+                vec!["py".to_string()],
+                None,
+                Some(vec!["vendor/**".to_string(), "!vendor/keep/**".to_string()]),
+                None,
+                false,
+                ScanInputs {
+                    matcher_root: Some(tmp.path().to_string_lossy().into_owned()),
+                    ..inputs(Some("python"))
+                },
+            )
+            .unwrap()
+        };
+
+        assert_eq!(
+            file_names(&scan("vendor/keep")),
+            HashSet::from(["a.py".to_string()])
+        );
+        assert!(scan("vendor").is_empty());
     }
 
     #[test]
