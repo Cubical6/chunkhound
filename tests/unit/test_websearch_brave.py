@@ -300,6 +300,65 @@ async def test_brave_all_queries_failing_does_not_fall_back(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure,evidence",
+    [
+        (503, "Brave web search failed (HTTP 503)"),
+        (429, "Brave web search rate limit or quota exceeded (HTTP 429)"),
+        ("urlerror", "Brave web search connection failed"),
+        ("json", "Brave web search returned invalid JSON"),
+    ],
+)
+async def test_brave_later_page_failure_preserves_rows_and_warns_once(
+    monkeypatch, no_html_engines, failure, evidence
+):
+    monkeypatch.setenv("CHUNKHOUND_WEBSEARCH_PROVIDER", "brave")
+    monkeypatch.setenv("CHUNKHOUND_WEBSEARCH_BRAVE_API_KEY", "test-key")
+    responses: list[Response | urllib.error.URLError] = [page(0, 1, more=True)]
+    if isinstance(failure, int):
+        responses.extend(
+            urllib.error.HTTPError("", failure, "private detail", Message(), BytesIO())
+            for _ in range(2 if failure == 429 else 1)
+        )
+    elif failure == "urlerror":
+        responses.append(urllib.error.URLError("private detail"))
+    else:
+        responses.append(Response(b"private detail"))
+    urlopen = Mock(side_effect=responses)
+    monkeypatch.setattr(brave.urllib.request, "urlopen", urlopen)
+    failures = Mock()
+
+    rows = await core.search_multi(["query"], 5, failure_callback=failures)
+
+    assert rows == [("Title 0", "https://example.com/0", "Snippet 0")]
+    assert urlopen.call_count == len(responses)
+    failures.assert_called_once()
+    query, error = failures.call_args.args
+    assert query == "query"
+    assert str(error) == evidence
+
+
+@pytest.mark.asyncio
+async def test_brave_later_page_auth_failure_still_aborts(monkeypatch, no_html_engines):
+    monkeypatch.setenv("CHUNKHOUND_WEBSEARCH_PROVIDER", "brave")
+    monkeypatch.setenv("CHUNKHOUND_WEBSEARCH_BRAVE_API_KEY", "test-key")
+    urlopen = Mock(
+        side_effect=[
+            page(0, 1, more=True),
+            urllib.error.HTTPError("", 401, "auth", Message(), BytesIO()),
+        ]
+    )
+    monkeypatch.setattr(brave.urllib.request, "urlopen", urlopen)
+    failures = Mock()
+
+    with pytest.raises(brave.WebSearchConfigError, match="authentication failed"):
+        await core.search_multi(["query"], 5, failure_callback=failures)
+
+    assert urlopen.call_count == 2
+    failures.assert_not_called()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("status", [None, 401, 403])
 async def test_brave_credentials_fail_immediately(
     monkeypatch, no_html_engines, status

@@ -99,9 +99,6 @@ def _brave_plain_text(value: object) -> str:
     return html.unescape(re.sub(r"</?[a-zA-Z][^<>]*>", "", value))
 
 
-# Brave API: https://api-dashboard.search.brave.com/app/documentation/web-search/get-started
-# Reference: https://api-dashboard.search.brave.com/api-reference/web/search/get
-# Rate limits: https://api-dashboard.search.brave.com/documentation/guides/rate-limiting
 def search_brave(
     query: str,
     limit: int = 30,
@@ -109,7 +106,26 @@ def search_brave(
     *,
     cancel_event: threading.Event | None = None,
 ) -> list[tuple[str, str, str]]:
-    """Return Brave web results; at most ten pages of up to twenty rows."""
+    """Return Brave web results; raise if a page fails."""
+    rows, error = _search_brave(
+        query, limit, progress_callback, cancel_event=cancel_event
+    )
+    if error is not None:
+        raise error from None
+    return rows
+
+
+# Brave API: https://api-dashboard.search.brave.com/app/documentation/web-search/get-started
+# Reference: https://api-dashboard.search.brave.com/api-reference/web/search/get
+# Rate limits: https://api-dashboard.search.brave.com/documentation/guides/rate-limiting
+def _search_brave(
+    query: str,
+    limit: int,
+    progress_callback: Callable[[str], None] | None,
+    *,
+    cancel_event: threading.Event | None,
+) -> tuple[list[tuple[str, str, str]], WebSearchError | urllib.error.URLError | None]:
+    """Keep earlier rows and a safe failure, but always raise credential errors."""
     key = os.environ.get("CHUNKHOUND_WEBSEARCH_BRAVE_API_KEY", "").strip()
     if not key:
         raise WebSearchConfigError(
@@ -121,10 +137,11 @@ def search_brave(
             "characters without whitespace"
         )
     if limit <= 0:
-        return []
+        return [], None
     # Offset counts pages, not rows: keep count fixed even on the last page.
     count = min(limit, 20)
     results: list[tuple[str, str, str]] = []
+    error: WebSearchError | urllib.error.URLError | None = None
     for offset in range(10):
         if cancel_event is not None and cancel_event.is_set():
             break
@@ -164,14 +181,16 @@ def search_brave(
                     "CHUNKHOUND_WEBSEARCH_BRAVE_API_KEY"
                 ) from None
             if exc.code == 429:
-                raise _BraveRateLimitError(
+                error = _BraveRateLimitError(
                     "Brave web search rate limit or quota exceeded (HTTP 429)"
-                ) from None
-            if exc.code == 422:
-                message = "Brave web search rejected the request (HTTP 422)"
+                )
+            elif exc.code == 422:
+                error = WebSearchError(
+                    "Brave web search rejected the request (HTTP 422)"
+                )
             else:
-                message = f"Brave web search failed (HTTP {exc.code})"
-            raise WebSearchError(message) from None
+                error = WebSearchError(f"Brave web search failed (HTTP {exc.code})")
+            break
         except urllib.error.URLError as exc:
             # Keep cancellation recognizable without forwarding provider details.
             if cancel_event is not None and cancel_event.is_set():
@@ -181,24 +200,30 @@ def search_brave(
                 if exc.reason == "cancelled"
                 else "Brave web search connection failed"
             )
-            raise urllib.error.URLError(reason) from None
+            error = urllib.error.URLError(reason)
+            break
         except (TimeoutError, ConnectionResetError, http.client.IncompleteRead):
-            raise WebSearchError("Brave web search connection failed") from None
+            error = WebSearchError("Brave web search connection failed")
+            break
         except ValueError:
-            raise WebSearchError(
+            error = WebSearchError(
                 "Brave web search response exceeds maximum page size"
-            ) from None
+            )
+            break
         try:
             payload = json.loads(body)
         except ValueError:
-            raise WebSearchError("Brave web search returned invalid JSON") from None
+            error = WebSearchError("Brave web search returned invalid JSON")
+            break
         try:
             rows = payload.get("web", {}).get("results", [])
             more = payload.get("query", {}).get("more_results_available", False)
         except AttributeError:
-            raise WebSearchError("Brave web search returned invalid results") from None
+            error = WebSearchError("Brave web search returned invalid results")
+            break
         if not isinstance(rows, list):
-            raise WebSearchError("Brave web search returned invalid results")
+            error = WebSearchError("Brave web search returned invalid results")
+            break
         for row in rows:
             if not isinstance(row, dict) or not isinstance(row.get("url"), str):
                 continue
@@ -218,7 +243,7 @@ def search_brave(
             )
         if len(results) >= limit or not rows or not more:
             break
-    return results[:limit]
+    return results[:limit], error
 
 
 class BraveBackend:
@@ -237,18 +262,19 @@ class BraveBackend:
     ) -> EngineResponse:
         if cancel_event is not None and cancel_event.is_set():
             return EngineResponse((), Verdict.TRANSIENT, 0, "cancelled")
-        try:
-            rows = tuple(
-                search_brave(query, limit, progress_callback, cancel_event=cancel_event)
-            )
-        except WebSearchConfigError:
-            raise
-        except WebSearchError as exc:
-            if cancel_event is not None and cancel_event.is_set():
-                return EngineResponse((), Verdict.TRANSIENT, 0, "cancelled")
-            if isinstance(exc, _BraveRateLimitError):
-                return EngineResponse((), Verdict.REFUSED, 429, str(exc))
-            return EngineResponse((), Verdict.TRANSIENT, 0, str(exc))
+        results, error = _search_brave(
+            query, limit, progress_callback, cancel_event=cancel_event
+        )
+        rows = tuple(results)
+        if isinstance(error, urllib.error.URLError) and not rows:
+            # The orchestrator handles transport errors before any rows arrive.
+            raise error from None
         if cancel_event is not None and cancel_event.is_set():
             return EngineResponse(rows, Verdict.TRANSIENT, 0, "cancelled")
+        if isinstance(error, _BraveRateLimitError):
+            return EngineResponse(rows, Verdict.REFUSED, 429, str(error))
+        if isinstance(error, urllib.error.URLError):
+            return EngineResponse(rows, Verdict.TRANSIENT, 0, str(error.reason))
+        if error is not None:
+            return EngineResponse(rows, Verdict.TRANSIENT, 0, str(error))
         return EngineResponse(rows, Verdict.SERVED if rows else Verdict.EMPTY, 200)
