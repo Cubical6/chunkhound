@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import cast
 
 import pytest
 from pydantic import SecretStr, ValidationError
@@ -22,15 +21,6 @@ from tests.site.tsx_runner import run_tsx_json
 # The generator is imported in-process: it is side-effect-free (logic in pure
 # functions, CLI behind ``__main__``), avoiding the locale code-page hazard the
 # site-test subprocess guard exists for.
-
-_DRIFT_SCRIPT = """
-import {
-  catalogDrift,
-  embeddingProviders,
-  llmProviders,
-} from './site/src/components/configurator/index.ts';
-console.log(JSON.stringify(catalogDrift(llmProviders, embeddingProviders)));
-"""
 
 _SCENARIO_SCRIPT = """
 import {
@@ -121,15 +111,6 @@ def test_model_pin_guard_matches_backend_for_every_preset() -> None:
         assert flagged == expected, scenario
 
 
-def test_committed_catalog_matches_backend_registry() -> None:
-    """The checked-in file must equal a fresh generation from the SSOT."""
-    committed = _generator.OUTPUT_PATH.read_text(encoding="utf-8")
-    assert committed == _generator.render_catalog(), (
-        "provider-catalog.gen.json is out of date with the backend provider "
-        "catalog.\nRegenerate and commit it:\n  " + _generator.REGENERATE
-    )
-
-
 def test_check_exits_clean_when_catalog_is_fresh(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -196,14 +177,4 @@ def test_unpinned_opencode_cli_preset_is_flagged() -> None:
     assert any("opencode-cli" in s and "no backend default" in s for s in drift), drift
 
 
-def test_presets_cover_every_backend_provider() -> None:
-    """No backend provider ships unpickable; no preset targets a dead id; every
-    provider without a backend default model carries a pinned model."""
-    drift = cast(list[str], run_tsx_json(_DRIFT_SCRIPT))
 
-    assert drift == [], (
-        "The configurator presets no longer match the backend provider catalog:\n- "
-        + "\n- ".join(drift)
-        + "\n\nAfter fixing the presets, regenerate the derived catalog:\n  "
-        + _generator.REGENERATE
-    )

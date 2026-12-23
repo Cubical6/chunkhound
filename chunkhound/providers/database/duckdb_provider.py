@@ -356,12 +356,6 @@ class DuckDBProvider(SerialDatabaseProvider):
         return self._connection_manager.db_path
 
     @property
-    def supports_rust_pipeline(self) -> bool:
-        """The Rust pipeline (chunkhound_native.IndexingPipeline) implements
-        a DuckDB backend."""
-        return True
-
-    @property
     def supports_embedding_sql_queries(self) -> bool:
         """DuckDB supports targeted joins over chunks, files, and embeddings."""
         return True
@@ -2219,17 +2213,9 @@ class DuckDBProvider(SerialDatabaseProvider):
             "get_existing_vector_indexes", table_name
         )
 
-    def drop_all_hnsw_indexes(self) -> None:
-        """Save and drop live HNSW indexes before bulk indexing."""
-        self._execute_in_db_thread_sync("drop_all_hnsw_indexes")
-
     def ensure_all_hnsw_indexes(self) -> None:
         """Restore pending HNSW descriptors and index populated, unindexed tables."""
         self._execute_in_db_thread_sync("ensure_all_hnsw_indexes")
-
-    async def drop_all_hnsw_indexes_async(self) -> None:
-        """Drop indexes on the serial DB executor without the sync timeout."""
-        await self._execute_in_db_thread("drop_all_hnsw_indexes")
 
     async def ensure_all_hnsw_indexes_async(self) -> None:
         """Rebuild indexes on the serial DB executor without the sync timeout."""
@@ -2269,18 +2255,6 @@ class DuckDBProvider(SerialDatabaseProvider):
     def _executor_hnsw_index_exists(self, conn: Any, table_name: str) -> bool:
         """Check for any live HNSW index without reading a metric."""
         return bool(hnsw_index_names(conn, table_name))
-
-    def _executor_drop_all_hnsw_indexes(self, conn: Any, state: dict[str, Any]) -> None:
-        """Journal exact descriptors and drop indexes in the same transaction."""
-        if state.get("transaction_active", False):
-            raise DuckDBTransactionConflictError(
-                "Cannot drop HNSW indexes in a transaction"
-            )
-        indexes = self._executor_get_existing_vector_indexes(conn, state)
-        dropped = self._executor_drop_hnsw_indexes_durably(conn, state, indexes)
-        if dropped:
-            conn.execute("CHECKPOINT")
-            logger.info(f"Dropped {len(dropped)} HNSW index(es) before bulk indexing")
 
     def _executor_drop_hnsw_indexes_durably(
         self, conn: Any, state: dict[str, Any], indexes: list[dict[str, Any]]

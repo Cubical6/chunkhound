@@ -120,6 +120,25 @@ Every line the fork changes in an upstream file can conflict at a later sync.
   changes go in `CHANGELOG.fork.md` (below).
 - Never edit version strings.
 
+## Commands the fork keeps
+
+Upstream is retiring AutoDoc in stages and removed `chunkhound autodoc` in
+7.0.0. The fork keeps `chunkhound map` and `chunkhound autodoc`. Most of an
+upstream removal merges without a conflict, so check after every sync that
+these still exist, and restore them from the fork's `main` when they do not:
+
+- `chunkhound/autodoc/`, `chunkhound/code_mapper/` and
+  `chunkhound/api/cli/commands/autodoc*.py`, `code_mapper*.py`;
+- `autodoc_parser.py` and `code_mapper_parser.py` in
+  `chunkhound/api/cli/parsers/`, with their registration in `__init__.py`;
+- the dispatch of both commands in `chunkhound/api/cli/main.py`;
+- both names in `scripts/generate_cli_reference_docs.py` and
+  `site/src/content-src/cli-reference.template.md`;
+- `tests/autodoc/` and `tests/code_mapper/`.
+
+`git diff --name-status --diff-filter=D origin/main` lists every file the sync
+deletes. Run `chunkhound map --help` and `chunkhound autodoc --help` as well.
+
 ## Fork changelog
 
 `CHANGELOG.fork.md` lists what the fork changes on top of upstream. The release

@@ -23,7 +23,6 @@ def _run_cli(project: Path, db_dir: Path, *args: str) -> subprocess.CompletedPro
         cwd=project,
         env={
             **{k: v for k, v in os.environ.items() if not k.startswith("CHUNKHOUND_")},
-            "CHUNKHOUND_USE_RUST": "1",
             "CHUNKHOUND_NO_RICH": "1",
         },
         capture_output=True,

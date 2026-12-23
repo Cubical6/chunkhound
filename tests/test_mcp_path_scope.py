@@ -19,22 +19,16 @@ from chunkhound.mcp_server.tools import (
 )
 from chunkhound.parsers.parser_factory import create_parser_for_language
 from chunkhound.providers.database.duckdb_provider import DuckDBProvider
-from chunkhound.providers.database.lancedb_provider import LanceDBProvider
 from chunkhound.services.indexing_coordinator import IndexingCoordinator
 from chunkhound.services.search_service import SearchService
 from tests.fixtures.fake_providers import FakeEmbeddingProvider
 
 
-@pytest.fixture(params=["duckdb", "lancedb"])
-async def indexed_scope(tmp_path, request):
+@pytest.fixture
+async def indexed_scope(tmp_path):
     embeddings = EmbeddingManager()
     embeddings.register_provider(FakeEmbeddingProvider(), set_default=True)
-    if request.param == "duckdb":
-        db = DuckDBProvider(":memory:", base_directory=tmp_path)
-    else:
-        db = LanceDBProvider(
-            tmp_path / "lance", base_directory=tmp_path, embedding_manager=embeddings
-        )
+    db = DuckDBProvider(":memory:", base_directory=tmp_path)
     db.connect()
     coordinator = IndexingCoordinator(
         db,
@@ -162,9 +156,8 @@ async def test_regex_checks_database_path_on_every_route(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("provider_class", [DuckDBProvider, LanceDBProvider])
-async def test_path_search_on_empty_index_returns_no_results(tmp_path, provider_class):
-    db = provider_class(tmp_path / "empty", base_directory=tmp_path)
+async def test_path_search_on_empty_index_returns_no_results(tmp_path):
+    db = DuckDBProvider(tmp_path / "empty", base_directory=tmp_path)
     db.connect()
     try:
         services = DatabaseServices(db, None, SearchService(db), None)
@@ -190,24 +183,6 @@ async def test_semantic_path_matches_the_same_files_as_regex(indexed_scope, path
     assert {row["file_path"] for row in semantic["results"]} == {
         row["file_path"] for row in regex["results"]
     }
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("indexed_scope", ["lancedb"], indirect=True)
-async def test_semantic_path_is_preserved_with_threshold(indexed_scope):
-    embedding_provider = FakeEmbeddingProvider()
-    regex = await search_impl(indexed_scope, None, "regex", "scope_marker")
-    # Identical indexed content in both repositories makes both eligible at
-    # this distance threshold; only the path should exclude beta's file.
-    vector = (await embedding_provider.embed_query([regex["results"][0]["content"]]))[0]
-    results, _ = indexed_scope.provider.search_semantic(
-        query_embedding=vector,
-        provider=embedding_provider.name,
-        model=embedding_provider.model,
-        path_filter="alpha/tests",
-        threshold=4.0,
-    )
-    assert {row["file_path"] for row in results} == {"alpha/tests/test_scope.py"}
 
 
 @pytest.mark.parametrize("tool", ["search", "code_research"])

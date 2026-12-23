@@ -91,7 +91,7 @@ async def mapping(tmp_path, monkeypatch):
         lambda self, config: utility if config["model"] == "utility" else synthesis,
     )
     manager = LLMManager({"model": "utility"}, {"model": "synthesis"})
-    db = DuckDBProvider(":memory:", base_directory=repo)
+    db = DuckDBProvider(tmp_path / "dev_topic_cache.duckdb", base_directory=repo)
     db.connect()
     coordinator = IndexingCoordinator(
         db,
