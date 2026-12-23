@@ -297,6 +297,25 @@ jobs:
         if: steps.tests.outcome == 'failure'
         run: uv run python scripts/check_flaky_annotations.py test-results.xml
 
+  # Fork addition: provide a fixed required check for the path-gated matrix.
+  tests-macos-gate:
+    needs: [changes, tests-macos]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          MACOS: ${{ needs.changes.outputs.macos }}
+          TESTS_RESULT: ${{ needs.tests-macos.result }}
+        run: |
+          if [[ "$TESTS_RESULT" == "success" ]] ||
+             [[ "$TESTS_RESULT" == "skipped" && "$CHANGES_RESULT" == "success" && "$MACOS" == "false" ]]; then
+            exit 0
+          fi
+          echo "::error::changes=$CHANGES_RESULT macos=$MACOS tests-macos=$TESTS_RESULT"
+          exit 1
+
   site-tests:
     needs: site-build
     strategy:
