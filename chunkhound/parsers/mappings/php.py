@@ -52,6 +52,13 @@ from chunkhound.parsers.mappings.base import MAX_CONSTANT_VALUE_LENGTH, BaseMapp
 from chunkhound.parsers.mappings.php_psr4 import resolve_class_use
 from chunkhound.parsers.universal_engine import TOP_LEVEL_STATEMENT, UniversalConcept
 
+_CALL_EXPRESSIONS = {
+    "function_call_expression",
+    "scoped_call_expression",
+    "member_call_expression",
+    "nullsafe_member_call_expression",
+}
+
 
 class PHPMapping(BaseMapping):
     """PHP-specific tree-sitter mapping implementation.
@@ -225,6 +232,30 @@ class PHPMapping(BaseMapping):
             return """
             (namespace_use_declaration) @definition
 
+            (program
+                (expression_statement
+                    [
+                        (require_expression)
+                        (require_once_expression)
+                        (include_expression)
+                        (include_once_expression)
+                    ]
+                ) @definition
+            )
+
+            (namespace_definition
+                body: (_
+                    (expression_statement
+                        [
+                            (require_expression)
+                            (require_once_expression)
+                            (include_expression)
+                            (include_once_expression)
+                        ]
+                    ) @definition
+                )
+            )
+
             (namespace_definition
                 name: (namespace_name) @namespace_name
                 !body
@@ -303,6 +334,8 @@ class PHPMapping(BaseMapping):
         elif concept == UniversalConcept.BLOCK:
             if "block" in captures:
                 node = captures["block"]
+                if "namespace_statement" in captures:
+                    return self._statement_name(node, source)
                 line = node.start_point[0] + 1
                 return f"block_line_{line}"
             return "unnamed_block"
@@ -334,6 +367,8 @@ class PHPMapping(BaseMapping):
                     return f"namespace_line_{line}"
                 if node.type == "namespace_use_declaration":
                     return f"use_line_{line}"
+                if node.type == "expression_statement":
+                    return f"include_line_{line}"
             return "unnamed_import"
 
         # For STRUCTURE or any unknown concept
@@ -412,7 +447,17 @@ class PHPMapping(BaseMapping):
             # Only program-level returns have their own DEFINITION capture.
             return node.parent is not None and node.parent.type != "program"
         if node.type == "expression_statement":
+            # Skip a bare variable printed by a template, e.g. <?= $title ?>.
+            if re.match(r"^[$][a-zA-Z0-9_]+[ ;]*$", self.get_node_text(node, source)):
+                return False
             for child in node.named_children:
+                if child.type in {
+                    "require_expression",
+                    "require_once_expression",
+                    "include_expression",
+                    "include_once_expression",
+                }:
+                    return False
                 if child.type == "function_call_expression":
                     function = child.child_by_field_name("function")
                     if (
@@ -452,6 +497,7 @@ class PHPMapping(BaseMapping):
 
         if "namespace_statement" in captures:
             metadata[TOP_LEVEL_STATEMENT] = True
+            metadata.setdefault("node_type", captures["block"].type)
 
         if concept == UniversalConcept.DEFINITION:
             def_node = captures.get("definition")
@@ -552,12 +598,58 @@ class PHPMapping(BaseMapping):
                     metadata["import_type"] = "namespace"
                     if "chunk_end" in captures:
                         metadata["prevent_merge_across_concepts"] = True
+                elif import_node.type == "expression_statement":
+                    metadata["import_type"] = "include"
+                    metadata["prevent_merge_across_concepts"] = True
 
                 if "namespace_name" in captures:
                     ns_node = captures["namespace_name"]
                     metadata["namespace"] = self.get_node_text(ns_node, source).strip()
 
         return metadata
+
+    def _statement_name(self, statement: TSNode, source: str) -> str:
+        """Name a top-level statement.
+
+        ``callee`` or ``callee("first string argument")`` for a call, the target
+        for an assignment, and ``statement_line_N`` for anything else. A chain
+        such as ``Route::get('/users', ...)->name(...)`` is named by its first call.
+        """
+        fallback = f"statement_line_{statement.start_point[0] + 1}"
+        if statement.type != "expression_statement":
+            return fallback
+
+        expression = statement.named_child(0)
+        if expression is None:
+            return fallback
+        if expression.type == "assignment_expression":
+            target = expression.child_by_field_name("left")
+            if target is None:
+                return fallback
+            return self.get_node_text(target, source).strip()
+
+        call = expression
+        while (receiver := call.child_by_field_name("object")) is not None:
+            if receiver.type not in _CALL_EXPRESSIONS:
+                break
+            call = receiver
+        arguments = call.child_by_field_name("arguments")
+        if call.type not in _CALL_EXPRESSIONS or arguments is None:
+            return fallback
+
+        callee_length = arguments.start_byte - call.start_byte
+        call_text = self.get_node_text(call, source).encode("utf-8")
+        callee = " ".join(call_text[:callee_length].decode("utf-8").split())
+        if callee.startswith("("):
+            # An immediately invoked closure has no name
+            return fallback
+
+        first = arguments.named_child(0)
+        literal = first.named_child(0) if first is not None else None
+        if literal is not None and literal.type in {"string", "encapsed_string"}:
+            text = self.get_node_text(literal, source).strip()[1:-1]
+            return f'{callee}("{text}")'
+        return callee
 
     # PHP-specific helper methods for detailed metadata extraction
 
@@ -861,7 +953,8 @@ class PHPMapping(BaseMapping):
     ) -> list[Path]:
         """Resolve import path for PHP.
 
-        Resolve local PSR-4 class imports and relative require/include statements.
+        Resolve local PSR-4 class imports and require/include statements with a
+        constant path, optionally prefixed with ``__DIR__``.
 
         Args:
             import_text: The import statement text
@@ -874,16 +967,24 @@ class PHPMapping(BaseMapping):
         if import_text.lstrip()[:3].lower() == "use":
             return resolve_class_use(import_text, base_dir, source_file)
 
-        match = re.search(
-            r'(?:require|include)(?:_once)?\s*\(\s*[\'"](.+?)[\'"]\s*\)', import_text
+        match = re.match(
+            r"""\s*(?:require|include)(?:_once)?\b[\s(]*"""
+            r"""(?:(__DIR__|dirname\s*\(\s*__FILE__\s*\))\s*\.\s*)?"""
+            r"""(['"])(?P<path>[^'"$]+)\2[\s);]*$""",
+            import_text,
         )
         if not match:
             return []
 
-        path = match.group(1)
-        if path.startswith("./") or path.startswith("../"):
-            resolved = (source_file.parent / path).resolve()
-            if resolved.exists():
+        path = match.group("path")
+        if match.group(1) or path.startswith(("./", "../")):
+            candidates = [source_file.parent / path.lstrip("/")]
+        else:
+            candidates = [source_file.parent / path, base_dir / path]
+
+        for candidate in candidates:
+            resolved = candidate.resolve()
+            if resolved.is_file():
                 return [resolved]
 
         return []

@@ -48,6 +48,7 @@ wrote it.
 
 ## Fixed
 
+- **PHP statement names and includes** — File-level PHP statements are named after their call or assignment, such as `Route::get("/users")`, instead of a line number. `require` and `include` statements are imports, and research follows their paths, also with `__DIR__` and from the project root. A bare `<?= $title ?>` in a template is no longer a chunk. Re-index to refresh stored chunks.
 - **`map` includes with a directory** — An include such as `src/**/*.xyz` in `chunkhound map` now also selects files directly in `src/`; files outside `src/` stay out. Includes that start with `./` or `/`, or with the full path of the project, now select files relative to the project root instead of nothing, and each `/**/` in an include with several of them may match zero directories. In an include with a directory, `*` now stays within one directory level: `src/*.xyz` selects only files directly in `src/`, no longer those in its subdirectories; use `src/**/*.xyz` for both.
 - **Brave results kept when a later page fails** — When a later Brave results page fails, websearch keeps the results of the earlier pages and shows a warning instead of dropping them. A rejected API key still stops the search.
 - **Root-relative excludes in subtree scans** — `chunkhound map` and parallel index discovery apply exclusions relative to the project or index root, so a rule like `tmp/**` no longer drops `src/tmp/worker.py`.
