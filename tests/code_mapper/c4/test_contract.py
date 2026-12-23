@@ -160,9 +160,8 @@ def load_quietly(contract: Contract, directory: Path) -> LoadedModel:
 
 
 @pytest.fixture
-def contract_answers(scripted, monkeypatch):
+def contract_answers(scripted):
     """Every internal relation gets its own title, so projections need labels."""
-    monkeypatch.setenv("CHUNKHOUND_USE_RUST", "0")
     scripted.answers.update(
         {
             "classify": classify_answer,

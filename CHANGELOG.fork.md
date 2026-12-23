@@ -41,6 +41,7 @@ wrote it.
 
 ## Changed
 
+- **`chunkhound autodoc` and `chunkhound map` stay available** — Upstream removed the `autodoc` command in 7.0.0 and is retiring AutoDoc; the fork keeps both commands, including the automatic `map` run that `autodoc` offers.
 - **Python 3.14 required** — The fork's wheels need Python 3.14, as upstream does since 6.3.0; Python 3.13 and older are not supported. Reinstall an existing `uv tool` installation with `--python 3.14`.
 - **C4 decision and lock responsibilities** — A step-scoped decision runner now owns shared cache/provider/retry dependencies separately from each question's inputs. Lock snapshots, identity transitions and raw-document serialization are assembled separately, preserving replay, partial-merge recovery and manual override provenance without changing model or lock formats.
 - **Astro 7 / Vite 8 documentation sites** — Upgraded both the AutoDoc template and project website to Astro 7.4.2, with Vite 8 supplied by Astro. Building either site now requires Node.js 22.23.4 or newer and npm 9.6.5 or newer; CI uses Node.js 24. Existing generated sites can refresh their template with `chunkhound autodoc --assets-only --out-dir docs-site/`, followed by `npm install` and `npm run build` in that directory. Markdown/GFM, syntax highlighting and the existing Mermaid major versions are retained.
@@ -75,3 +76,7 @@ wrote it.
 - **C4 template exclusion** — A Dockerfile beside a package with a placeholder name no longer promotes that template directory to a runtime container.
 - **C4 scoped replay** — Fresh reference-resolution outcomes now invalidate transition replay when imports change between project files and external packages, including dirty target creation or removal outside the selected scope. Genuinely unchanged results still replay with identical JSON and no model calls.
 - **C4 documented term provenance** — Documented element terms and relation endpoints must occur literally, as whole words, within their own verified citation span, with whitespace tolerance but no case folding or inferred names: `Go` no longer matches inside "Google". Cached documentation is revalidated before reuse, trial output or fallback, so earlier unsupported names cannot reappear through successful-transition replay; valid literal elements remain reusable without model calls. The stricter rule changes the step version, so the next run asks the documentation step again.
+
+## Removed
+
+- **LanceDB backend** — As in upstream 7.0.0, DuckDB is the only database. A configuration with `provider: "lancedb"` stops with an error; set `duckdb` and run `chunkhound index` again, because an existing LanceDB index is not converted.

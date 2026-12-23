@@ -24,9 +24,10 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// Inputs for `scan_files` beyond the walk's own include/skip lists: what the
-/// native `IgnoreMatcher` needs, plus the walk's depth limit. Grouped so
-/// `scan_files_impl` stays within clippy's argument limit without an `allow`.
+/// Inputs for `scan_files_with_errors` beyond the walk's own include/skip
+/// lists: what the native `IgnoreMatcher` needs, plus the walk's depth limit.
+/// Grouped so `scan_files_impl_counted` stays within clippy's argument limit
+/// without an `allow`.
 struct ScanInputs {
     sources: Option<Vec<String>>,
     gitignore_backend: Option<String>,
@@ -42,14 +43,25 @@ struct ScanInputs {
     matcher_root: Option<String>,
 }
 
-/// Scan files under `root`. For a native backend, `matcher_root` optionally
-/// sets the base for ignore rules without changing where the walk starts.
+/// Parallel file discovery: returns the matching paths plus the native
+/// walk's error count.
+///
+/// The batch-index discovery uses this so a run that tolerated an
+/// unreadable subtree (the documented scanner behaviour) can still refuse to
+/// treat its DB rows as orphans: an errored walk is `(files, errors>0)`, and
+/// the coordinator then disables orphan removal for that run. Errors with
+/// zero files still raise `ScanError::Incomplete` from the counted impl, so
+/// that case fails closed as before.
+///
+/// For a native backend, `matcher_root` optionally sets the base for ignore
+/// rules without changing where the walk starts.
+// PyO3 maps one Python parameter to one Rust argument, so this boundary
+// function cannot group them into a struct without changing the Python
+// signature.
 #[pyfunction]
-// PyO3 maps one Python parameter to one Rust argument, so this boundary function
-// cannot group them into a struct without changing the Python signature.
 #[allow(clippy::too_many_arguments)]
 #[pyo3(signature = (root, extensions, skip_dirs=None, exclude_patterns=None, exact_names=None, include_all=false, sources=None, gitignore_backend=None, workspace_root_only_gitignore=None, max_depth=None, matcher_root=None))]
-fn scan_files(
+fn scan_files_with_errors(
     py: Python<'_>,
     root: String,
     extensions: Vec<String>,
@@ -62,7 +74,7 @@ fn scan_files(
     workspace_root_only_gitignore: Option<bool>,
     max_depth: Option<usize>,
     matcher_root: Option<String>,
-) -> PyResult<Vec<String>> {
+) -> PyResult<(Vec<String>, u64)> {
     let inputs = ScanInputs {
         sources,
         gitignore_backend,
@@ -72,7 +84,7 @@ fn scan_files(
     };
 
     py.allow_threads(move || {
-        scan_files_impl(
+        scan_files_impl_counted(
             root,
             extensions,
             skip_dirs,
@@ -88,7 +100,9 @@ fn scan_files(
 /// Core file-discovery logic, decoupled from the PyO3/GIL boundary so it can be
 /// unit-tested directly -- this crate's `extension-module` PyO3 feature means a
 /// standalone `cargo test` binary can't construct a real `Python<'_>` token.
-fn scan_files_impl(
+///
+/// Returns `(files, walk_error_count)`.
+fn scan_files_impl_counted(
     root: String,
     extensions: Vec<String>,
     skip_dirs: Option<Vec<String>>,
@@ -96,7 +110,7 @@ fn scan_files_impl(
     exact_names: Option<Vec<String>>,
     include_all: bool,
     inputs: ScanInputs,
-) -> Result<Vec<String>, ScanError> {
+) -> Result<(Vec<String>, u64), ScanError> {
     match std::fs::metadata(&root) {
         Ok(m) if m.is_dir() => {}
         Ok(_) => {
@@ -297,7 +311,7 @@ fn scan_files_impl(
         });
     }
 
-    Ok(results)
+    Ok((results, n_errors as u64))
 }
 
 #[cfg(test)]
@@ -339,7 +353,7 @@ mod tests {
         }
     }
 
-    /// A native matcher backend, so `scan_files` filters through `IgnoreMatcher`.
+    /// A native matcher backend, so the scanner filters through `IgnoreMatcher`.
     fn inputs(backend: Option<&str>) -> ScanInputs {
         ScanInputs {
             sources: Some(vec!["gitignore".to_string()]),
@@ -357,7 +371,7 @@ mod tests {
         create_file(&tmp, "unknown.xyz");
         create_file(&tmp, "README");
 
-        let results = scan_files_impl(
+        let (results, _) = scan_files_impl_counted(
             tmp.path().to_string_lossy().into_owned(),
             vec!["py".to_string()],
             None,
@@ -386,7 +400,7 @@ mod tests {
         fs::create_dir(&heavy_dir).unwrap();
         fs::write(heavy_dir.join("inside.js"), b"contents").unwrap();
 
-        let results = scan_files_impl(
+        let (results, _) = scan_files_impl_counted(
             tmp.path().to_string_lossy().into_owned(),
             vec![],
             Some(vec!["node_modules".to_string()]),
@@ -432,7 +446,7 @@ mod tests {
             .collect();
 
         for inputs in [no_inputs(), inputs(Some("python")), inputs(Some("libgit2"))] {
-            let results = scan_files_impl(
+            let (results, _) = scan_files_impl_counted(
                 root.to_string_lossy().into_owned(),
                 vec!["py".to_string()],
                 skip_dirs.clone(),
@@ -467,7 +481,7 @@ mod tests {
             max_depth: Some(1),
             ..no_inputs()
         };
-        let results = scan_files_impl(
+        let (results, _) = scan_files_impl_counted(
             tmp.path().to_string_lossy().into_owned(),
             vec!["py".to_string()],
             None,
@@ -488,7 +502,7 @@ mod tests {
 
         // The same scan without the cap still finds every file, so the cap is a
         // scope limit and not a filter change.
-        let full = scan_files_impl(
+        let (full, _) = scan_files_impl_counted(
             tmp.path().to_string_lossy().into_owned(),
             vec!["py".to_string()],
             None,
@@ -513,7 +527,7 @@ mod tests {
         create_file(&tmp, "keep.dat");
         create_file(&tmp, "excluded.dat");
 
-        let results = scan_files_impl(
+        let (results, _) = scan_files_impl_counted(
             tmp.path().to_string_lossy().into_owned(),
             vec![],
             None,
@@ -539,7 +553,7 @@ mod tests {
         create_file(&tmp, "known.py");
         create_file(&tmp, "unknown.xyz");
 
-        let results = scan_files_impl(
+        let (results, _) = scan_files_impl_counted(
             tmp.path().to_string_lossy().into_owned(),
             vec!["py".to_string()],
             None,
@@ -577,7 +591,7 @@ mod tests {
             return;
         }
 
-        let result = scan_files_impl(
+        let result = scan_files_impl_counted(
             tmp.path().to_string_lossy().into_owned(),
             vec!["py".to_string()],
             None,
@@ -620,7 +634,7 @@ mod tests {
             return;
         }
 
-        let result = scan_files_impl(
+        let result = scan_files_impl_counted(
             tmp.path().to_string_lossy().into_owned(),
             vec!["py".to_string()],
             None,
@@ -632,7 +646,7 @@ mod tests {
 
         fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o755)).unwrap();
 
-        let files = result.expect(
+        let (files, _) = result.expect(
             "a scan that errors on part of the tree but still finds files elsewhere \
              must still succeed with the partial list, matching the project's existing \
              tolerance for inaccessible subtrees",
@@ -645,9 +659,51 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn counted_scan_reports_walk_errors_alongside_partial_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        create_file(&tmp, "visible.py");
+        let locked_dir = tmp.path().join("locked");
+        fs::create_dir(&locked_dir).unwrap();
+        fs::write(locked_dir.join("secret.py"), b"contents").unwrap();
+        fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o000)).unwrap();
+
+        if fs::read_dir(&locked_dir).is_ok() {
+            fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+
+        let (files, walk_errors) = scan_files_impl_counted(
+            tmp.path().to_string_lossy().into_owned(),
+            vec!["py".to_string()],
+            None,
+            None,
+            None,
+            false,
+            no_inputs(),
+        )
+        .expect("a partial scan that still finds files must succeed");
+
+        fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(
+            file_names(&files),
+            ["visible.py".to_string()]
+                .into_iter()
+                .collect::<HashSet<String>>()
+        );
+        assert!(
+            walk_errors > 0,
+            "the tolerated permission error must be reported in the count, got {walk_errors}"
+        );
+    }
+
     #[test]
     fn nonexistent_root_fails_closed_with_root_unreadable() {
-        let result = scan_files_impl(
+        let result = scan_files_impl_counted(
             "/definitely/does/not/exist/chunkhound-test".to_string(),
             vec!["py".to_string()],
             None,
@@ -668,7 +724,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let file_path = create_file(&tmp, "not_a_dir.txt");
 
-        let result = scan_files_impl(
+        let result = scan_files_impl_counted(
             file_path.to_string_lossy().into_owned(),
             vec!["py".to_string()],
             None,
@@ -711,7 +767,7 @@ mod tests {
         create_file(&tmp, "a.log");
         create_file(&tmp, "keep.py");
 
-        let results = scan_files_impl(
+        let (results, _) = scan_files_impl_counted(
             root.to_string_lossy().into_owned(),
             vec!["py".to_string(), "log".to_string()],
             None,
@@ -739,7 +795,7 @@ mod tests {
         create_file(&tmp, "src/tmp/worker.py");
         create_file(&tmp, "src/generated/drop.py");
 
-        let results = scan_files_impl(
+        let (results, _) = scan_files_impl_counted(
             tmp.path().join("src").to_string_lossy().into_owned(),
             vec!["py".to_string()],
             None,
@@ -770,7 +826,7 @@ mod tests {
         create_file(&tmp, "vendor/drop.py");
 
         let scan = |subtree| {
-            scan_files_impl(
+            let (files, _) = scan_files_impl_counted(
                 tmp.path().join(subtree).to_string_lossy().into_owned(),
                 vec!["py".to_string()],
                 None,
@@ -782,7 +838,8 @@ mod tests {
                     ..inputs(Some("python"))
                 },
             )
-            .unwrap()
+            .unwrap();
+            files
         };
 
         assert_eq!(
@@ -806,7 +863,7 @@ mod tests {
         create_file(&tmp, "sec/a.py");
         create_file(&tmp, "pub/b.py");
 
-        let results = scan_files_impl(
+        let (results, _) = scan_files_impl_counted(
             root.to_string_lossy().into_owned(),
             vec!["py".to_string()],
             None,
@@ -834,7 +891,7 @@ mod tests {
         create_file(&tmp, "a.tmp");
         create_file(&tmp, "b.txt");
 
-        let results = scan_files_impl(
+        let (results, _) = scan_files_impl_counted(
             root.to_string_lossy().into_owned(),
             vec!["tmp".to_string(), "txt".to_string()],
             None,
@@ -860,7 +917,7 @@ fn chunkhound_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // Initialize pyo3-log (Rust logs → Python logging)
     pyo3_log::init();
 
-    m.add_function(wrap_pyfunction!(scan_files, m)?)?;
+    m.add_function(wrap_pyfunction!(scan_files_with_errors, m)?)?;
     m.add_class::<ignore_matcher::PyIgnoreMatcher>()?;
 
     m.add_class::<cancellation::PipelineCancellationToken>()?;

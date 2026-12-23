@@ -16,7 +16,7 @@ const CREATE_REBUILD_TABLE: &str = "CREATE TABLE IF NOT EXISTS chunkhound_hnsw_r
 pub(super) struct HnswIndexInfo {
     index_name: String,
     table_name: String,
-    metric: String,
+    pub(super) metric: String,
 }
 
 // Keep the identifier boundaries and SQL whitespace in sync with schema_constants.py.
