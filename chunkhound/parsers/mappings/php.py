@@ -513,9 +513,6 @@ class PHPMapping(BaseMapping):
                     elif def_node.type == "enum_declaration":
                         metadata["kind"] = "enum"
 
-                elif def_node.type == "enum_declaration":
-                    metadata["kind"] = "enum"
-
                 # Config returns (e.g., return [ 'key' => env('FOO') ])
                 elif def_node.type == "return_statement":
                     metadata["kind"] = "return"
