@@ -238,7 +238,9 @@ jobs:
   rust-checks:
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # macos-latest is excluded to keep per-run macOS concurrency within
+        # runner caps; macOS Rust unit tests run in native-dev-macos instead.
+        os: [ubuntu-latest, windows-latest]
         include:
           - os: windows-latest
             job_timeout_minutes: 60
@@ -281,6 +283,46 @@ jobs:
           DUCKDB_DOWNLOAD_LIB: "1"
         run: cargo test
 
+  # ignore_engine reads pathspec's compiled patterns, whose regex shape is not
+  # public API. The lock pins pathspec 0.12, so the tests job covers 0.12;
+  # this job runs the ignore tests on the newest 1.x, which is what a fresh
+  # install resolves. A pathspec release that changes the shape fails here.
+  pathspec-1x:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0  # hatch-vcs requires tags
+
+      - name: Set up Python 3.14
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v3
+
+      - name: Install dependencies
+        run: uv sync --locked
+
+      - name: Build Rust extension
+        uses: ./.github/actions/build-rust-extension
+
+      - name: Install newest pathspec 1.x over the lock
+        run: |
+          uv pip install "pathspec>=1,<2"
+          uv run --no-sync python -c "import pathspec; print('pathspec', pathspec.__version__)"
+
+      - name: Run ignore tests on pathspec 1.x
+        run: >
+          uv run --no-sync pytest
+          tests/ignore
+          tests/realtime/test_filter_consistency_realtime_cleanup.py
+          -v
+
   # ubuntu-24.04-arm has no track record in this project yet (added for the
   # chunkhound-native release wheel matrix) -- build+repair+smoke-import it on
   # every PR via the same composite action release.yml/release-rc.yml use, so
@@ -307,9 +349,10 @@ jobs:
   # scripts/smoke_linux_wheel_install.sh:
   # - ubuntu:20.04 (glibc 2.31) proves the manylinux_2_31 floor at runtime
   #   (auditwheel repair enforces it statically during the build).
-  # - ubuntu:22.04 + its system Python 3.10 covers a common LTS user setup.
-  # Both are below the packaged Watchman payload's min_glibc, so both must
-  # default to the watchdog realtime backend.
+  # - ubuntu:22.04 (glibc 2.35) covers a common LTS host.
+  # Both install the supported Python through uv. Both are below the packaged
+  # Watchman payload's min_glibc, so both must default to the watchdog realtime
+  # backend.
   old-linux-wheel-smoke:
     needs: watchman-runtime-validation
     runs-on: ubuntu-latest
@@ -321,11 +364,11 @@ jobs:
           - name: Ubuntu 20.04 (glibc 2.31)
             image_var: UBUNTU_20_04_IMAGE
             apt_packages: ca-certificates curl
-            python: '3.12'
-          - name: Ubuntu 22.04 + Python 3.10
+            python: '3.14'
+          - name: Ubuntu 22.04 (glibc 2.35)
             image_var: UBUNTU_22_04_IMAGE
-            apt_packages: ca-certificates curl python3.10 python3.10-venv
-            python: /usr/bin/python3.10
+            apt_packages: ca-certificates curl
+            python: '3.14'
 
     steps:
       - name: Checkout code
@@ -363,7 +406,7 @@ jobs:
   # through the test matrix without multiplying this expensive build.
   native-dev-macos:
     runs-on: macos-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
 
     steps:
       - name: Checkout code
@@ -390,6 +433,9 @@ jobs:
 
       - name: Run native development workflow
         run: make dev
+
+      - name: Run Rust unit tests
+        run: make rust-test
 
       - name: Smoke-test repaired macOS native wheel
         uses: ./.github/actions/build-native-wheel
@@ -584,13 +630,12 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v6
 
-      # The watchman gate uses a stable 3.11 environment only for its wheel verification scripts.
-      # Real 3.14 coverage lives in the preceding "tests" and "watchman-runtime-validation" job matrices.
-      # This gate just needs one reliable Python after the wheels have been built.
-      - name: Set up Python 3.11
+      # Same interpreter as the tests and watchman-runtime-validation matrices.
+      # This gate checks uv sync --locked and the Watchman wheel scripts.
+      - name: Set up Python 3.14
         uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "3.14"
 
       - name: Install uv
         uses: astral-sh/setup-uv@v3

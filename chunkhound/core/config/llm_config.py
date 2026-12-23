@@ -8,7 +8,7 @@ variables, config files, CLI arguments).
 
 import argparse
 import os
-from typing import Annotated, Any, Literal, get_args
+from typing import Annotated, Any, Literal, assert_never, get_args
 
 from pydantic import (
     Field,
@@ -26,7 +26,6 @@ from pydantic_settings import (
     SecretsSettingsSource,
     SettingsConfigDict,
 )
-from typing_extensions import assert_never
 
 from chunkhound.core.config.claude_model_resolution import (
     CLAUDE_HAIKU_SENTINEL,
@@ -129,6 +128,7 @@ NO_KEY_PROVIDERS: tuple[str, ...] = (
     "claude-code-cli",
     "codex-cli",
     "opencode-cli",
+    "antigravity-cli",
     "pi-cli",
 )
 
@@ -156,7 +156,15 @@ LLMProviderLiteral = Literal[
     "teamorouter",
     "llmtr",
     "morse",
+    "infer",
+    "airub",
+    "kunavo",
+    "bf16",
+    "worldrouter",
+    "atlara",
+    "hopscotch",
     "opencode-cli",
+    "antigravity-cli",
     "pi-cli",
 ]
 
@@ -209,7 +217,15 @@ CLI_PROVIDER_CHOICES = (
     "teamorouter",
     "llmtr",
     "morse",
+    "infer",
+    "airub",
+    "kunavo",
+    "bf16",
+    "worldrouter",
+    "atlara",
+    "hopscotch",
     "opencode-cli",
+    "antigravity-cli",
     "pi-cli",
 )
 
@@ -1133,6 +1149,8 @@ class LLMConfig(BaseSettings):
             # OpenCode CLI: No universal default — model depends on user config.
             # User must set model in provider/model format.
             return ("", "")
+        elif provider == "antigravity-cli":
+            return ("gemini-3.5-flash", "gemini-3.1-pro")
         elif provider == "pi-cli":
             return ("", "")
         else:
@@ -1289,7 +1307,13 @@ class LLMConfig(BaseSettings):
         The current config model has a single top-level base_url shared by
         OpenAI-compatible roles. Non-OpenAI-compatible providers ignore it.
         """
-        if provider in {"claude-code-cli", "codex-cli", "opencode-cli", "pi-cli"}:
+        if provider in {
+            "claude-code-cli",
+            "codex-cli",
+            "opencode-cli",
+            "antigravity-cli",
+            "pi-cli",
+        }:
             return False
         if provider in OPENAI_COMPATIBLE_LLM_PROVIDERS:
             return is_official_openai_endpoint(self._base_url_for_provider(provider))

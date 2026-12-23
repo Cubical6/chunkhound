@@ -553,8 +553,8 @@ def test_closing_install_command_is_one_click_target() -> None:
     homepage = (DIST / "index.html").read_text(encoding="utf-8")
 
     button = re.search(
-        r'<button[^>]*data-copy="uv tool install chunkhound"[^>]*>\s*'
-        r"<code[^>]*>uv tool install chunkhound</code>",
+        r'<button[^>]*data-copy="uv tool install --python 3.14 chunkhound"[^>]*>\s*'
+        r"<code[^>]*>uv tool install --python 3.14 chunkhound</code>",
         homepage,
     )
     assert button, "install command text must live inside the copy button"
@@ -578,7 +578,7 @@ def test_homepage_publishes_the_install_path_and_closing_claims() -> None:
     homepage = (DIST / "index.html").read_text(encoding="utf-8")
 
     assert "Own the runtime. Own the index. Choose the models." in homepage
-    assert "uv tool install chunkhound" in homepage
+    assert "uv tool install --python 3.14 chunkhound" in homepage
     assert 'href="/docs/getting-started/"' in homepage
     assert "What do you need to understand next?" not in homepage
     assert "Free and open source, supported by its community." not in homepage
@@ -728,8 +728,8 @@ def test_homepage_and_readme_state_scale_ownership_and_privacy_boundaries() -> N
     assert "180M</dt>" in homepage
     assert "180 million lines" in readme
 
-    assert "DuckDuckGo and source websites" in homepage
-    assert "DuckDuckGo and source websites" in readme
+    assert "DuckDuckGo, Bing and source websites" in homepage
+    assert "DuckDuckGo, Bing and source websites" in readme
     assert "local embedding, reranking, and LLM providers" in homepage
     assert "local embedding, reranking, and LLM providers" in readme
     assert "external APIs and hardware may cost money" in readme
