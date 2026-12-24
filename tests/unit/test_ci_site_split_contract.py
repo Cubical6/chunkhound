@@ -26,8 +26,7 @@ def _needs(job: dict[str, Any]) -> list[str]:
 
 
 def _pytest_commands(job: dict[str, Any]) -> list[str]:
-    """Every pytest invocation a job runs, including retry-action commands and
-    the run_ci_attempt.py wrapper that launches pytest."""
+    """Find direct and wrapped pytest commands, including collection-only runs."""
     commands = (
         step.get("run") or step.get("with", {}).get("command", "")
         for step in job["steps"]
@@ -35,20 +34,27 @@ def _pytest_commands(job: dict[str, Any]) -> list[str]:
     return [
         command
         for command in commands
-        if "pytest" in command or "run_ci_attempt.py run" in command
+        if any(
+            tool in command
+            for tool in ("pytest", "run_ci_attempt.py run", "check_ci_shards.py")
+        )
     ]
 
 
 def test_main_tests_job_excludes_site_and_does_not_wait_for_site_build() -> None:
-    job = _jobs()["tests"]
-    commands = _pytest_commands(job)
+    jobs = _jobs()
+    for name in ("tests", "test-collection"):
+        job = jobs[name]
+        commands = _pytest_commands(job)
 
-    assert commands
-    assert all(SITE_IGNORE in command for command in commands)
-    # Site contracts live in the separate site-tests job; the Python suite
-    # neither needs the site dist nor the docs version, so it starts at once.
-    assert "site-build" not in _needs(job)
-    assert "CHUNKHOUND_DOCS_VERSION" not in job.get("env", {})
+        assert commands, name
+        assert all(SITE_IGNORE in command for command in commands), name
+        # Site contracts live in the separate site-tests job; the Python suite
+        # neither needs the site dist nor the docs version, so it starts at once.
+        assert "site-build" not in _needs(job), name
+        assert "CHUNKHOUND_DOCS_VERSION" not in job.get("env", {}), name
+    assert not _needs(jobs["test-collection"])
+    assert "if" not in jobs["test-collection"]
     # The shared setup action must not resolve the docs version either.
     setup_action = (CI.parents[1] / "actions/ci-python-setup/action.yml").read_text(
         encoding="utf-8"

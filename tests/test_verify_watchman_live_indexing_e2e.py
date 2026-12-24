@@ -49,6 +49,8 @@ def test_rollout_gate_workflow_runs_single_aggregate_fallback_proof() -> None:
     except ImportError:
         pytest.skip("PyYAML not available")
 
+    from tests.contracts.test_fork_pr_checks_contract import expand_ci_matrix
+
     workflow_path = (
         Path(__file__).resolve().parents[1] / ".github" / "workflows" / "ci.yml"
     )
@@ -58,10 +60,10 @@ def test_rollout_gate_workflow_runs_single_aggregate_fallback_proof() -> None:
     assert "watchman-runtime-validation" in jobs
     assert "watchman-rollout-gate" in jobs
 
-    runtime_validation = jobs["watchman-runtime-validation"]
-    runtime_oses = runtime_validation["strategy"]["matrix"]["os"]
-    assert "ubuntu-latest" in runtime_oses
-    assert "windows-latest" in runtime_oses
+    runtime_legs = expand_ci_matrix(
+        jobs["watchman-runtime-validation"], "workflow_dispatch"
+    )
+    assert {leg["os"] for leg in runtime_legs} == {"ubuntu-latest", "windows-latest"}
 
     rollout_gate = jobs["watchman-rollout-gate"]
     assert rollout_gate.get("needs") == "watchman-runtime-validation"
@@ -100,8 +102,7 @@ def test_ci_wires_repaired_native_wheel_into_watchman_verification() -> None:
     """Watchman verification must run against the full repaired
     chunkhound_native wheel (never a source-tree extension patch): each
     consuming job must build it into a dedicated out-dir and pass it via
-    --native-wheel, and the macOS job must smoke the repaired wheel on main
-    pushes and dispatches (PRs run the cheaper make dev + make rust-test)."""
+    --native-wheel. The macOS job must smoke the repaired wheel on full runs."""
     try:
         import yaml  # type: ignore[import-not-found]
     except ImportError:
