@@ -49,6 +49,7 @@ wrote it.
 ## Fixed
 
 - **Polling keeps existing files searchable** — Files missed by a truncated scan or a temporary access error stay indexed. Deleted and newly excluded files are still removed (#180).
+- **Fast start with a pending index rebuild** — ChunkHound starts without waiting for the DuckDB vector index to rebuild after an interrupted scan. Search remains available, and the next scan finishes the rebuild (#164).
 - **C4 classification on large projects** — `chunkhound map` no longer classifies every dependency as a library when the model's answer misses or repeats one candidate. Candidates are classified in batches of at most 25; valid votes in an incomplete answer are kept, and only a failed batch or the candidates without a vote are asked again once before they fall back to `library`/`no`. `run.fallback_count` in `<scope>_c4_map_model.json` now includes these classification fallbacks (#144).
 - **Timed-out database queries no longer delay later work** — A queued synchronous read that times out will not run. For writes, the timeout distinguishes work that never started and will not run from work that may still complete. Running calls, connection changes, transaction cleanup, and queued embedding upserts can finish after the caller times out (#170).
 - **Directory globs match the files they name** — An include such as `src/**/*.php` now also selects files directly in `src/`, and an exclude with several folders, such as `**/public/bundles/**`, now works. Excludes still look only at folders inside the project.
