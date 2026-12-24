@@ -795,10 +795,21 @@ class RealtimePipelineMixin:
                 )
 
         self._emit_status_update()
+
+    def refuse_new_resyncs(self) -> None:
+        """Stop admitting resyncs and cancel any pending or active resync."""
+        if self._resyncs_refused:
+            return
+        self._resyncs_refused = True
+        if self._resync_dispatch_task and not self._resync_dispatch_task.done():
+            self._resync_dispatch_task.cancel()
+
     async def request_resync(
         self, reason: str, details: dict[str, Any] | None = None
     ) -> bool:
         """Request a debounced backend-neutral reconciliation scan."""
+        if self._resyncs_refused:
+            return False
         self._needs_resync = True
         self._resync_request_count += 1
         self._last_resync_reason = reason

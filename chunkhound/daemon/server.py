@@ -29,6 +29,8 @@ from .client_manager import ClientManager
 from .discovery import DaemonDiscovery
 
 _DEFAULT_SHUTDOWN_DELAY = 0.0
+_CLIENT_CLOSE_TIMEOUT_SECONDS = 2.0
+_CLEANUP_TIMEOUT_SECONDS = 10.0
 # How often a serving daemon checks its lock file and registry entry.
 # The lock is the only way a proxy finds the daemon (it carries the
 # auth token); without it every new proxy starts a second daemon.
@@ -203,6 +205,17 @@ class ChunkHoundDaemon(MCPServerBase):
 
             async with server:
                 await self._shutdown_event.wait()
+                self._quiesce_database_work()
+                # Context exit waits for all transports, including idle clients
+                # and clients not reading buffered replies. Close them first.
+                server.close()
+                server.close_clients()
+                try:
+                    await asyncio.wait_for(
+                        server.wait_closed(), timeout=_CLIENT_CLOSE_TIMEOUT_SECONDS
+                    )
+                except TimeoutError:
+                    server.abort_clients()
 
             self.debug_log("Shutdown event received, tearing down")
 
@@ -421,10 +434,18 @@ class ChunkHoundDaemon(MCPServerBase):
             finally:
                 self._clear_delayed_shutdown_task(delayed_shutdown_task)
 
+        await self._drain_database_work()
+        cleanup_task = asyncio.create_task(self.cleanup())
         try:
-            await asyncio.wait_for(self.cleanup(), timeout=10.0)
-        except (TimeoutError, Exception) as e:
+            # Cancellation of ordinary cleanup must not extend the deadline.
+            await asyncio.wait_for(
+                asyncio.shield(cleanup_task), timeout=_CLEANUP_TIMEOUT_SECONDS
+            )
+        except Exception as e:
             self.debug_log(f"Cleanup error (non-fatal): {e}")
+        finally:
+            if not cleanup_task.done():
+                cleanup_task.cancel()
 
         if self._lock_written:
             try:
