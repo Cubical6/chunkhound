@@ -22,6 +22,7 @@ jobs:
     environment: fork-stable
     timeout-minutes: 15
     permissions:
+      actions: read
       contents: write
     # Separate group so a promotion never cancels a pending publish.
     # Concurrent publishing is safe: asset, manifest-commit and tag checks reject
@@ -96,6 +97,25 @@ jobs:
           status="$(gh api "repos/$GH_REPO/compare/$EXPECTED_COMMIT...main" --jq '.status')"
           if [[ "$status" != ahead && "$status" != identical ]]; then
             echo "Commit $EXPECTED_COMMIT is not contained in main (compare status: $status)" >&2
+            exit 1
+          fi
+      - name: Require green full CI run
+        run: |
+          set -euo pipefail
+          runs="$(gh api --paginate "repos/$GH_REPO/actions/workflows/ci.yml/runs?head_sha=$EXPECTED_COMMIT&per_page=100")"
+          green="$(jq -rs --arg sha "$EXPECTED_COMMIT" '
+            any(.[].workflow_runs[];
+              .head_sha == $sha and .status == "completed" and .conclusion == "success"
+              and (.event | IN("schedule", "workflow_dispatch", "merge_group", "push")))
+          ' <<< "$runs")"
+          if [[ "$green" != true ]]; then
+            printf 'No green full CI run for commit %s.\n' "$EXPECTED_COMMIT" >&2
+            printf 'Start one with: gh workflow run ci.yml -R %s --ref fork-latest\n' "$GH_REPO" >&2
+            printf 'Promote again once that run is green.\n' >&2
+            jq -r --arg sha "$EXPECTED_COMMIT" '
+              .workflow_runs[] | select(.head_sha == $sha)
+              | "  \(.event) \(.status) \(.conclusion) \(.html_url)"
+            ' <<< "$runs" >&2
             exit 1
           fi
       - name: Create immutable stable release (manifest last)
