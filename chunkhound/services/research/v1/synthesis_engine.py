@@ -33,7 +33,10 @@ from chunkhound.services.research.shared.evidence_ledger import (
     CONSTANTS_INSTRUCTION_FULL,
     CONSTANTS_INSTRUCTION_SHORT,
 )
-from chunkhound.services.research.shared.file_reader import BudgetedSourceExcerpt
+from chunkhound.services.research.shared.file_reader import (
+    BudgetedSourceExcerpt,
+    chunks_for_source_footer,
+)
 from chunkhound.services.research.shared.models import (
     SINGLE_PASS_TIMEOUT_SECONDS,
     TARGET_OUTPUT_TOKENS,
@@ -223,7 +226,7 @@ class SynthesisEngine:
                 file_chunks = chunks_by_file[file_path]
                 # Sort chunks by start_line for logical ordering
                 sorted_chunks = sorted(
-                    file_chunks, key=lambda c: c.get("start_line", 0)
+                    file_chunks, key=lambda c: c.get("start_line") or 0
                 )
 
                 # Build content with line markers for each chunk
@@ -325,7 +328,10 @@ class SynthesisEngine:
         # Append sources footer with file and chunk information
         try:
             footer = self._parent._citation_manager.build_sources_footer(
-                budgeted_chunks, files, file_reference_map
+                chunks_for_source_footer(budgeted_chunks, files),
+                files,
+                file_reference_map,
+                show_all_ranges=True,
             )
             if footer:
                 answer = f"{answer}\n\n{footer}"
@@ -398,7 +404,7 @@ class SynthesisEngine:
             elif file_path in chunks_by_file:
                 file_chunks = chunks_by_file[file_path]
                 sorted_chunks = sorted(
-                    file_chunks, key=lambda c: c.get("start_line", 0)
+                    file_chunks, key=lambda c: c.get("start_line") or 0
                 )
                 chunk_sections = []
                 for chunk in sorted_chunks:
@@ -701,7 +707,10 @@ Provide a complete, integrated analysis that addresses the original query."""
         # Append sources footer (aggregate all sources from all clusters)
         try:
             footer = self._parent._citation_manager.build_sources_footer(
-                budgeted_chunks, all_files, file_reference_map
+                chunks_for_source_footer(budgeted_chunks, all_files),
+                all_files,
+                file_reference_map,
+                show_all_ranges=True,
             )
             if footer:
                 answer = f"{answer}\n\n{footer}"

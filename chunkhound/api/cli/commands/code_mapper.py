@@ -208,8 +208,8 @@ class _C4Run:
                 formatter.warning(f"C4: old output not removed: {exc}")
         if self.build.fallback_count:
             formatter.warning(
-                f"C4: {self.build.fallback_count} elements via fallback "
-                "(not stored)"
+                f"C4: {self.build.fallback_count} elements or classifications "
+                "via fallback (not stored)"
             )
         if self.build.model.run.fallback_fragments:
             formatter.warning(
