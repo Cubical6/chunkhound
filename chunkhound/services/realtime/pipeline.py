@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import os
 import random
+import stat
 import time
 from collections.abc import Awaitable
 from dataclasses import replace
@@ -959,6 +961,56 @@ class RealtimePipelineMixin:
                 rglob_gen.close()
 
         return current_files, files_checked, truncated
+
+    @staticmethod
+    def _polling_spelling_exists(
+        watch_path: Path, file_path: Path, listings: dict[Path, set[str] | None]
+    ) -> bool | None:
+        """Check every component's exact spelling, or report an unreadable listing."""
+        parent = watch_path
+        for name in file_path.relative_to(watch_path).parts:
+            if parent not in listings:
+                try:
+                    listings[parent] = set(os.listdir(parent))
+                except (FileNotFoundError, NotADirectoryError):
+                    listings[parent] = set()
+                except OSError:
+                    listings[parent] = None
+
+            entries = listings[parent]
+            if entries is None:
+                return None
+            if name not in entries:
+                return False
+            parent /= name
+        return True
+
+    def _recheck_missing_polling_files(
+        self, watch_path: Path, missing_files: dict[Path, tuple[int, int]]
+    ) -> dict[Path, tuple[int, int]]:
+        """Recover omitted fingerprints unless a file is gone or excluded."""
+        simple_handler = SimpleEventHandler(
+            None, self.config, None, root_path=watch_path
+        )
+        retained: dict[Path, tuple[int, int]] = {}
+        listings: dict[Path, set[str] | None] = {}
+        for file_path, previous_fingerprint in missing_files.items():
+            try:
+                stat_result = file_path.stat()
+                if not stat.S_ISREG(stat_result.st_mode):
+                    continue
+                exact = self._polling_spelling_exists(watch_path, file_path, listings)
+                if exact is None:
+                    retained[file_path] = previous_fingerprint
+                elif exact and simple_handler._should_index(file_path):
+                    retained[file_path] = (stat_result.st_mtime_ns, stat_result.st_size)
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except OSError:
+                retained[file_path] = previous_fingerprint
+
+        return retained
+
     def _collect_supported_files(self, dir_path: Path) -> list[Path]:
         """Collect supported files in a directory off the event loop."""
         simple_handler = SimpleEventHandler(
@@ -1016,6 +1068,15 @@ class RealtimePipelineMixin:
                             "Polling snapshot truncated after 5000 files to avoid "
                             "event-loop starvation"
                         )
+
+                    missing = known_files.keys() - current_files.keys()
+                    if missing:
+                        retained = await asyncio.to_thread(
+                            self._recheck_missing_polling_files,
+                            watch_path,
+                            {path: known_files[path] for path in missing},
+                        )
+                        current_files.update(retained)
 
                     for file_path, current_fingerprint in current_files.items():
                         if file_path not in known_files:
