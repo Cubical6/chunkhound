@@ -53,6 +53,7 @@ from chunkhound.providers.database.serial_executor import (
     DatabaseTemporarilyUnavailableError,
     _executor_local,
 )
+from chunkhound.utils import work_lock
 from chunkhound.utils.path_filter import normalize_path_filter
 from chunkhound.utils.windows_constants import (
     IS_WINDOWS,
@@ -478,6 +479,7 @@ class DuckDBProvider(SerialDatabaseProvider):
             f"be reopened under its original indexed root."
         )
 
+    @work_lock.hold()
     def _executor_connect(self, conn: Any, state: dict[str, Any]) -> None:
         """Executor method for connect - runs in DB thread.
 
@@ -1488,6 +1490,7 @@ class DuckDBProvider(SerialDatabaseProvider):
         self._executor_recreate_hnsw_indexes(restored_conn, state, original_indexes)
         restored_conn.execute("CHECKPOINT")
 
+    @work_lock.hold()
     def _executor_compact_database(self, conn: Any, state: dict[str, Any]) -> int:
         """Compact the database file via canonical rebuild + atomic swap.
 

@@ -45,6 +45,7 @@ from chunkhound.services.directory_indexing_service import (
 )
 from chunkhound.services.realtime import RealtimeStartupStatusTracker
 from chunkhound.services.realtime.service import RealtimeIndexingService
+from chunkhound.utils import work_lock
 from chunkhound.utils.logging_guard import log_if_not_mcp
 from chunkhound.version import __version__
 from chunkhound.watchman_runtime.loader import (
@@ -1339,6 +1340,12 @@ class MCPServerBase(ABC):
         Once DuckDB holds its file lock, extension loading need not delay shutdown.
         """
         self._quiesce_database_work()
+        await self._wait_for_database_owners()
+        while not work_lock.close_if_idle():
+            await asyncio.sleep(0.1)
+
+    async def _wait_for_database_owners(self) -> None:
+        """Wait for the provider and any connection opening its database."""
         if self.services is None:
             return
 

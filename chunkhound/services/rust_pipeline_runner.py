@@ -26,6 +26,7 @@ from chunkhound.interfaces.database_provider import DatabaseProvider
 from chunkhound.interfaces.embedding_provider import APIEmbeddingProvider
 from chunkhound.pipeline_bridge import run_rust_pipeline
 from chunkhound.services.progress_utils import _update_speed_field, format_bytes
+from chunkhound.utils import work_lock
 
 
 class RustProgressBridge:
@@ -448,42 +449,50 @@ async def run_rust_indexing_phase(
     # tolerates already-closed connections), so it's always safe to call.
     released_for_rust = False
     release_error: Exception | None = None
-    if db is not None:
-        released_for_rust = True
-        # Publish "Rust owns the file" *before* release starts, not after it
-        # returns: release_for_rust_pipeline() runs a CHECKPOINT that can take
-        # seconds, and the fast-fail guard on new submissions only helps if
-        # it's live for that whole window. Setting the flag only after release
-        # completes left a gap where a concurrent op could pass the stale
-        # guard, queue behind the disconnect, and open a fresh connection just
-        # as Rust starts — a single-writer lock error.
-        db.set_rust_pipeline_in_progress(True)
-        try:
-            db.release_for_rust_pipeline()
-        except Exception as e:
-            release_error = e
-            # Release failed, so Rust never takes ownership (see the `raise
-            # release_error` below) — don't leave other callers fast-failing
-            # against a database Python still owns.
-            db.set_rust_pipeline_in_progress(False)
-
     try:
-        if release_error is not None:
-            # Don't hand write ownership to Rust on an ambiguously-closed
-            # connection — release_for_rust_pipeline()'s docstring requires
-            # this. Still falls through to the reconnect attempt below.
-            raise release_error
-        rust_stats = await run_rust_pipeline(
-            files_to_process,
-            db_path=db_path,
-            project_root=project_root,
-            cleanup_scope=cleanup_scope,
-            force_reindex=force_reindex,
-            skip_embeddings=skip_embeddings,
-            do_cleanup=do_cleanup,
-            config=config,
-            progress_callback=progress_cb,
-        )
+        with work_lock.hold():
+            try:
+                if db is not None:
+                    # Publish "Rust owns the file" *before* release starts, not
+                    # after it returns: release_for_rust_pipeline() runs a
+                    # CHECKPOINT that can take seconds, and the fast-fail guard
+                    # on new submissions only helps if it's live for that whole
+                    # window. Setting the flag only after release completes left
+                    # a gap where a concurrent op could pass the stale guard,
+                    # queue behind the disconnect, and open a fresh connection
+                    # just as Rust starts — a single-writer lock error.
+                    db.set_rust_pipeline_in_progress(True)
+                    released_for_rust = True
+                    try:
+                        db.release_for_rust_pipeline()
+                    except Exception as e:
+                        release_error = e
+                        # Release failed, so Rust never takes ownership (see the
+                        # `raise release_error` below) — don't leave other callers
+                        # fast-failing against a database Python still owns.
+                        db.set_rust_pipeline_in_progress(False)
+
+                if release_error is not None:
+                    # Don't hand write ownership to Rust on an ambiguously-closed
+                    # connection — release_for_rust_pipeline()'s docstring requires
+                    # this. Still falls through to the reconnect attempt below.
+                    raise release_error
+                rust_stats = await run_rust_pipeline(
+                    files_to_process,
+                    db_path=db_path,
+                    project_root=project_root,
+                    cleanup_scope=cleanup_scope,
+                    force_reindex=force_reindex,
+                    skip_embeddings=skip_embeddings,
+                    do_cleanup=do_cleanup,
+                    config=config,
+                    progress_callback=progress_cb,
+                )
+            finally:
+                if released_for_rust and db is not None:
+                    # Clear before connect(): connect()'s own defense-in-depth
+                    # check would otherwise reject this trusted reconnect.
+                    db.set_rust_pipeline_in_progress(False)
     finally:
         # Reopen the Python-side DuckDB connection whether or not
         # the Rust pipeline succeeded — release_for_rust_pipeline()
@@ -494,9 +503,6 @@ async def run_rust_indexing_phase(
         # itself failing, etc.) leaves db permanently disconnected for the
         # rest of the process's life.
         if released_for_rust and db is not None:
-            # Clear before connect(): connect()'s own defense-in-depth
-            # check would otherwise reject this trusted reconnect.
-            db.set_rust_pipeline_in_progress(False)
             db.connect()
 
     diff_elapsed = 0.0
