@@ -2807,6 +2807,162 @@ class TestRealtimeFunctional:
         assert pipeline["last_accepted_event_path"] == baseline_accepted_path
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "case",
+        [
+            "modified_then_removed",
+            "permission_recovered",
+            "permission_with_false_exclusion",
+            "listing_permission",
+            "file_case_rename",
+            "parent_case_rename",
+            "newly_excluded",
+            "replaced_by_directory",
+            "parent_replaced_by_file",
+        ],
+    )
+    async def test_polling_monitor_rechecks_missing_files(
+        self, realtime_setup, monkeypatch, case: str
+    ):
+        if os.name == "nt" and case in {"file_case_rename", "parent_case_rename"}:
+            pytest.skip("Windows Path equality ignores case, so polling sees no rename")
+
+        service, watch_dir, _, _ = realtime_setup
+        folder = "Src" if case == "parent_case_rename" else "src"
+        name = "Omitted.py" if case == "file_case_rename" else "omitted.py"
+        target = watch_dir / folder / name
+        target.parent.mkdir()
+        target.write_text("x = 1\n")
+        old_entry: Path | None = None
+        if case == "file_case_rename":
+            old_entry = target
+        elif case == "parent_case_rename":
+            old_entry = target.parent
+        renamed = watch_dir / folder.lower() / name.lower()
+        deny_stat = case in {"permission_recovered", "permission_with_false_exclusion"}
+        real_snapshot = service._polling_snapshot
+        real_stat = Path.stat
+        real_listdir = os.listdir
+        real_should_index = SimpleEventHandler._should_index
+        real_sleep = asyncio.sleep
+        monitor_task = asyncio.current_task()
+        polls: list[tuple[list[tuple[str, str]], str | None]] = []
+
+        def stat_with_omission(
+            path: Path, *, follow_symlinks: bool = True
+        ) -> os.stat_result:
+            if str(path) == str(target):
+                if deny_stat and len(polls) == 1:
+                    raise PermissionError
+                if old_entry is not None and len(polls) >= 2:
+                    # Emulate case-insensitive lookup even on Linux.
+                    path = renamed
+            return real_stat(path, follow_symlinks=follow_symlinks)
+
+        def should_index(handler: SimpleEventHandler, path: Path) -> bool:
+            if path == target and len(polls) == 1:
+                return False
+            return real_should_index(handler, path)
+
+        def listdir_with_permission_failure(path: Path) -> list[str]:
+            if path == target.parent and len(polls) == 1:
+                raise PermissionError
+            return real_listdir(path)
+
+        def snapshot(root: Path) -> tuple[dict[Path, tuple[int, int]], int, bool]:
+            poll = len(polls)
+            if poll == 0 or deny_stat:
+                return real_snapshot(root)
+            if old_entry is not None and poll >= 2:
+                if poll == 2:
+                    intermediate = old_entry.with_name("rename-hop")
+                    old_entry.rename(intermediate)
+                    intermediate.rename(old_entry.with_name(old_entry.name.lower()))
+                return real_snapshot(root)
+
+            truncated: tuple[dict[Path, tuple[int, int]], int, bool] = {}, 5000, True
+            if poll == 1 and case == "listing_permission":
+                target.write_text("x = 100\n")
+            if poll == 2:
+                if case == "modified_then_removed":
+                    target.write_text("x = 100\n")
+                elif case == "newly_excluded":
+                    service.config.indexing.exclude.append("**/omitted.py")
+                elif case == "replaced_by_directory":
+                    target.unlink()
+                    target.mkdir()
+                elif case == "parent_replaced_by_file":
+                    target.unlink()
+                    target.parent.rmdir()
+                    target.parent.write_text("no longer a directory\n")
+            elif poll == 3 and case == "modified_then_removed":
+                # Disappear after the snapshot is formed but before the recheck.
+                target.unlink()
+            return truncated
+
+        async def finish_poll(delay: float) -> None:
+            if asyncio.current_task() is not monitor_task:
+                await real_sleep(delay)
+                return
+            if delay == 5:
+                raise asyncio.CancelledError
+
+            # Let debounced changes reach the real queue before inspecting it.
+            await real_sleep(0)
+            await real_sleep(0)
+            queued = []
+            while not service.file_queue.empty():
+                _, _, mutation = service.file_queue.get_nowait()
+                queued.append((mutation.operation, str(mutation.path)))
+                service._release_pending_mutation(mutation)
+                service.file_queue.task_done()
+            health = await service.get_health()
+            polls.append((queued, health["pipeline"]["last_source_event_type"]))
+            if len(polls) == 5:
+                raise asyncio.CancelledError
+
+        with monkeypatch.context() as patch:
+            if deny_stat or old_entry is not None:
+                patch.setattr(Path, "stat", stat_with_omission)
+            if case == "permission_with_false_exclusion":
+                patch.setattr(SimpleEventHandler, "_should_index", should_index)
+            if case == "listing_permission":
+                patch.setattr(os, "listdir", listdir_with_permission_failure)
+            patch.setattr(service, "_polling_snapshot", snapshot)
+            patch.setattr(service, "_debounce_delay", 0)
+            patch.setattr(asyncio, "sleep", finish_poll)
+            with pytest.raises(asyncio.CancelledError):
+                await service._polling_monitor(watch_dir)
+
+        assert polls[:2] == [([("change", str(target))], "created"), ([], "created")]
+        if case == "modified_then_removed":
+            assert polls[2:] == [
+                ([("change", str(target))], "modified"),
+                ([("delete", str(target))], "deleted"),
+                ([], "deleted"),
+            ]
+        elif deny_stat:
+            assert polls[2:] == [([], "created")] * 3
+        elif case == "listing_permission":
+            assert polls[2:] == [
+                ([("change", str(target))], "modified"),
+                ([], "modified"),
+                ([], "modified"),
+            ]
+        elif old_entry is not None:
+            assert polls[2:] == [
+                ([("delete", str(target)), ("change", str(renamed))], "deleted"),
+                ([], "deleted"),
+                ([], "deleted"),
+            ]
+        else:
+            assert polls[2:] == [
+                ([("delete", str(target))], "deleted"),
+                ([], "deleted"),
+                ([], "deleted"),
+            ]
+
+    @pytest.mark.asyncio
     async def test_debounced_add_file_retries_early_timer_wake(
         self, realtime_setup, monkeypatch
     ):

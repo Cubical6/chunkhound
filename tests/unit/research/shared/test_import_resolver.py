@@ -56,7 +56,15 @@ class FakeProvider:
         return {"id": lookup_path}
 
     def get_chunks_by_file_id(self, file_id: str, as_model: bool = False):
-        return [{"file_id": file_id, "code": self._indexed[file_id]}]
+        code = self._indexed[file_id]
+        return [
+            {
+                "file_id": file_id,
+                "code": code,
+                "start_line": 1,
+                "end_line": len(code.splitlines()),
+            }
+        ]
 
 
 class FakeDatabaseServices:
@@ -91,25 +99,122 @@ async def test_dotted_import_from_absolute_path_still_resolves(root, resolver):
     assert resolved == [source.parent / "version.py"]
 
 
-async def test_dotted_import_chunks_are_fetched(root, resolver, db_services):
-    """Research gains the imported module's chunks, not an empty expansion."""
+@pytest.mark.parametrize("path_filter", [None, "", "   "])
+async def test_dotted_import_chunks_are_fetched(
+    root, resolver, db_services, path_filter
+):
     chunks = [{"file_path": "chunkhound/__init__.py", "content": "from .version"}]
 
     result = await resolve_and_fetch_imports(
-        chunks, resolver, db_services, ResearchConfig()
+        chunks, resolver, db_services, ResearchConfig(), path_filter=path_filter
     )
 
     assert [c["file_path"] for c in result] == ["chunkhound/version.py"]
     assert result[0]["rerank_score"] == 0.3
+    assert result[0]["content"] == result[0]["code"] == '__version__ = "6.1.0"'
 
 
-async def test_import_escaping_root_is_skipped_with_warning(
-    tmp_path, root, resolver, db_services
+def _index_files(root: Path, paths: list[str]) -> FakeDatabaseServices:
+    """Create source files and make their code available through the database."""
+    indexed = dict.fromkeys(paths, "value = 1")
+    for path, code in indexed.items():
+        target = root / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(code, encoding="utf-8")
+    return FakeDatabaseServices(root, indexed)
+
+
+def _write_imports(source: Path, targets: list[str]) -> None:
+    """Write explicit path imports for targets that need not be module names."""
+    source.write_text(
+        "".join(
+            f'import value{i} from "./{path}";\n' for i, path in enumerate(targets)
+        ),
+        encoding="utf-8",
+    )
+
+
+@pytest.mark.parametrize(
+    ("path", "path_filter", "matches"),
+    [
+        ("app/src/in.py", "src/", True),
+        ("src/in.py", "/src", True),
+        ("src2/in.py", "src", False),
+        ("src/in.py", "src/in.py", True),
+    ],
+    ids=["nested-directory", "leading-slash", "directory-boundary", "file"],
+)
+async def test_import_path_filter_matches_search(
+    tmp_path, resolver, path, path_filter, matches
 ):
-    """A dotted import reaching outside the root is dropped and named in a warning."""
+    db_services = _index_files(tmp_path, [path])
+    _write_imports(tmp_path / "main.js", [path])
+
+    result = await resolve_and_fetch_imports(
+        [{"file_path": "main.js"}],
+        resolver,
+        db_services,
+        ResearchConfig(),
+        path_filter=path_filter,
+    )
+
+    assert [c["file_path"] for c in result] == ([path] if matches else [])
+
+
+async def test_import_filters_before_applying_file_limit(tmp_path, resolver):
+    paths = [f"other/dep{i}.py" for i in range(10)] + ["src/in.py"]
+    db_services = _index_files(tmp_path, paths)
+    _write_imports(tmp_path / "main.js", paths)
+
+    result = await resolve_and_fetch_imports(
+        [{"file_path": "main.js"}],
+        resolver,
+        db_services,
+        ResearchConfig(import_resolution_max_files=10),
+        path_filter="src/",
+    )
+
+    assert [c["file_path"] for c in result] == ["src/in.py"]
+
+
+async def test_import_file_limit_is_shared_across_sources(tmp_path, resolver):
+    paths = [f"src/dep{i}.py" for i in range(4)]
+    db_services = _index_files(tmp_path, paths)
+    _write_imports(tmp_path / "first.js", paths[:2])
+    _write_imports(tmp_path / "second.js", paths[2:])
+
+    result = await resolve_and_fetch_imports(
+        [{"file_path": "first.js"}, {"file_path": "second.js"}],
+        resolver,
+        db_services,
+        ResearchConfig(import_resolution_max_files=3),
+        path_filter="src/",
+    )
+
+    assert len({c["file_path"] for c in result}) == 3
+
+
+async def test_import_rejects_forbidden_path_filter(root, resolver, db_services):
+    with pytest.raises(
+        ValueError, match=r"Path filter contains forbidden pattern: \.\."
+    ):
+        await resolve_and_fetch_imports(
+            [{"file_path": "chunkhound/__init__.py"}],
+            resolver,
+            db_services,
+            ResearchConfig(),
+            path_filter="../x",
+        )
+
+
+@pytest.mark.parametrize("path_filter", [None, "chunkhound/"])
+async def test_import_escaping_root_warns_without_using_limit(
+    tmp_path, root, resolver, db_services, path_filter
+):
     (tmp_path / "outside.py").write_text("thing = 1\n", encoding="utf-8")
     (root / "chunkhound" / "escape.py").write_text(
-        "from ...outside import thing\n", encoding="utf-8"
+        "from ...outside import thing\nfrom .version import __version__\n",
+        encoding="utf-8",
     )
     chunks = [{"file_path": "chunkhound/escape.py", "content": "from ...outside"}]
 
@@ -117,14 +222,19 @@ async def test_import_escaping_root_is_skipped_with_warning(
     sink = logger.add(buf, level="WARNING")
     try:
         result = await resolve_and_fetch_imports(
-            chunks, resolver, db_services, ResearchConfig(), path_filter="chunkhound/"
+            chunks,
+            resolver,
+            db_services,
+            ResearchConfig(import_resolution_max_files=1),
+            path_filter=path_filter,
         )
     finally:
         logger.remove(sink)
 
-    assert result == []
-    logged = buf.getvalue()
-    assert len([line for line in logged.splitlines() if "outside.py" in line]) == 1
+    assert [c["file_path"] for c in result] == ["chunkhound/version.py"]
+    warnings = [line for line in buf.getvalue().splitlines() if "outside.py" in line]
+    assert len(warnings) == 1
+    assert "Skipping import" in warnings[0]
 
 
 async def test_import_escaping_root_never_fetches_chunks(tmp_path, root, resolver):

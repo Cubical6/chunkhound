@@ -50,6 +50,9 @@ wrote it.
 
 - **Safe daemon shutdown during indexing** — The daemon keeps its database lock and registry entry until compaction or native indexing finishes, even when an idle or slow client stays connected (#33).
 - **Safe scan cancellation** — Stopping a directory scan now stops the indexing engine before Python reopens the database (#33, #191).
+- **Polling keeps existing files searchable** — Files missed by a truncated scan or a temporary access error stay indexed. Deleted and newly excluded files are still removed (#180).
+- **Imported code in research answers** — Both synthesis modes receive imported source code, not just its line markers (#182).
+- **Search path filters for research imports** — Research uses the same path matching as search, and imports outside the filter no longer count toward the file limit (#192).
 - **Fast start with a pending index rebuild** — ChunkHound starts without waiting for the DuckDB vector index to rebuild after an interrupted scan. Search remains available, and the next scan finishes the rebuild (#164).
 - **C4 classification on large projects** — `chunkhound map` no longer classifies every dependency as a library when the model's answer misses or repeats one candidate. Candidates are classified in batches of at most 25; valid votes in an incomplete answer are kept, and only a failed batch or the candidates without a vote are asked again once before they fall back to `library`/`no`. `run.fallback_count` in `<scope>_c4_map_model.json` now includes these classification fallbacks (#144).
 - **Timed-out database queries no longer delay later work** — A queued synchronous read that times out will not run. For writes, the timeout distinguishes work that never started and will not run from work that may still complete. Running calls, connection changes, transaction cleanup, and queued embedding upserts can finish after the caller times out (#170).
