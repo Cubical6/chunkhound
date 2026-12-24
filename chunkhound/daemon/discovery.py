@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -26,11 +27,12 @@ from typing import Any
 
 from loguru import logger
 
+from chunkhound.utils import work_lock
 from chunkhound.utils.atomic_write import write_json_atomically
 from chunkhound.utils.python_command import python_module_command
 
 from .log_rotation import rotate_daemon_log
-from .process import pid_alive
+from .process import guard_force_stop, pid_alive
 
 # Runtime-scoped lock files keyed by canonical project root hash
 _LOCKS_DIR_NAME = "daemon-locks"
@@ -267,20 +269,41 @@ class DaemonStartupHandle:
 
     process: subprocess.Popen[Any]
     log_path: Path
+    work_lock_path: Path | None = None
 
 
-def _terminate_startup_handle_sync(startup: DaemonStartupHandle) -> None:
-    """Best-effort terminate for a detached daemon startup child."""
+def _terminate_startup_handle_sync(
+    startup: DaemonStartupHandle, timeout: float = 5.0
+) -> None:
+    """Stop a failed startup without interrupting protected database work."""
     process = startup.process
     if process.poll() is not None:
         return
+    path = startup.work_lock_path
+    if sys.platform == "win32" and path is not None:
+        with guard_force_stop(process.pid, path):
+            _terminate_startup_process(process, timeout, None)
+        return
+    _terminate_startup_process(process, timeout, path)
+
+
+def _terminate_startup_process(
+    process: subprocess.Popen[Any], timeout: float, work_lock_path: Path | None
+) -> None:
+    """Allow a startup child to exit before requesting a hard stop."""
     try:
         process.terminate()
         try:
-            process.wait(timeout=5.0)
+            process.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait(timeout=2.0)
+            guard = (
+                guard_force_stop(process.pid, work_lock_path)
+                if work_lock_path is not None
+                else nullcontext()
+            )
+            with guard:
+                process.kill()
+                process.wait(timeout=2.0)
     except (OSError, subprocess.TimeoutExpired):
         return
 
@@ -375,6 +398,14 @@ class DaemonDiscovery:
         return self.get_registry_dir() / (
             f"{_project_dir_hash(self._project_dir, length=16)}.json"
         )
+
+    def get_work_lock_path(self) -> Path:
+        """Return a project-wide work lock independent of discovery overrides."""
+        root = _unix_socket_root()
+        if sys.platform == "win32":
+            root = Path(tempfile.gettempdir())
+        project_hash = _project_dir_hash(self._project_dir, length=64)
+        return root / f"chunkhound-work-{project_hash}.lock"
 
     def get_socket_dir(self) -> Path:
         """Return the runtime-scoped Unix socket directory."""
@@ -1012,6 +1043,9 @@ class DaemonDiscovery:
                 if await self._socket_connectable(actual_address):
                     return actual_address
                 if not pid_alive(pid):
+                    current_lock = self.read_lock()
+                    if current_lock is None or current_lock.get("pid") != pid:
+                        return None
                     raise RuntimeError(
                         self.format_startup_failure(
                             prefix=(
@@ -1141,7 +1175,11 @@ class DaemonDiscovery:
                 env=env,
                 cwd=str(self._project_dir),
             )
-        return DaemonStartupHandle(process=process, log_path=log_path)
+        return DaemonStartupHandle(
+            process=process,
+            log_path=log_path,
+            work_lock_path=self.get_work_lock_path(),
+        )
 
     async def find_or_start_daemon(self, args: Any) -> str:
         """Return the IPC address of the running daemon, starting one if needed.
@@ -1247,18 +1285,24 @@ class DaemonDiscovery:
                     if remaining <= 0:
                         break
 
-                    # No live daemon — race to become the sole daemon starter.
-                    # The global startup lock is acquired before the per-root
-                    # starter lock and released after it, so no live process
-                    # can hold the starter lock while we already hold the
-                    # global one.
+                    # Cleanup after a stop can briefly hold the per-root starter lock.
                     if not self._acquire_starter_lock():
-                        raise AssertionError(
-                            "starter lock unavailable while global startup lock is held"
-                        )
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        await asyncio.sleep(min(_STARTUP_POLL_INTERVAL, remaining))
+                        continue
 
                     try:
                         startup_address = self._select_startup_ipc_address()
+                        try:
+                            with work_lock.exclusive(self.get_work_lock_path()):
+                                pass
+                        except work_lock.WorkLockUnavailableError as error:
+                            raise RuntimeError(
+                                "An earlier ChunkHound daemon of this project may "
+                                "still be working on the database; retry later."
+                            ) from error
                         startup = self._start_daemon_subprocess(
                             args,
                             socket_path=startup_address,
@@ -1394,14 +1438,12 @@ class DaemonDiscovery:
             return True
         pid = lock.get("pid")
         if not isinstance(pid, int) or pid <= 0:
-            self.remove_lock()
-            self.remove_registry_entry()
+            self._remove_stopped_daemon_publication(lock)
             return True
         recorded_started_at = lock.get("process_started_at")
         if not isinstance(recorded_started_at, int | float):
             if not pid_alive(pid):
-                self.remove_lock()
-                self.remove_registry_entry()
+                self._remove_stopped_daemon_publication(lock)
                 return True
             logger.warning(
                 "Lock file for pid={} has no process_started_at field; "
@@ -1413,15 +1455,38 @@ class DaemonDiscovery:
         if current_started_at is None:
             if pid_alive(pid):
                 return False
-            self.remove_lock()
-            self.remove_registry_entry()
+            self._remove_stopped_daemon_publication(lock)
             return True
         if abs(float(recorded_started_at) - current_started_at) > 0.001:
-            self.remove_lock()
-            self.remove_registry_entry()
+            self._remove_stopped_daemon_publication(lock)
             return True
-        stopped = stop_pid(pid, timeout=timeout)
+        stopped = stop_pid(
+            pid, timeout=timeout, work_lock_path=self.get_work_lock_path()
+        )
         if stopped:
-            self.remove_lock()
-            self.remove_registry_entry()
+            self._remove_stopped_daemon_publication(lock)
         return stopped
+
+    def _remove_stopped_daemon_publication(self, stopped_lock: dict[str, Any]) -> None:
+        """Remove only the old publication while serializing with replacements."""
+        with ExitStack() as release:
+            if not self._acquire_starter_lock():
+                return
+            release.callback(self._release_starter_lock)
+
+            lock = self.read_lock()
+            if lock is None or any(
+                lock.get(key) != stopped_lock.get(key)
+                for key in ("pid", "process_started_at")
+            ):
+                return
+
+            # The shared registry can be pruned later if another starter owns
+            # its barrier; taking it here never waits on the reverse order.
+            registry_path = self.get_registry_entry_path()
+            if registry_path.exists() and self._acquire_cross_runtime_startup_lock():
+                release.callback(self._release_cross_runtime_startup_lock)
+                entry = self._read_json_file(registry_path)
+                if entry is not None and entry.get("pid") in (None, lock.get("pid")):
+                    self.remove_registry_entry()
+            self.remove_lock()
