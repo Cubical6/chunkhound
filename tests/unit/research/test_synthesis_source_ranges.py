@@ -64,8 +64,47 @@ async def test_final_sources_only(stage, capturing_llm_manager):
         == current.split("\n\n---\n\n## Sources")[0]
     )
     assert "[1] a.py (400 chunks: L1-1, L2-2, L3-3, L4-4," in current
-    assert current.endswith("L399-399, L400-400)")
+    all_ranges = ", ".join(f"L{i}-{i}" for i in range(1, 401))
+    assert current.endswith(f"[1] a.py (400 chunks: {all_ranges})")
     assert "excluded" not in current.split("## Sources")[-1]
     service = SimpleNamespace(_citation_manager=CitationManager())
     gist = ContextManager(service).build_exploration_gist({"chunks": chunks[:-1]})
     assert gist.endswith("L1-1, L2-2, L3-3, +397 more)")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["single", "map_reduce"])
+async def test_final_sources_show_unknown_bounds(stage, capturing_llm_manager):
+    manager, _ = capturing_llm_manager
+    path = "src/unknown.py"
+    files = {path: "source"}
+    chunks = [
+        {"file_path": path, "start_line": 80, "end_line": None, "content": "open end"},
+        {
+            "file_path": path,
+            "start_line": None,
+            "end_line": 12,
+            "content": "open start",
+        },
+        {"file_path": path, "start_line": None, "end_line": None, "content": "unknown"},
+    ]
+    context = ResearchContext(root_query="Explain synthesis of the selected lines")
+    budgets = {"output_tokens": 10000}
+    engine = SynthesisEngine(
+        manager,
+        database_services=object(),
+        parent_service=SimpleNamespace(_citation_manager=CitationManager()),
+    )
+    if stage == "single":
+        answer = await engine._single_pass_synthesis(chunks, files, context, budgets)
+    else:
+        cluster = ClusterGroup(
+            cluster_id=0, file_paths=[path], files_content=files, total_tokens=100
+        )
+        result = await engine._map_synthesis_on_cluster(
+            cluster, chunks, context, budgets, total_input_tokens=100
+        )
+        answer = await engine._reduce_synthesis(
+            [result], chunks, files, context, budgets
+        )
+    assert answer.endswith("[1] unknown.py (3 chunks: L?-12, L?-?, L80-?)")

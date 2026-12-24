@@ -42,6 +42,8 @@ from urllib.parse import urlparse
 
 from loguru import logger
 
+from chunkhound.services.research.shared.file_reader import BudgetedSourceExcerpt
+
 # Pre-compiled regex patterns for citation processing
 _CITATION_PATTERN = re.compile(r"\[\d+\]")  # Matches [N] citations
 
@@ -369,14 +371,23 @@ class CitationManager:
             chunks_by_file[file_path].append(chunk)
 
         def format_ranges(selected: list[dict[str, Any]]) -> str:
+            """Display selected line ranges in source order."""
+
             def start_key(chunk: dict[str, Any]) -> int:
+                """Sort unknown positions before known positions."""
                 start = chunk.get("start_line")
                 return start if isinstance(start, int) else 0
+
+            def format_bound(chunk: dict[str, Any], key: str) -> str:
+                """Display unknown bounds in the final answer."""
+                bound = chunk.get(key, "?")
+                return "?" if show_all_ranges and bound is None else str(bound)
 
             ordered = sorted(selected, key=start_key)
             visible = ordered if show_all_ranges else ordered[:3]
             ranges = [
-                f"L{chunk.get('start_line', '?')}-{chunk.get('end_line', '?')}"
+                f"L{format_bound(chunk, 'start_line')}"
+                f"-{format_bound(chunk, 'end_line')}"
                 for chunk in visible
             ]
             if len(ordered) > len(visible):
@@ -455,8 +466,10 @@ class CitationManager:
 
                         range_str = format_ranges(file_chunks)
                         line += f" ({chunk_count} chunks: {range_str})"
-                    else:
-                        # Full file analyzed without specific chunks
+                    elif not (
+                        show_all_ranges
+                        and isinstance(files[node.full_path], BudgetedSourceExcerpt)
+                    ):
                         line += " (full file)"
 
                 footer_lines.append(line)
@@ -488,7 +501,9 @@ class CitationManager:
                 file_chunks = chunks_by_file[file_path]
                 range_str = format_ranges(file_chunks)
                 line += f" ({len(file_chunks)} chunks: {range_str})"
-            else:
+            elif not (
+                show_all_ranges and isinstance(files[file_path], BudgetedSourceExcerpt)
+            ):
                 line += " (full file)"
             footer_lines.append(line)
 
