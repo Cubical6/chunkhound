@@ -840,7 +840,8 @@ async def test_failed_merge_warns(cli, capsys):
         [e for e in model.elements if e.kind == "container" and "fallback" in e.markers]
     )
     assert count > 0
-    assert f"C4: {count} elements via fallback (not stored)" in capsys.readouterr().out
+    warning = f"C4: {count} elements or classifications via fallback (not stored)"
+    assert warning in capsys.readouterr().out
     document = json.loads((cli.repo / LOCK_RELATIVE_PATH).read_text())
     assert document["scopes"]["/"]["components"] == {}
     assert document["scopes"]["/"]["containers"]

@@ -149,9 +149,21 @@ async def test_three_bundled_shuffled_rounds(c4_llm_manager, scripted) -> None:
     assert await queue.drain() == 0
 
 
-async def test_failed_round_uses_remaining_votes(c4_llm_manager, scripted) -> None:
+@pytest.mark.parametrize(
+    ("error", "outcome"),
+    [
+        (TimeoutError(), "transient error"),
+        (
+            RuntimeError("Invalid JSON in structured output: malformed reply"),
+            "rejected (invalid answer schema)",
+        ),
+    ],
+)
+async def test_failed_round_uses_remaining_votes(
+    c4_llm_manager, scripted, error, outcome
+) -> None:
     replies = iter(
-        [answer(requests="storage_driver"), TimeoutError(), answer(requests="library")]
+        [answer(requests="storage_driver"), error, answer(requests="library")]
     )
 
     def respond(prompt):
@@ -162,16 +174,19 @@ async def test_failed_round_uses_remaining_votes(c4_llm_manager, scripted) -> No
 
     scripted.answers["classify"] = respond
     queue = RetryQueue()
+    llm = C4Llm(c4_llm_manager, concurrency=3, trial=False)
     result = await classify(
-        [ClassifyItem("requests", "dependency", {})],
-        llm=C4Llm(c4_llm_manager, concurrency=3, trial=False),
-        lock=None,
-        retries=queue,
+        [ClassifyItem("requests", "dependency", {})], llm=llm, lock=None, retries=queue
     )
+    assert llm.calls == 3
     assert result["requests"].value == "library"
     assert result["requests"].votes == ("storage_driver", None, "library")
     assert result["requests"].markers == ("disputed",)
+    assert not result["requests"].fallback
     assert await queue.drain() == 0
+    assert llm.calls == 3
+    line = next(line for line in llm.report_lines() if line.startswith("C4 classify:"))
+    assert f"#2 {outcome}" in line
 
 
 async def test_delayed_retry_repeats_bundled_vote_operation(
@@ -200,23 +215,34 @@ async def test_delayed_retry_repeats_bundled_vote_operation(
 
 
 @pytest.mark.parametrize(
-    "bad_answer",
+    ("bad_answer", "reason"),
     [
-        {"classifications": []},
-        answer(extra="library"),
-        {
-            "classifications": [
-                {"key": "requests", "value": "library"},
-                {"key": "requests", "value": "storage_driver"},
-            ]
-        },
-        answer(requests="yes"),
-        answer(requests="invented"),
-        {"unexpected": []},
+        ({"classifications": []}, "no valid candidate votes"),
+        (answer(extra="library"), "no valid candidate votes"),
+        (
+            {
+                "classifications": [
+                    {"key": "requests", "value": "library"},
+                    {"key": "requests", "value": "storage_driver"},
+                ]
+            },
+            "no valid candidate votes",
+        ),
+        (answer(requests="yes"), "no valid candidate votes"),
+        (answer(requests="invented"), "no valid candidate votes"),
+        ({"unexpected": []}, "invalid answer schema"),
+        (
+            {"classifications": [{"key": "requests", "value": None}]},
+            "invalid answer schema",
+        ),
+        (
+            {"classifications": [{"key": "requests", "value": 42}]},
+            "invalid answer schema",
+        ),
     ],
 )
 async def test_invalid_rounds_retry_then_fall_back(
-    c4_llm_manager, scripted, bad_answer
+    c4_llm_manager, scripted, bad_answer, reason
 ) -> None:
     scripted.answers["classify"] = bad_answer
     llm = C4Llm(c4_llm_manager, concurrency=3, trial=False)
@@ -227,6 +253,46 @@ async def test_invalid_rounds_retry_then_fall_back(
     assert llm.calls == 3
     assert await queue.drain() == 1
     assert llm.calls == 6
+    assert result["requests"].value == "library"
+    assert result["requests"].votes == (None,) * 3
+    assert result["requests"].markers == ("not_classified", "fallback")
+    assert result["requests"].fallback
+    line = next(line for line in llm.report_lines() if line.startswith("C4 classify:"))
+    assert line.count(f"rejected ({reason})") == 6
+
+
+@pytest.mark.parametrize("bad_value", ["saas", "", "yes"])
+async def test_invalid_vote_retries_only_its_key(
+    c4_llm_manager, scripted, bad_value
+) -> None:
+    items = [
+        ClassifyItem("requests", "dependency", {}),
+        ClassifyItem("web", "container", {}),
+        ClassifyItem("db", "storage", {}),
+    ]
+    values = {"requests": bad_value, "web": "yes", "db": "yes"}
+    seen = []
+
+    def respond(prompt: str) -> dict[str, Any]:
+        keys = [item["key"] for item in items_from_prompt(prompt)]
+        seen.append(sorted(keys))
+        return answer(**{key: values[key] for key in keys})
+
+    scripted.answers["classify"] = respond
+    llm = C4Llm(c4_llm_manager, concurrency=3, trial=False)
+    queue = RetryQueue()
+    result = await classify(items, llm=llm, lock=None, retries=queue)
+    assert llm.calls == 3
+    assert seen == [["db", "requests", "web"]] * 3
+    assert set(result) == {"web", "db"}
+
+    assert await queue.drain() == 1
+    assert llm.calls == 6
+    assert seen[3:] == [["requests"]] * 3
+    for key in ("web", "db"):
+        assert result[key].value == "yes"
+        assert result[key].votes == ("yes",) * 3
+        assert not result[key].fallback
     assert result["requests"].value == "library"
     assert result["requests"].votes == (None,) * 3
     assert result["requests"].markers == ("not_classified", "fallback")
@@ -311,8 +377,20 @@ async def test_partial_votes_and_combined_missing_retry(c4_llm_manager, scripted
     assert "missing keys: 3 candidates" in line
 
 
-async def test_all_timeouts_fallback_per_item(c4_llm_manager, scripted) -> None:
-    scripted.answers["classify"] = TimeoutError()
+@pytest.mark.parametrize(
+    ("error", "outcome"),
+    [
+        (TimeoutError(), "transient error"),
+        (
+            RuntimeError("Invalid JSON in structured output: malformed reply"),
+            "rejected (invalid answer schema)",
+        ),
+    ],
+)
+async def test_all_failed_rounds_fallback_per_item(
+    c4_llm_manager, scripted, error, outcome
+) -> None:
+    scripted.answers["classify"] = error
     queue = RetryQueue()
     llm = C4Llm(c4_llm_manager, concurrency=3, trial=False)
     result = await classify(
@@ -321,11 +399,16 @@ async def test_all_timeouts_fallback_per_item(c4_llm_manager, scripted) -> None:
         lock=None,
         retries=queue,
     )
+    assert llm.calls == 3
+    assert not result
     assert await queue.drain() == 2
     assert result["requests"].value == "library"
     assert result["db"].value == "no"
     assert all(item.fallback for item in result.values())
+    assert await queue.drain() == 0
     assert llm.calls == 6
+    line = next(line for line in llm.report_lines() if line.startswith("C4 classify:"))
+    assert line.count(outcome) == 6
 
 
 @pytest.mark.parametrize("delayed", [False, True])
