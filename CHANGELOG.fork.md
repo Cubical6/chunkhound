@@ -48,6 +48,7 @@ wrote it.
 
 ## Fixed
 
+- **Directory globs match the files they name** — An include such as `src/**/*.php` now also selects files directly in `src/`, and an exclude with several folders, such as `**/public/bundles/**`, now works. Excludes still look only at folders inside the project.
 - **PHP statement names and includes** — File-level PHP statements are named after their call or assignment, such as `Route::get("/users")`, instead of a line number. `require` and `include` statements are imports, and research follows their paths, also with `__DIR__` and from the project root. A bare `<?= $title ?>` in a template is no longer a chunk. Re-index to refresh stored chunks.
 - **Right lines after a live update** — When an edit moves code without changing its text, realtime indexing now stores that code at its new line numbers and embeds it again, so search results and citations point at the right lines. An update of a single file also embeds exactly the chunks that changed.
 - **Merged and split chunks match their source lines** — A search hit in a split class no longer shows a docblock twice, and the text, line numbers and byte offsets of a chunk describe the same part of the file. Leading blank lines no longer shift line numbers. Run `chunkhound index --force-reindex` to refresh stored chunks (#60).
