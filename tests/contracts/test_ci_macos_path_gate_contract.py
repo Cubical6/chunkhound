@@ -1,16 +1,8 @@
-"""Behaviour contracts for the path-gated macOS CI work (issue #709).
+"""Preserve the upstream macOS path filter and its workflow wiring.
 
-GitHub bills macOS runner minutes at 10x, so ``ci.yml`` runs the macOS test
-shards only on PRs that touch macOS-sensitive paths, while pushes to main,
-merge-queue runs and manual dispatches always run them (``make dev`` and the
-cheaper checks stay on every PR).
-
-The gate is exercised rather than re-implemented: the ``changes`` job's
-detection script is run in a throwaway git repository, so a gate that would skip
-macOS where the issue requires it (or run it where it must be skipped) fails
-here.  The remaining job guards are pinned as the literal string the workflow
-writes, and the ``concurrency:`` strings are asserted literally in
-``tests/unit/test_docs_version_workflow_contract.py``.
+The fork skips the detection job on PRs, but retains its upstream path filter
+for easier syncs. Run the actual script in a throwaway repository to cover both
+its retained PR behavior and the fast path used by full runs.
 """
 
 from __future__ import annotations
@@ -33,19 +25,18 @@ CI = ROOT / ".github" / "workflows" / "ci.yml"
 GATE_JOB = "changes"
 GATE_OUTPUT = "macos"
 MACOS_TEST_JOB = "tests-macos"
-# The cheap macOS signal: it must keep running on every PR (issue item A5), so
-# only its wheel-smoke step is main/dispatch-only (item B2).
-CHEAP_MACOS_JOB = "native-dev-macos"
+NATIVE_MACOS_JOB = "native-dev-macos"
 
 # The guards the workflow states, pinned as written.
 GATE_CONDITION = (
-    "github.event_name != 'pull_request' || needs.changes.outputs.macos == 'true'"
+    "${{ !cancelled() && (github.event_name != 'pull_request' "
+    "|| needs.changes.outputs.macos == 'true') }}"
 )
 MAIN_PUSH_ONLY = (
     "github.repository == 'chunkhound/chunkhound' && github.event_name == 'push' "
     "&& github.ref == 'refs/heads/main'"
 )
-PR_ONLY = "github.event_name != 'pull_request'"
+NON_PR_ONLY = "github.event_name != 'pull_request'"
 LINUX_ONLY = "matrix.os != 'windows-latest'"
 WINDOWS_ONLY = "matrix.os == 'windows-latest'"
 
@@ -256,12 +247,13 @@ def test_gate_skips_macos_for_a_docs_only_pull_request(tmp_path: Path) -> None:
     assert outputs.get(GATE_OUTPUT) == "false"
 
 
-@pytest.mark.parametrize("event_name", ["push", "workflow_dispatch", "merge_group"])
+@pytest.mark.parametrize(
+    "event_name", ["schedule", "workflow_dispatch", "merge_group", "push"]
+)
 def test_gate_runs_macos_off_pull_requests_without_a_base_ref(
     tmp_path: Path, event_name: str
 ) -> None:
-    # No origin remote and no base branch: main pushes, the merge queue (the last
-    # gate before main) and manual dispatches must not need one.
+    # No origin remote or base branch: full runs must not need either.
     repo = tmp_path / "repo"
     _init_repo(repo)
 
@@ -321,31 +313,33 @@ def test_every_gate_pathspec_is_covered_by_a_case() -> None:
 def test_macos_test_shards_are_a_job_gated_by_the_changes_output() -> None:
     job = _jobs()[MACOS_TEST_JOB]
 
-    # A job-level `if` reports the skipped legs as "skipped" rather than
-    # dropping them from the checks list (item A4), reading the gate's output
-    # (item A3).
+    # Wait for the detector's output without requiring it to succeed on full runs.
+    assert _jobs()[GATE_JOB]["if"] == NON_PR_ONLY
     assert _needs(job) == [GATE_JOB]
     assert job["if"] == GATE_CONDITION
+    assert job["name"] == (
+        "tests (${{ matrix.os }}, ${{ matrix.python }}, ${{ matrix.split }})"
+    )
 
 
 def test_the_macos_wheel_smoke_runs_off_pull_requests_only() -> None:
+    job = _jobs()[NATIVE_MACOS_JOB]
     builds = [
         step
-        for step in _jobs()[CHEAP_MACOS_JOB]["steps"]
+        for step in job["steps"]
         if str(step.get("uses", "")).endswith("/build-native-wheel")
     ]
 
-    # Item B2: PRs run `make dev` (+ `make rust-test`), main keeps the wheel
-    # smoke. The step stays in the YAML so the watchman contract still finds it.
+    assert job["if"] == NON_PR_ONLY
     assert len(builds) == 1
     assert builds[0]["with"]["out-dir"] == "native-dist"
-    assert builds[0]["if"] == PR_ONLY
+    assert builds[0]["if"] == NON_PR_ONLY
 
 
 def test_alpha_gate_waits_for_the_macos_jobs_on_main_pushes() -> None:
     job = _jobs()["alpha-current-main"]
 
-    assert {MACOS_TEST_JOB, CHEAP_MACOS_JOB} <= set(_needs(job))
+    assert {MACOS_TEST_JOB, NATIVE_MACOS_JOB} <= set(_needs(job))
     assert job["if"] == MAIN_PUSH_ONLY
     assert _jobs()["release-alpha"]["needs"] == "alpha-current-main"
 
@@ -371,15 +365,24 @@ def test_rust_lint_is_linux_only_while_cargo_test_keeps_windows() -> None:
 # --- the duplicated job body has to stay in sync -------------------------------
 
 
-def _step_definitions(job_name: str) -> list[dict[str, Any]]:
-    return [
-        {key: step[key] for key in ("name", "uses", "run", "if", "with") if key in step}
-        for step in cast(list[dict[str, Any]], _jobs()[job_name]["steps"])
-    ]
-
-
 def test_macos_shards_run_the_same_steps_as_the_other_platforms() -> None:
-    # `tests-macos` repeats the `tests` steps verbatim and its own comment says
-    # they are "kept in sync" by hand.  Until the two share a composite action,
-    # pin them to each other so a later fix to one job cannot miss the other.
-    assert _step_definitions(MACOS_TEST_JOB) == _step_definitions("tests")
+    # Until the jobs share a composite action, pin the steps to each other so
+    # a later fix to one job cannot miss the other.
+    jobs = _jobs()
+    linux = jobs["tests"]["steps"]
+    macos = jobs[MACOS_TEST_JOB]["steps"]
+    [collection] = [
+        step for step in macos if step.get("name") == "Test collection check"
+    ]
+    macos.remove(collection)
+
+    [retry] = [step for step in linux if step.get("name") == "Run tests"]
+    command = retry["with"]["command"]
+    for linux_option, macos_option in (
+        (" --ci-splits 6 ", " --ci-splits 3 "),
+        (" --keep-completed-failure -- ", " -- "),
+    ):
+        assert command.count(linux_option) == 1, linux_option
+        command = command.replace(linux_option, macos_option, 1)
+    retry["with"]["command"] = command
+    assert macos == linux

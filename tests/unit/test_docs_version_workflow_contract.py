@@ -680,8 +680,7 @@ class TestDocsVersionWorkflowContract:
         concurrency = cast(dict[str, Any], workflow.get("concurrency", {}))
 
         # PR runs are grouped by ref so a newer push cancels the superseded run;
-        # main builds keep a per-run group so they never replace each other
-        # before allocating an alpha.
+        # full runs keep a per-run group so they never replace each other.
         assert concurrency["group"] == (
             "ci-${{ github.event_name == 'pull_request' && github.ref"
             " || github.run_id }}"
