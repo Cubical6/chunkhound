@@ -48,7 +48,7 @@ namespace App\X {
 }
 """,
             [(2, 2), (3, 4)],
-            [r"namespace App\X", "use App\\A;\nuse App\\B;"],
+            [r"namespace App\X", "use App\\A;\n    use App\\B;"],
             [("namespace", r"App\X"), ("use", None)],
             ["return new A();", "return new B();"],
             id="braced-namespace",
@@ -184,7 +184,7 @@ def test_php_namespace_imports_preserve_each_block(second_name, second_use):
 
 
 def test_php_namespace_body_statements_are_indexed():
-    statements = ["$x = compute();", 'require_once "x.php";', "return [1,2];"]
+    statements = ["$x = compute();", '$y = require_once "x.php";', "return [1,2];"]
     chunks = parse_php("<?php\nnamespace A {\n" + "\n".join(statements) + "\n}")
     for line, statement in enumerate(statements, 3):
         assert any(
