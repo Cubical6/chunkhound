@@ -19,6 +19,7 @@ from chunkhound.code_mapper.c4.llm import (
     load_c4_prompt,
 )
 from chunkhound.code_mapper.c4.model import Marker, ScopeLock
+from chunkhound.services.extraction.errors import is_unreadable
 
 CLASSIFY_BATCH_SIZE = 25
 
@@ -41,7 +42,7 @@ class Classification:
 class _Vote(BaseModel):
     model_config = ConfigDict(extra="forbid")
     key: str
-    value: Literal["library", "external_system", "storage_driver", "yes", "no"]
+    value: str
 
 
 class _ClassifyAnswer(BaseModel):
@@ -109,15 +110,25 @@ async def _round(
     seed: int,
     report: StepReport,
 ) -> dict[str, str]:
+    """Keep valid votes and contain unreadable answers to a single round."""
     shuffled = list(items)
     random.Random(seed).shuffle(shuffled)
     prompt = template + "\nItems:\n" + json.dumps([asdict(item) for item in shuffled])
     index = len(report.outcomes)
     try:
         with report.attempt():
-            answer = await llm.call(
-                "classify", _ClassifyAnswer, prompt, provider="utility"
-            )
+            try:
+                answer = await llm.call(
+                    "classify", _ClassifyAnswer, prompt, provider="utility"
+                )
+            except TransientStepError:
+                raise
+            except Exception as exc:
+                if is_unreadable(exc):
+                    raise AnswerRejectedError(
+                        "classify: invalid answer schema"
+                    ) from exc
+                raise
             values = _validate(answer, items)
             if not values:
                 raise AnswerRejectedError("classify: no valid candidate votes")
