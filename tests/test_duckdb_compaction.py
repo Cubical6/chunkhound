@@ -1393,8 +1393,8 @@ class TestHNSWCatalogAwareContracts:
                     tmp_path / "custom_drop.duckdb", base_directory=tmp_path
                 )
                 db.connect()
-            else:
-                db.ensure_all_hnsw_indexes()
+                assert db.get_existing_vector_indexes() == []
+            db.ensure_all_hnsw_indexes()
             indexes = db.get_existing_vector_indexes()
             assert [(i["index_name"], i["metric"]) for i in indexes] == [
                 ("alt_live_idx", "ip")
@@ -3623,7 +3623,7 @@ def test_pending_metric_wins_over_live_replacement(
                 db.compact_database()
             db.disconnect()
             if recovery == "compact":
-                # Verify the published file before provider connect can replay anything.
+                # Verify compaction restored the journaled metric in the published file.
                 assert "chunkhound_hnsw_rebuild" not in _fetch_table_names(path)
                 with duckdb.connect(str(path)) as conn:
                     conn.execute("LOAD vss")
@@ -3633,6 +3633,9 @@ def test_pending_metric_wins_over_live_replacement(
                     ).fetchall() == [("ip",)]
             db = DuckDBProvider(path, base_directory=tmp_path)
             db.connect()
+            if recovery == "reopen":
+                assert db.get_existing_vector_indexes()[0]["metric"] == "cosine"
+                db.ensure_all_hnsw_indexes()
         assert db.get_existing_vector_indexes()[0]["metric"] == "ip"
     finally:
         db.disconnect()
@@ -3756,8 +3759,9 @@ def test_replay_discards_duplicate_index_names(file_backed_db: DuckDBProvider) -
     }
 
 
-def test_open_recovers_replayable_indexes_when_journal_has_stale_rows(
-    populated_db: DuckDBProvider, tmp_path: Path
+@pytest.mark.parametrize("repair_schema", [False, True], ids=["canonical", "repair"])
+def test_open_leaves_stale_journal_rows_for_scan_replay(
+    populated_db: DuckDBProvider, tmp_path: Path, repair_schema: bool
 ) -> None:
     db = populated_db
     _seed_embedding_dims_3(db)
@@ -3765,6 +3769,10 @@ def test_open_recovers_replayable_indexes_when_journal_has_stale_rows(
         pytest.skip("DuckDB HNSW indexes are unavailable in this environment")
     db.execute_query("DROP INDEX idx_hnsw_3")
     db.execute_query("DROP TABLE embeddings_16")
+    if repair_schema:
+        db.execute_query("CREATE TABLE embeddings_copy AS SELECT * FROM embeddings_3")
+        db.execute_query("DROP TABLE embeddings_3")
+        db.execute_query("ALTER TABLE embeddings_copy RENAME TO embeddings_3")
     _seed_hnsw_rebuild_journal(
         db,
         ("idx_hnsw_3", "embeddings_3", "ip"),
@@ -3776,14 +3784,64 @@ def test_open_recovers_replayable_indexes_when_journal_has_stale_rows(
     reopened = DuckDBProvider(path, base_directory=tmp_path)
     reopened.connect()
     try:
-        assert [(i["index_name"], i["metric"]) for i in reopened.get_existing_vector_indexes()] == [
-            ("idx_hnsw_3", "ip")
-        ]
+        assert reopened.get_existing_vector_indexes() == []
+        rows = reopened.execute_query("SELECT * FROM chunkhound_hnsw_rebuild")
+        pending = {
+            row["index_name"]: (row["table_name"], row["metric"]) for row in rows
+        }
+        assert pending == {
+            "idx_hnsw_3": ("embeddings_3", "ip"),
+            "idx_hnsw_16": ("embeddings_16", "cosine"),
+            "unknown": ("embeddings_3", "bad"),
+        }
+
+        reopened.ensure_all_hnsw_indexes()
+        indexes = reopened.get_existing_vector_indexes()
+        assert [(i["index_name"], i["metric"]) for i in indexes] == [("idx_hnsw_3", "ip")]
         assert reopened.get_stats()["embeddings"] == 1
         remaining = reopened.execute_query(
             "SELECT index_name FROM chunkhound_hnsw_rebuild"
         )
         assert remaining == [{"index_name": "unknown"}]
+    finally:
+        reopened.disconnect()
+
+
+def test_search_and_delete_leave_pending_hnsw_rebuild_for_scan(
+    file_backed_db: DuckDBProvider, tmp_path: Path
+) -> None:
+    db = file_backed_db
+    _, survivor = _seed_embedding_dims_3(db)
+    _, deleted = _seed_embedding_dims_3(db, "deleted.py")
+    db.execute_query("DROP INDEX idx_hnsw_3")
+    _seed_hnsw_rebuild_journal(db, ("custom_ip", "embeddings_3", "ip"))
+    path = db.db_path
+    db.disconnect()
+
+    reopened = DuckDBProvider(path, base_directory=tmp_path)
+    reopened.connect()
+    try:
+        journal_query = "SELECT * FROM chunkhound_hnsw_rebuild"
+        pending = [
+            {"index_name": "custom_ip", "table_name": "embeddings_3", "metric": "ip"}
+        ]
+        results, pagination = reopened.search_semantic([0.1, 0.2, 0.3], "test", "mini")
+        assert {hit["chunk_id"] for hit in results} == {survivor, deleted}
+        assert pagination["total"] == 2
+        assert reopened.get_existing_vector_indexes() == []
+        assert reopened.execute_query(journal_query) == pending
+
+        reopened.delete_chunks_batch([deleted])
+        assert reopened.get_existing_vector_indexes() == []
+        assert reopened.execute_query(journal_query) == pending
+        assert reopened.execute_query("SELECT chunk_id FROM embeddings_3") == [
+            {"chunk_id": survivor}
+        ]
+
+        reopened.ensure_all_hnsw_indexes()
+        indexes = reopened.get_existing_vector_indexes()
+        assert [(i["index_name"], i["metric"]) for i in indexes] == [("custom_ip", "ip")]
+        assert "chunkhound_hnsw_rebuild" not in _fetch_table_names(path)
     finally:
         reopened.disconnect()
 
@@ -3958,7 +4016,7 @@ def test_file_delete_rollback_restores_rows_without_metric_pragma(
 
 
 @pytest.mark.parametrize("operation", ["delete_chunks", "delete_files"])
-def test_interrupted_delete_rebuild_recovers_exact_index_on_reopen(
+def test_interrupted_delete_rebuild_recovers_exact_index_on_scan_replay(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str
 ) -> None:
     db_path = tmp_path / "interrupted_delete.duckdb"
@@ -3977,12 +4035,12 @@ def test_interrupted_delete_rebuild_recovers_exact_index_on_reopen(
         original_indexes = db.get_existing_vector_indexes()
 
         def unavailable(*args: Any) -> None:
-            raise duckdb.IOException("cannot rebuild index until reopen")
+            raise duckdb.IOException("cannot rebuild index during delete")
 
         with monkeypatch.context() as fault:
             fault.setattr(db, "_executor_recreate_vector_index_from_info", unavailable)
             error = RuntimeError if operation == "delete_files" else duckdb.IOException
-            with pytest.raises(error, match="cannot rebuild index until reopen"):
+            with pytest.raises(error, match="cannot rebuild index during delete"):
                 if operation == "delete_files":
                     db.delete_files_batch(["dims3.py"])
                 else:
@@ -3994,6 +4052,8 @@ def test_interrupted_delete_rebuild_recovers_exact_index_on_reopen(
     reopened = DuckDBProvider(db_path, base_directory=tmp_path)
     reopened.connect()
     try:
+        assert reopened.get_existing_vector_indexes() == []
+        reopened.ensure_all_hnsw_indexes()
         assert reopened.get_existing_vector_indexes() == original_indexes
         expected = 2 if operation == "delete_files" else 1
         assert _fetch_scalar(db_path, "SELECT COUNT(*) FROM embeddings_3") == expected
