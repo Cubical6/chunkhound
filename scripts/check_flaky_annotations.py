@@ -109,7 +109,7 @@ def main() -> None:
     print("FLAKY ANNOTATION REQUIRED", file=sys.stderr)
     print("=" * 60, file=sys.stderr)
     print(
-        "The following test(s) failed on both CI attempts but lack a '# flaky: reason' annotation.\n"
+        "The following test(s) failed in CI but lack a '# flaky: reason' annotation.\n"
         "Add the annotation to unblock the PR and register the test as known flaky debt.\n",
         file=sys.stderr,
     )

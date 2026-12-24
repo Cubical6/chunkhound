@@ -14,8 +14,8 @@ file wins.
   or a one-line docs fix, goes through a pull request.
 - GitHub enforces this with the ruleset `main: PR only`: a pull request is
   required (no approval needed), force pushes and deletion are blocked, and
-  the checks of the `CI` workflow must pass (see "Tests" below). Do not change
-  or disable the ruleset without the user's approval.
+  the `pr-checks` job of the `CI` workflow must pass (see "Tests" below). Do
+  not change or disable the ruleset without the user's approval.
 - An agent opens pull requests but never merges one. The user reviews every
   pull request, also a sync, and merges it or explicitly says "merge #N" for
   that pull request after reviewing it. Approval to push or to open a pull
@@ -31,13 +31,31 @@ file wins.
 
 ## Tests
 
-The full suite runs on GitHub Actions in the `CI` workflow (`ci.yml`), on
-every pull request and every push to `main`: Linux, macOS and Windows, each in
-three shards, plus the Rust checks, the Watchman runtime validation and the
-site build. The site tests (`tests/site`) run only on Linux, in their own
-`site-tests` job of three shards. The shards hold an equal number of tests,
-dealt round-robin in collection order (`--ci-splits`/`--ci-group`, plugin
-`scripts/pytest_equal_shard.py`). The workflows that stay on are `CI` and the fork's own
+The tests run on GitHub Actions in the `CI` workflow (`ci.yml`), in two sizes:
+
+| Run | When | What |
+|---|---|---|
+| Pull request | Every push to a pull request | Linux only: the tests in six shards, `test-collection`, the site build and site tests, the Rust checks, `pathspec-1x` and the Watchman runtime validation. |
+| Full | Every night on `main`, by hand, and in a merge queue | The same, plus the tests on macOS and Windows in three shards each, the Rust and Watchman checks on Windows, the native build on macOS, and the wheel checks. |
+
+A push to `main` starts no `CI` run. A failure that occurs only on Windows or
+macOS, or in a wheel other than the Linux one that the Watchman job builds,
+therefore shows in the nightly run, not in the pull request. To start a full run by hand:
+
+```bash
+gh workflow run ci.yml -R Cubical6/chunkhound --ref main
+```
+
+The site tests (`tests/site`) run only on Linux, in their own `site-tests` job
+of three shards. The shards hold an equal number of tests, dealt round-robin
+in collection order (`--ci-splits`/`--ci-group`, plugin
+`scripts/pytest_equal_shard.py`); `test-collection` checks for the six Linux
+shards that together they hold every test once. In the Linux `tests` job a
+failing test is repeated at most twice on its own (`--reruns 2`), and the shard
+is not run again after ordinary test failures, only after a timeout, a crash or
+another pytest error, such as a failed collection.
+
+The workflows that stay on are `CI` and the fork's own
 `Fork rolling release`, `Fork stable promotion` and `Fork upstream watch`.
 `Minimal`, `Deprecate`, `Release` and `RC Release` are disabled. Do not delete
 `ci.yml` or the other upstream workflows: they are upstream files, and deleting
@@ -47,8 +65,10 @@ the user's approval.
 - Locally, before every commit: the smoke suite, plus the tests of what you
   changed (`make rust-test` when Rust code or the native extension changed).
   Do not run the full suite locally as a gate; CI does that.
-- The ruleset `main: PR only` requires the `CI` checks, so a pull request
-  with red CI cannot be merged. Find the cause in the failed run
+- The ruleset `main: PR only` requires one check, `pr-checks`. That job fails
+  unless every job of the pull request run succeeded, so a pull request with
+  red CI cannot be merged. A new job that runs on pull requests must be added
+  to the `needs` of `pr-checks`. Find the cause in the failed run
   (`gh run view <id> -R Cubical6/chunkhound --log-failed`), fix it and push
   again. Rerun a failed job only when the failure is a runner problem
   unrelated to the code, and say so in the pull request.
@@ -181,7 +201,7 @@ git merge upstream/main
 2. Read what came in (`git log --oneline --first-parent origin/main..upstream/main`
    before the merge). For each open fork issue and fork branch, check whether
    upstream now covers it; close the issue or drop the branch if it does.
-3. Run the smoke suite locally and let CI run the full suite (see "Tests").
+3. Run the smoke suite locally and let CI run the Linux checks (see "Tests").
    When a test fails, check whether it also fails on upstream's `main` (its
    own CI runs, or the test run locally there): a failure that also occurs
    there belongs in a fork issue, not in the sync. Because the ruleset
@@ -244,8 +264,9 @@ not a decision: sync according to "Syncing upstream" above.
 
 There is nothing to start. Because every merge is published, merge only what
 can be installed: CI is green and no phase of a larger plan is half done.
-After a merge, check that the `Fork rolling release` run and the `CI` run on
-`main` succeeded. If one failed, repairing it comes before other work.
+After a merge, check that the `Fork rolling release` run succeeded, and the
+next day that the nightly `CI` run on `main` did. If one failed, repairing it
+comes before other work.
 
 ### Stable: when to promote
 
@@ -254,8 +275,11 @@ Propose a promotion to the user when all of these hold:
 1. There is a reason: an upstream release was synced into `main`, a fix for a
    fork issue labelled `bug` was merged, or a feature the user asked for is
    complete.
-2. The `Fork rolling release` run and the `CI` run for that commit
-   succeeded. A failure that was let through (a `# flaky:` annotation, a
+2. The `Fork rolling release` run and a full `CI` run for that commit
+   succeeded. `fork-promote.yml` checks the full run and refuses without it; a
+   pull request run does not count. If the nightly run did not cover the
+   commit, start one:
+   `gh workflow run ci.yml -R Cubical6/chunkhound --ref fork-latest`. A failure that was let through (a `# flaky:` annotation, a
    rerun job) also fails on upstream at the upstream commit last merged.
    Upstream's `main` is sometimes red itself; compare, do not ignore.
 3. The `fork-latest` build was installed and used on a real repository:
@@ -282,8 +306,8 @@ gh workflow run fork-promote.yml -R Cubical6/chunkhound -f commit=<full sha of f
 The run waits for approval in the `fork-stable` environment: approve it in
 the run's page on GitHub (Review deployments) or with `gh run view <id> -R
 Cubical6/chunkhound --web`. The workflow refuses when `commit` is not the
-commit `fork-latest` was built from, and when a release for that version
-already exists, so a build that arrived in the meantime is never promoted by
+commit `fork-latest` was built from, when that commit has no green full `CI`
+run, and when a release for that version already exists, so a build that arrived in the meantime is never promoted by
 accident and a stable release is never overwritten.
 
 Older `fork-latest` builds are not kept, but every stable release is. To go

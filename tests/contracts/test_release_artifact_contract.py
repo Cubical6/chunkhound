@@ -430,7 +430,12 @@ def test_release_workflows_keep_native_first_and_isolate_alpha_approvals():
     assert "scripts/validate_release_wheels.py" in wheel_gate["run"]
     assert "--main-dist main-dist --native-dist native-dist" in wheel_gate["run"]
     ci = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
-    assert ci[True]["push"]["branches"] == ["main"]
+    assert ci[True] == {
+        "schedule": [{"cron": "17 2 * * *"}],
+        "pull_request": None,
+        "merge_group": None,
+        "workflow_dispatch": None,
+    }
     assert "alpha-current-main" in ci["jobs"]
     assert ci["jobs"]["alpha-current-main"]["outputs"]["publish"] == (
         "${{ steps.current.outputs.publish }}"

@@ -34,6 +34,7 @@ _REJECTION_RULES = frozenset(
         "invalid answer schema",
         "every candidate key must occur exactly once",
         "invalid candidate vote",
+        "no valid candidate votes",
         "answer places no group",
         "every fingerprint must occur exactly once",
         "no proposed item has a literal quote",
