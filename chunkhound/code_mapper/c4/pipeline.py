@@ -840,6 +840,8 @@ async def finish_c4(
     )
     await retries.drain()
     fallback_count = sum("fallback" in element.markers for element in elements)
+    # Classification fallbacks never produce elements, so there is no double count.
+    fallback_count += sum(value.fallback for value in draft.classifications.values())
     model = C4Model(
         run=RunInfo(
             id="",
