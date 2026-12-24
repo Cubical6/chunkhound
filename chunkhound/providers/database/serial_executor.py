@@ -32,6 +32,34 @@ class DatabaseRustPipelineInProgressError(DatabaseTemporarilyUnavailableError):
     currently owns write access to the database file."""
 
 
+class DatabaseOperationTimeoutError(TimeoutError):
+    """Report an expired wait and whether the operation can still finish."""
+
+    def __init__(self, operation_name: str, *, may_still_complete: bool) -> None:
+        """Describe whether the caller can rule out later execution."""
+        self.may_still_complete = may_still_complete
+        outcome = (
+            "it may still complete"
+            if may_still_complete
+            else "it never started and will not run"
+        )
+        super().__init__(f"Operation '{operation_name}' timed out: {outcome}")
+
+
+# Connection and transaction operations open or close state that callers rely on.
+# The embedding upsert is idempotent and its caller may not report the timeout;
+# dropping the queued write would silently lose embeddings.
+_KEEP_QUEUED_ON_TIMEOUT = frozenset(
+    {
+        "connect",
+        "disconnect",
+        "commit_transaction",
+        "rollback_transaction",
+        "insert_embeddings_batch",
+    }
+)
+
+
 COMPACTION_OPERATION_TIMEOUT_SECONDS = 660.0
 
 
@@ -297,6 +325,9 @@ class SerialDatabaseExecutor:
 
         Returns:
             The result of the operation, fully materialized
+
+        Raises:
+            DatabaseOperationTimeoutError: If the wait expires without an outcome.
         """
 
         self._raise_if_db_unavailable_before_submit(
@@ -332,11 +363,21 @@ class SerialDatabaseExecutor:
         try:
             result = future.result(timeout=timeout_s)
         except concurrent.futures.TimeoutError:
-            logger.error(
-                f"Database operation '{operation_name}' timed out after "
-                f"{timeout_s} seconds"
-            )
-            raise TimeoutError(f"Operation '{operation_name}' timed out")
+            if future.done():
+                # The operation may have raised its own timeout or just finished.
+                result = future.result()
+            else:
+                cancelled = (
+                    operation_name not in _KEEP_QUEUED_ON_TIMEOUT and future.cancel()
+                )
+                error = DatabaseOperationTimeoutError(
+                    operation_name, may_still_complete=not cancelled
+                )
+                logger.error(
+                    f"Database operation '{operation_name}' timed out after "
+                    f"{timeout_s} seconds (may_still_complete={not cancelled})"
+                )
+                raise error from None
 
         self._maybe_run_sampled_auto_compaction(provider, operation_name)
         return result
@@ -477,15 +518,22 @@ class SerialDatabaseExecutor:
         """Get the last activity time from the executor thread.
 
         Returns:
-            Last activity timestamp, or None if no activity yet
+            Last activity timestamp, or None if unavailable
         """
 
-        def get_activity_time():
-            state = get_thread_local_state()
-            return state.get("last_activity_time", None)
+        def get_activity_time() -> float | None:
+            """Read the timestamp from the worker's own state."""
+            activity_time: float | None = get_thread_local_state().get(
+                "last_activity_time"
+            )
+            return activity_time
 
         try:
             future = self._db_executor.submit(get_activity_time)
-            return future.result(timeout=1.0)  # Quick operation, short timeout
+            try:
+                return future.result(timeout=1.0)  # Quick operation, short timeout
+            except concurrent.futures.TimeoutError:
+                future.cancel()
         except Exception:
             return None
+        return None
