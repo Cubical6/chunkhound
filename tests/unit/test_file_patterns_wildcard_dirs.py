@@ -1,3 +1,5 @@
+import ntpath
+import os
 import subprocess
 from pathlib import Path
 
@@ -116,6 +118,51 @@ def test_directory_globs_match_named_files(
 ) -> None:
     base = Path("/workspaces/project")
     assert matcher(base / relative_path, base, [pattern], {}) is expected
+
+
+@pytest.mark.parametrize(
+    ("pattern", "relative_path", "expected"),
+    [
+        ("**/build/**", "Build/Tasks.cs", False),
+        ("**/public/bundles/**", "public/bundles", False),
+        ("**/build/**", "build", False),
+        ("**/build/**", "src/build", False),
+        ("**/.venv*/**", ".venv-x", False),
+        ("**/.venv*/**", ".VENV-x/a.py", False),
+        ("**/public/bundles/**", "Public/Bundles/a.js", False),
+        ("**/build/**", "build/a.py", True),
+        ("**/build/**", "build/build", True),
+        ("**/public/bundles/**", "pkg/public/bundles/a.js", True),
+    ],
+)
+def test_directory_excludes_match_only_case_sensitive_folder_segments(
+    monkeypatch: pytest.MonkeyPatch, pattern: str, relative_path: str, expected: bool
+) -> None:
+    monkeypatch.setattr(os.path, "normcase", ntpath.normcase)
+    base = Path("/workspaces/project")
+    assert should_exclude_path(base / relative_path, base, [pattern], {}) is expected
+
+
+def test_git_discovery_applies_case_sensitive_folder_excludes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    for relative_path in (
+        "Build/Tasks.cs",
+        "public/bundles",
+        "pkg/build/out.py",
+        "pkg/public/bundles/app.js",
+    ):
+        path = repo / relative_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("content\n", encoding="utf-8")
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    monkeypatch.setattr(os.path, "normcase", ntpath.normcase)
+    files, _stats = list_repo_files_via_git(
+        repo, repo, ["**/*"], config_excludes=["**/build/**", "**/public/bundles/**"]
+    )
+    rels = sorted(path.relative_to(repo).as_posix() for path in files)
+    assert rels == ["Build/Tasks.cs", "public/bundles"], rels
 
 
 def test_git_discovery_keeps_files_directly_under_an_anchored_include(tmp_path: Path):

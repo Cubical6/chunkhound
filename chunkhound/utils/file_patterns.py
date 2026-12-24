@@ -12,7 +12,7 @@
 
 import logging
 import re
-from fnmatch import fnmatch, translate
+from fnmatch import fnmatchcase, translate
 from functools import lru_cache
 from pathlib import Path
 from re import Pattern
@@ -197,7 +197,7 @@ def should_exclude_path(
     """Check if a path should be excluded based on patterns.
 
     Args:
-        path: Path to check
+        path: File path to check
         base_dir: Base directory for relative path calculation
         patterns: Exclusion patterns to match against
         cache: Compiled pattern cache
@@ -221,10 +221,10 @@ def should_exclude_path(
             target_parts = tuple(part for part in target.split("/") if part)
             if not target_parts:
                 continue
-            parts = rel_path.parts
+            parts = rel_path.parts[:-1]
             for index in range(len(parts) - len(target_parts) + 1):
                 if all(
-                    fnmatch(part, pattern)
+                    fnmatchcase(part, pattern)
                     for part, pattern in zip(parts[index:], target_parts)
                 ):
                     return True
