@@ -617,7 +617,7 @@ async def test_call_report_counts_bundled_rounds_and_retry_outcome(
     line = next(line for line in lines if "C4 classify:" in line)
     assert cli.provider.calls["classify"] == 6
     assert "6 attempts" in line
-    assert "new candidates" in line
+    assert "batch 1/1:" in line
     assert line.count("transient error") == (3 if recover else 6)
     assert ("fallback" in line) is not recover
     assert ("accepted" in line) is recover
@@ -840,7 +840,8 @@ async def test_failed_merge_warns(cli, capsys):
         [e for e in model.elements if e.kind == "container" and "fallback" in e.markers]
     )
     assert count > 0
-    assert f"C4: {count} elements via fallback (not stored)" in capsys.readouterr().out
+    warning = f"C4: {count} elements or classifications via fallback (not stored)"
+    assert warning in capsys.readouterr().out
     document = json.loads((cli.repo / LOCK_RELATIVE_PATH).read_text())
     assert document["scopes"]["/"]["components"] == {}
     assert document["scopes"]["/"]["containers"]

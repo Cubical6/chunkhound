@@ -11,11 +11,18 @@ The FileReader class is responsible for efficiently loading file contents while 
 token limits and ensuring code completeness for better synthesis quality.
 """
 
+from __future__ import annotations
+
+import re
+from bisect import bisect_left
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from loguru import logger
 
+from chunkhound.core.types.common import Language
+from chunkhound.core.utils.chunk_utils import get_chunk_id
 from chunkhound.database_factory import DatabaseServices
 from chunkhound.services.research.shared.chunk_range import (
     expand_to_natural_boundaries,
@@ -57,13 +64,210 @@ async def resolve_source_text_async(provider: Any, file_path: str) -> str | None
     return resolve_source_text(provider, file_path)
 
 
-class BudgetedSourceExcerpt(str):
-    """Authoritative web evidence: synthesis must not rebuild it from chunks.
+_EXCERPT_SEPARATOR = "\n\n...\n\n"
+_LATER_DIFF_PART = re.compile(r" \(part (?:[2-9]|[1-9]\d+)\)$")
 
-    The marker lives on each value so aggregation and clustering can copy or
-    partition the source mapping without losing its budget semantics. Ordinary
-    code source strings retain their existing chunk/line-marker rendering.
-    """
+type _SnippetKey = tuple[str | None, int | str]
+type _SnippetSpan = tuple[int | None, int | None]
+
+
+class BudgetedSourceExcerpt(str):
+    """Carry synthesis evidence and its line coverage through source partitioning."""
+
+    line_spans: dict[str | None, list[tuple[int, int]]] | None
+    snippet_spans: dict[_SnippetKey, _SnippetSpan | None]
+
+    def __new__(
+        cls,
+        text: str,
+        line_spans: dict[str | None, list[tuple[int, int]]] | None = None,
+        snippet_spans: dict[_SnippetKey, _SnippetSpan | None] | None = None,
+    ) -> BudgetedSourceExcerpt:
+        """Attach revision coverage; absent coverage denotes a whole current source."""
+        excerpt = super().__new__(cls, text)
+        excerpt.line_spans = line_spans
+        excerpt.snippet_spans = snippet_spans if snippet_spans is not None else {}
+        return excerpt
+
+
+@dataclass(frozen=True)
+class _ExcerptSegment:
+    """Describe a contribution while the budgeted excerpt is being assembled."""
+
+    text: str
+    start_line: int | None
+    end_line: int | None
+    revision: str | None
+    line_format: Literal["web", "diff", "source"]
+    snippet_key: _SnippetKey | None = None
+    may_start_mid_line: bool = False
+
+
+def _snippet_key(chunk: dict[str, Any]) -> _SnippetKey:
+    """Identify a selected snippet without using its source text as a key."""
+    identifier = get_chunk_id(chunk)
+    if identifier is None:
+        identifier = id(chunk)
+    return chunk.get("source_revision"), identifier
+
+
+def _snippet_line_format(chunk: dict[str, Any]) -> Literal["web", "diff"]:
+    """Use the source line convention that assigned the snippet's bounds."""
+    if chunk.get("language") in (Language.GIT_DIFF, Language.GIT_DIFF.value):
+        return "diff"
+    return "web"
+
+
+def _diff_line_offsets(segment: _ExcerptSegment) -> list[int]:
+    """Locate the first source character of each attributable new-side line."""
+    offsets: list[int] = []
+    offset = 0
+    lines = segment.text.split("\n")
+    for i, line in enumerate(lines):
+        has_new_side_marker = line.startswith(("+", " "))
+        if has_new_side_marker and (i != 0 or not segment.may_start_mid_line):
+            if len(line) > 1 or i < len(lines) - 1:
+                offsets.append(offset + 1)
+        offset += len(line) + 1
+
+    start, end = segment.start_line, segment.end_line
+    if segment.may_start_mid_line and start is not None and end is not None:
+        advertised_lines = end - start + 1
+        # A deletion-only part can be anchored to one line, but cannot span
+        # multiple lines. A wider range can prove the leading fragment is new-side.
+        if advertised_lines > 1 and advertised_lines == len(offsets) + 1:
+            offsets.insert(0, int(lines[0].startswith(("+", " "))))
+    return offsets
+
+
+def _source_line_offsets(segment: _ExcerptSegment) -> list[int]:
+    """Locate source text before applying any character or token cut."""
+    if segment.line_format == "diff":
+        return _diff_line_offsets(segment)
+    if segment.line_format == "source":
+        length = len(segment.text)
+        return [0] + [
+            i + 1
+            for i, char in enumerate(segment.text)
+            if char == "\n" and i + 1 < length
+        ]
+    offsets = []
+    offset = 0
+    for line in segment.text.splitlines(keepends=True):
+        offsets.append(offset)
+        offset += len(line)
+    return offsets
+
+
+def _covered_span(segment: _ExcerptSegment, limit: int) -> _SnippetSpan | None:
+    """Anchor a cut to the end of the snippet, using its start only as a fallback."""
+    if not limit:
+        return None
+    start, end = segment.start_line, segment.end_line
+    if (
+        start is not None
+        and end is not None
+        and limit == len(segment.text)
+        and segment.line_format != "diff"
+    ):
+        return start, end
+    offsets = _source_line_offsets(segment)
+    seen = bisect_left(offsets, limit)
+    if not seen:
+        return None
+    if end is None:
+        return start, start + seen - 1 if start is not None else None
+    if start is None:
+        start = end - len(offsets) + 1
+    last = end - (len(offsets) - seen)
+    return (start, last) if last >= start else None
+
+
+def _record_surviving_spans(
+    spans: dict[str | None, list[tuple[int, int]]],
+    snippet_spans: dict[_SnippetKey, _SnippetSpan | None],
+    section: str,
+    segments: list[_ExcerptSegment],
+) -> None:
+    """Record coverage from a final prefix without counting inserted separators."""
+    offset = 0
+    for segment in segments:
+        if offset >= len(section):
+            break
+        length = len(segment.text)
+        covered = _covered_span(segment, min(length, len(section) - offset))
+        offset += length + len(_EXCERPT_SEPARATOR)
+        if segment.snippet_key is not None:
+            snippet_spans[segment.snippet_key] = covered
+        if covered is not None:
+            start, end = covered
+            if start is not None and end is not None:
+                spans.setdefault(segment.revision, []).append((start, end))
+
+
+def _merge_line_spans(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Combine overlapping and adjacent coverage without filling gaps."""
+    merged: list[tuple[int, int]] = []
+    for start, end in sorted(spans):
+        if merged and start <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def chunks_for_source_footer(
+    chunks: list[dict[str, Any]], files: dict[str, str]
+) -> list[dict[str, Any]]:
+    """Clip selected ranges to the same revision's evidence without mutating inputs."""
+    listed: list[dict[str, Any]] = []
+    for chunk in chunks:
+        excerpt = files.get(chunk.get("file_path") or chunk.get("path", ""))
+        if not isinstance(excerpt, BudgetedSourceExcerpt):
+            listed.append(chunk)
+            continue
+        revision = chunk.get("source_revision")
+        if excerpt.line_spans is None:
+            if revision is None:
+                listed.append(chunk)
+            continue
+        start: int | None = chunk.get("start_line")
+        end: int | None = chunk.get("end_line")
+        key = _snippet_key(chunk)
+        if key in excerpt.snippet_spans:
+            covered = excerpt.snippet_spans[key]
+            if covered is not None:
+                listed.append(_with_source_span(chunk, covered))
+            continue
+        if start is None and end is None:
+            continue
+        first, last = start, end
+        if start is None or end is None:
+            text = chunk.get("content") or chunk.get("code") or ""
+            segment = _ExcerptSegment(
+                text, start, end, revision, _snippet_line_format(chunk)
+            )
+            inferred = _covered_span(segment, len(text))
+            if inferred is not None:
+                first, last = inferred
+            else:
+                first = last = start if start is not None else end
+        if first is None or last is None:
+            continue
+        for span_start, span_end in excerpt.line_spans.get(revision, []):
+            clipped_start, clipped_end = max(first, span_start), min(last, span_end)
+            if clipped_start <= clipped_end:
+                listed.append(_with_source_span(chunk, (clipped_start, clipped_end)))
+    return listed
+
+
+def _with_source_span(chunk: dict[str, Any], span: _SnippetSpan) -> dict[str, Any]:
+    """Copy the surviving range without inventing a missing bound."""
+    return {
+        **chunk,
+        "start_line": span[0] if chunk.get("start_line") is not None else None,
+        "end_line": span[1] if chunk.get("end_line") is not None else None,
+    }
 
 
 async def read_transient_sources_with_budget(
@@ -98,37 +302,74 @@ async def read_transient_sources_with_budget(
             return bool(source_selector(chunk))
         return bool(source_selector)
 
-    def selected_excerpt(matches: list[dict[str, Any]], max_chars: int) -> str:
+    def selected_excerpt(
+        matches: list[dict[str, Any]], max_chars: int
+    ) -> tuple[str, list[_ExcerptSegment]]:
+        """Join authoritative snippets and locate their contributions."""
         pieces: list[str] = []
+        segments: list[_ExcerptSegment] = []
         remaining_chars = max_chars
         for match in matches:
             text = match.get("content") or match.get("code") or ""
             piece = text[:remaining_chars]
             if piece:
+                line_format = _snippet_line_format(match)
                 pieces.append(piece)
-                remaining_chars -= len(piece) + 7
+                segments.append(
+                    _ExcerptSegment(
+                        text,
+                        match.get("start_line"),
+                        match.get("end_line"),
+                        match.get("source_revision"),
+                        line_format,
+                        _snippet_key(match),
+                        line_format == "diff"
+                        and bool(_LATER_DIFF_PART.search(match.get("symbol") or "")),
+                    )
+                )
+                remaining_chars -= len(piece) + len(_EXCERPT_SEPARATOR)
             if remaining_chars <= 0:
                 break
-        return "\n\n...\n\n".join(pieces)[:max_chars]
+        return _EXCERPT_SEPARATOR.join(pieces)[:max_chars], segments
 
     def current_source_excerpt(
         source: str,
         matches: list[dict[str, Any]],
         file_path: str,
         max_chars: int,
-    ) -> str:
+    ) -> tuple[str, list[_ExcerptSegment]]:
+        """Join expanded working-tree snippets and locate their contributions."""
         lines = source.split("\n")
         pieces: list[str] = []
+        segments: list[_ExcerptSegment] = []
         for match in matches:
+            unlocated = (
+                match.get("start_line") is None and match.get("end_line") is None
+            )
             start_line = match.get("start_line", 1)
             end_line = match.get("end_line", start_line)
+            if start_line is None:
+                start_line = end_line if end_line is not None else 1
+            if end_line is None:
+                end_line = start_line
             expanded_start, expanded_end = expand_to_natural_boundaries(
                 lines, start_line, end_line, match, file_path
             )
             if expanded_start == 0 and expanded_end == 0:
                 continue
-            pieces.append("\n".join(lines[max(0, expanded_start - 1) : expanded_end]))
-        return "\n\n...\n\n".join(pieces)[:max_chars]
+            piece = "\n".join(lines[max(0, expanded_start - 1) : expanded_end])
+            pieces.append(piece)
+            segments.append(
+                _ExcerptSegment(
+                    piece,
+                    expanded_start,
+                    expanded_end - (lines[expanded_end - 1] == ""),
+                    None,
+                    "source",
+                    _snippet_key(match) if unlocated else None,
+                )
+            )
+        return _EXCERPT_SEPARATOR.join(pieces)[:max_chars], segments
 
     for path, matches in grouped.items():
         if byte_budget <= 0 or (remaining_tokens is not None and remaining_tokens <= 0):
@@ -141,9 +382,16 @@ async def read_transient_sources_with_budget(
         current_matches = [
             match for match in matches if not is_authoritative_source(match)
         ]
-        has_authoritative_source = bool(authoritative_matches)
-        mixed_evidence: tuple[str, str, str, str] | None = None
-        if has_authoritative_source:
+        # Snippets with the same advertised range can survive different cuts.
+        snippet_spans: dict[_SnippetKey, _SnippetSpan | None] = {
+            _snippet_key(match): None for match in authoritative_matches
+        }
+        historical_segments: list[_ExcerptSegment] = []
+        current_segments: list[_ExcerptSegment] = []
+        segments: list[_ExcerptSegment] = []
+        mixed_evidence = False
+        whole_source = False
+        if authoritative_matches:
             # Git history results already contain the requested revision's diff
             # hunks. They are authoritative evidence: consulting the working
             # tree here could substitute newer code or lose deleted files.
@@ -161,11 +409,11 @@ async def read_transient_sources_with_budget(
                     len(historical_label) + len(current_label) + len(section_separator)
                 )
                 evidence_chars = max(0, max_chars - label_chars)
-                historical = selected_excerpt(
+                historical, historical_segments = selected_excerpt(
                     authoritative_matches, evidence_chars // 2
                 )
                 source = await resolve_source_text_async(provider, path)
-                current = (
+                current, current_segments = (
                     current_source_excerpt(
                         source,
                         current_matches,
@@ -173,26 +421,23 @@ async def read_transient_sources_with_budget(
                         evidence_chars - len(historical),
                     )
                     if source
-                    else ""
+                    else ("", [])
                 )
                 if historical and current:
-                    mixed_evidence = (
-                        historical_label,
-                        historical,
-                        current_label,
-                        current,
-                    )
+                    mixed_evidence = True
                     excerpt = (
                         f"{historical_label}{historical}"
                         f"{section_separator}{current_label}{current}"
                     )[:max_chars]
                 elif historical:
-                    excerpt = selected_excerpt(authoritative_matches, max_chars)
+                    excerpt, segments = selected_excerpt(
+                        authoritative_matches, max_chars
+                    )
                 else:
-                    excerpt = current[:max_chars]
+                    excerpt, segments = current[:max_chars], current_segments
                 del source
             else:
-                excerpt = selected_excerpt(authoritative_matches, max_chars)
+                excerpt, segments = selected_excerpt(authoritative_matches, max_chars)
         else:
             # DB results in a mixed diff+DB search are ordinary current-source
             # matches. Read their source normally instead of treating the small
@@ -201,15 +446,19 @@ async def read_transient_sources_with_budget(
             if not source:
                 continue
             # Four bytes per Unicode code point is a conservative UTF-8 bound.
-            excerpt = (
-                source
-                if len(source) * 4 <= per_file
-                else current_source_excerpt(source, matches, path, max_chars)
-            )
+            whole_source = len(source) * 4 <= per_file
+            if whole_source:
+                excerpt = source
+                segments = [_ExcerptSegment(source, 1, None, None, "source")]
+            else:
+                excerpt, segments = current_source_excerpt(
+                    source, matches, path, max_chars
+                )
             del source
         if remaining_tokens is not None:
 
             def truncate_to_tokens(text: str, token_limit: int) -> str:
+                """Keep the longest prefix that fits the token allowance."""
                 low, high = 0, len(text)
                 while low < high:
                     middle = (low + high + 1) // 2
@@ -219,8 +468,7 @@ async def read_transient_sources_with_budget(
                         high = middle - 1
                 return text[:low]
 
-            if mixed_evidence is not None:
-                historical_label, historical, current_label, current = mixed_evidence
+            if mixed_evidence:
                 labels = historical_label + current_label + section_separator
                 label_tokens = llm.estimate_tokens(labels)
                 if label_tokens > remaining_tokens:
@@ -236,12 +484,27 @@ async def read_transient_sources_with_budget(
                         f"{section_separator}{current_label}{current}"
                     )
             else:
+                original_length = len(excerpt)
                 excerpt = truncate_to_tokens(excerpt, remaining_tokens)
+                whole_source = whole_source and len(excerpt) == original_length
         if excerpt:
-            # This helper has selected and budgeted the exact source revision.
-            # Preserve it through synthesis rather than rebuilding it from the
-            # original search snippets.
-            contents[path] = BudgetedSourceExcerpt(excerpt)
+            spans: dict[str | None, list[tuple[int, int]]] = {}
+            if mixed_evidence:
+                _record_surviving_spans(
+                    spans, snippet_spans, historical, historical_segments
+                )
+                _record_surviving_spans(spans, snippet_spans, current, current_segments)
+            elif not whole_source:
+                _record_surviving_spans(spans, snippet_spans, excerpt, segments)
+            line_spans = {
+                revision: _merge_line_spans(ranges)
+                for revision, ranges in spans.items()
+            }
+            contents[path] = BudgetedSourceExcerpt(
+                excerpt,
+                None if whole_source else line_spans,
+                snippet_spans,
+            )
             byte_budget -= len(excerpt.encode("utf-8"))
             if remaining_tokens is not None:
                 remaining_tokens -= llm.estimate_tokens(excerpt)
