@@ -118,10 +118,21 @@ def test_workflow_shards_every_test_job_by_the_checked_count() -> None:
         assert {int(c) for c in re.findall(r"--ci-splits (\d+)", text)} == {
             len(matrix)
         }, name
-        assert {int(c) for c in re.findall(r"--shards (\d+)", text)} == {len(matrix)}, (
-            name
-        )
+        collection = text
+        if name == "tests":
+            assert "check_ci_shards.py" not in text
+            collection = str(jobs["test-collection"])
+        assert {int(c) for c in re.findall(r"--shards (\d+)", collection)} == {
+            len(matrix)
+        }, name
     assert "--splits" not in workflow and "--group" not in workflow
+
+
+def test_only_linux_test_shards_keep_completed_failures() -> None:
+    workflow = (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    jobs = yaml.safe_load(workflow)["jobs"]
+    flag = "--keep-completed-failure"
+    assert {name for name, job in jobs.items() if flag in str(job)} == {"tests"}
 
 
 def test_shard_plugin_loads_without_pythonpath_via_the_attempt_runner(

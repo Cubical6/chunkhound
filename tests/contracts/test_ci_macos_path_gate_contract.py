@@ -365,15 +365,24 @@ def test_rust_lint_is_linux_only_while_cargo_test_keeps_windows() -> None:
 # --- the duplicated job body has to stay in sync -------------------------------
 
 
-def _step_definitions(job_name: str) -> list[dict[str, Any]]:
-    return [
-        {key: step[key] for key in ("name", "uses", "run", "if", "with") if key in step}
-        for step in cast(list[dict[str, Any]], _jobs()[job_name]["steps"])
-    ]
-
-
 def test_macos_shards_run_the_same_steps_as_the_other_platforms() -> None:
-    # `tests-macos` repeats the `tests` steps verbatim and its own comment says
-    # they are "kept in sync" by hand.  Until the two share a composite action,
-    # pin them to each other so a later fix to one job cannot miss the other.
-    assert _step_definitions(MACOS_TEST_JOB) == _step_definitions("tests")
+    # Until the jobs share a composite action, pin the steps to each other so
+    # a later fix to one job cannot miss the other.
+    jobs = _jobs()
+    linux = jobs["tests"]["steps"]
+    macos = jobs[MACOS_TEST_JOB]["steps"]
+    [collection] = [
+        step for step in macos if step.get("name") == "Test collection check"
+    ]
+    macos.remove(collection)
+
+    [retry] = [step for step in linux if step.get("name") == "Run tests"]
+    command = retry["with"]["command"]
+    for linux_option, macos_option in (
+        (" --ci-splits 6 ", " --ci-splits 3 "),
+        (" --keep-completed-failure -- ", " -- "),
+    ):
+        assert command.count(linux_option) == 1, linux_option
+        command = command.replace(linux_option, macos_option, 1)
+    retry["with"]["command"] = command
+    assert macos == linux

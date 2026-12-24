@@ -34,12 +34,16 @@ class _Leg:
     baseline: str | None = None
 
 
-def _shards(*runners: str) -> Counter[_Leg]:
-    return Counter(_Leg(runner, split) for runner in runners for split in (1, 2, 3))
+def _shards(*runners: str, count: int = 3) -> Counter[_Leg]:
+    """List the expected shard legs for each runner."""
+    return Counter(
+        _Leg(runner, split) for runner in runners for split in range(1, count + 1)
+    )
 
 
 PR_LEGS = {
-    "tests": _shards(LINUX),
+    "tests": _shards(LINUX, count=6),
+    "test-collection": Counter([_Leg(LINUX)]),
     "site-build": Counter([_Leg(LINUX)]),
     "site-build-validation": Counter([_Leg(LINUX)]),
     "site-tests": _shards(LINUX),
