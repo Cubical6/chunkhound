@@ -64,10 +64,11 @@ async def test_static_reference_rules(fixture_repo: Path) -> None:
     assert ("web/src/index.ts", 2, "web/src/api.ts", "import", "type_only") in rows
     assert ("web/src/index.ts", 6, "web/src/api.ts", "call", "counts") in rows
     assert ("client.php", 2, "package:Vendor\\Client", "import", "counts") in rows
+    assert ("client.php", 3, "admin/src/Base.php", "import", "counts") in rows
     assert ("client.php", 4, "package:Vendor\\Client", "inherit", "counts") in rows
     assert ("client.php", 5, "package:Vendor\\Client", "call", "counts") in rows
     assert ("worker.go", 2, "local/local.go", "import", "counts") in rows
-    assert len(scan.references) == 17
+    assert len(scan.references) == 18
     assert scan.imports_only_files == frozenset({"worker.go"})
     assert scan.external_sites == {
         "requests": [("shop/payments.py", 3)],
