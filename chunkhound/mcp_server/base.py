@@ -37,6 +37,7 @@ from chunkhound.llm_manager import LLMManager
 from chunkhound.providers.database.serial_executor import (
     DatabaseCompactionInProgressError,
     DatabaseRustPipelineInProgressError,
+    DatabaseTemporarilyUnavailableError,
 )
 from chunkhound.services.directory_indexing_service import (
     DirectoryIndexingError,
@@ -138,6 +139,8 @@ class MCPServerBase(ABC):
         self._initialized = False
         self._init_lock = asyncio.Lock()
         self._connect_lock = asyncio.Lock()
+        self._provider_connect_future: asyncio.Future[None] | None = None
+        self._provider_connects_refused = False
         self._provider_close_future: asyncio.Future[None] | None = None
 
         # Background tasks
@@ -1319,6 +1322,42 @@ class MCPServerBase(ABC):
         self._provider_close_future = future
         return future
 
+    def _quiesce_database_work(self) -> None:
+        """Refuse new connects and compactions, and cancel scans."""
+        self._provider_connects_refused = True
+        if self.services is not None:
+            self.services.provider.refuse_new_compactions()
+        if self.realtime_indexing is not None:
+            self.realtime_indexing.refuse_new_resyncs()
+        for task in (self._deferred_start_task, self._scan_task):
+            if task is not None and not task.done() and not task.cancelling():
+                task.cancel()
+
+    async def _drain_database_work(self) -> None:
+        """Drain database owners and pre-open connection recovery.
+
+        Once DuckDB holds its file lock, extension loading need not delay shutdown.
+        """
+        self._quiesce_database_work()
+        if self.services is None:
+            return
+
+        provider = self.services.provider
+        connect_future = self._provider_connect_future
+        # No deadline: a new process must not open or recover the file while
+        # compaction, native indexing, or pre-open recovery can still change it.
+        # Once open, DuckDB's file lock protects it during extension loading.
+        while (
+            provider.is_rust_pipeline_in_progress()
+            or provider.is_compaction_in_progress()
+            or (
+                connect_future is not None
+                and not connect_future.done()
+                and not provider.is_connected
+            )
+        ):
+            await asyncio.sleep(0.1)
+
     async def cleanup(self) -> None:
         """Clean up resources and start at most one provider close attempt.
 
@@ -1415,11 +1454,21 @@ class MCPServerBase(ABC):
             await self._connect_provider()
         return self.services
 
+    def _provider_connect_done(self, future: asyncio.Future[None]) -> None:
+        """Observe failures even when the caller stopped waiting for the connect."""
+        if self._provider_connect_future is future:
+            self._provider_connect_future = None
+        if not future.cancelled():
+            future.exception()
+
     async def _connect_provider(self) -> None:
         """Connect the database provider if not already connected.
 
         Uses a lock to prevent concurrent connect() calls which would
         leak a DuckDB connection handle.
+
+        A cancelled caller leaves its connect running; a later caller waits
+        without inheriting its error.
 
         During DuckDB compaction, or while the Rust indexing pipeline owns
         write access to the database file, the connection is temporarily
@@ -1440,10 +1489,26 @@ class MCPServerBase(ABC):
         if self.services.provider.is_connected:
             return
         async with self._connect_lock:
+            connect_future = self._provider_connect_future
+            if (
+                not self.services.provider.is_connected
+                and connect_future is not None
+                and not connect_future.done()
+            ):
+                await asyncio.wait({connect_future})
             if not self.services.provider.is_connected:
                 loop = asyncio.get_running_loop()
+                if self._provider_connects_refused:
+                    raise DatabaseTemporarilyUnavailableError(
+                        "Database connection refused during shutdown"
+                    )
                 try:
-                    await loop.run_in_executor(None, self.services.provider.connect)
+                    connect_future = loop.run_in_executor(
+                        None, self.services.provider.connect
+                    )
+                    self._provider_connect_future = connect_future
+                    connect_future.add_done_callback(self._provider_connect_done)
+                    await asyncio.shield(connect_future)
                 except DatabaseCompactionInProgressError:
                     log_if_not_mcp(
                         "info",
