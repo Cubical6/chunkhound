@@ -95,9 +95,9 @@ async def resolve_and_fetch_imports(
                 # Apply path filter if set
                 if path_filter:
                     try:
-                        relative_str = str(
-                            get_relative_path_safe(resolved_path, base_dir)
-                        )
+                        relative_str = get_relative_path_safe(
+                            resolved_path, base_dir
+                        ).as_posix()
                     except ValueError as e:
                         logger.warning(f"Skipping import {resolved_path}: {e}")
                         continue
@@ -121,7 +121,7 @@ async def resolve_and_fetch_imports(
     for import_file in list(import_files)[: config.import_resolution_max_files]:
         try:
             # Convert to relative path
-            relative_path = str(get_relative_path_safe(import_file, base_dir))
+            relative_path = get_relative_path_safe(import_file, base_dir).as_posix()
 
             # Get file record
             file_record_result = db_services.provider.get_file_by_path(
@@ -140,7 +140,9 @@ async def resolve_and_fetch_imports(
 
             # Add default score for import chunks
             for chunk_result in file_chunks_result:
-                chunk = cast(dict, chunk_result)
+                # Provider rows contain file_id but may omit the source path.
+                chunk = dict(cast(dict, chunk_result))
+                chunk["file_path"] = relative_path
                 chunk["rerank_score"] = default_score
                 import_chunks.append(chunk)
 

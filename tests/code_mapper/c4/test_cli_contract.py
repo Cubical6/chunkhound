@@ -53,7 +53,6 @@ def forbidden(*args, **kwargs):
 
 @pytest.fixture
 def cli(fixture_repo, c4_llm_manager, scripted, monkeypatch, tmp_path):
-    monkeypatch.setenv("CHUNKHOUND_USE_RUST", "0")
     monkeypatch.delenv("CH_CODE_MAPPER_WRITE_COMBINED", raising=False)
     config = Config(
         target_dir=fixture_repo,

@@ -3,19 +3,28 @@
 import argparse
 import asyncio
 import urllib.error
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from chunkhound.api.cli.commands import websearch as ws_mod
+from chunkhound.core.config.websearch_config import WebSearchConfig
 from chunkhound.services import web_research_service
-from chunkhound.utils import websearch_core, websearch_expansion
+from chunkhound.utils import websearch_backends, websearch_core, websearch_expansion
+from chunkhound.utils.websearch_backends import (
+    AllEnginesBlockedError,
+    AllEnginesUnavailableError,
+)
 
 
 @pytest.fixture(autouse=True)
 def isolated_provider(monkeypatch):
     monkeypatch.delenv("CHUNKHOUND_WEBSEARCH_PROVIDER", raising=False)
     monkeypatch.delenv("CHUNKHOUND_WEBSEARCH_BRAVE_API_KEY", raising=False)
+    monkeypatch.setattr(
+        websearch_backends, "_REGISTRY", websearch_backends.EngineRegistry()
+    )
 
 
 def make_args(
@@ -46,19 +55,16 @@ def providers(monkeypatch):
 async def test_websearch_command_reports_bot_check(
     monkeypatch, providers, capsys
 ) -> None:
-    response = MagicMock(status=202)
-    response.__enter__.return_value = response
-    monkeypatch.setattr(
-        websearch_core.urllib.request, "urlopen", lambda *a, **kw: response
-    )
+    monkeypatch.setattr(websearch_core, "_http_request", lambda *a, **kw: (202, b""))
+    config = SimpleNamespace(websearch=WebSearchConfig(backends=["duckduckgo"]))
 
     with pytest.raises(SystemExit) as exc:
-        await ws_mod.websearch_command(make_args(), MagicMock())
+        await ws_mod.websearch_command(make_args(), config)
 
     captured = capsys.readouterr()
     assert exc.value.code == 1
-    assert "Web search blocked:" in captured.err
-    assert "HTTP 202" in captured.err
+    assert "Blocked by duckduckgo" in captured.err
+    assert "refused status 202" in captured.err
     assert captured.out == ""
 
 
@@ -97,16 +103,22 @@ async def test_websearch_command_runs_research_in_process(
 async def test_websearch_command_keeps_progress_off_stdout(
     monkeypatch, providers, capsys
 ) -> None:
-    monkeypatch.setenv("CHUNKHOUND_WEBSEARCH_PROVIDER", "brave")
+    monkeypatch.setattr(
+        websearch_expansion,
+        "expand_web_queries",
+        AsyncMock(return_value=["failed query", "q"]),
+    )
 
-    async def search(queries, limit, progress_callback, **kwargs):
-        progress_callback("Searching page 1...")
-        kwargs["failure_callback"](
-            "failed query", websearch_core.WebSearchError("HTTP 503")
+    def request(method, url, *, data, **kwargs):
+        if data["q"] == "failed query":
+            return 202, b""
+        return 200, (
+            b'<a class="result__a" href="https://example.invalid/page">Title</a>'
+            b'<a class="result__snippet">Snippet</a>'
         )
-        return search_results()
 
-    monkeypatch.setattr(websearch_core, "search_multi", search)
+    monkeypatch.setattr(websearch_core, "_http_request", request)
+    config = SimpleNamespace(websearch=WebSearchConfig(backends=["duckduckgo"]))
 
     async def pages(urls, progress_callback=None, warning_callback=None):
         progress_callback(f"Fetching {urls[0]}...")
@@ -120,13 +132,14 @@ async def test_websearch_command_keeps_progress_off_stdout(
 
     monkeypatch.setattr(websearch_core, "fetch_pages", pages)
     monkeypatch.setattr(web_research_service, "research_web_pages", research)
-    await ws_mod.websearch_command(make_args(), MagicMock())
+    await ws_mod.websearch_command(make_args(), config)
 
     captured = capsys.readouterr()
     assert captured.out == "ANSWER\n"
+    warning = "Search query failed ('failed query'): refused status 202"
+    assert captured.err.count(warning) == 1
     for message in (
-        "Searching page 1",
-        "brave query failed ('failed query'): HTTP 503",
+        "Fetching page 1",
         "Found 1 results",
         "Fetching https://example.invalid/page",
         "scanning pages",
@@ -191,24 +204,62 @@ async def test_websearch_command_urlerror_exits_1(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "provider,hint",
-    [
-        ("duckduckgo", "DDG HTML structure may have changed"),
-        ("brave", "Brave Search returned no web results"),
-    ],
-)
 async def test_websearch_command_empty_results_exits_10(
-    monkeypatch, providers, capsys, provider, hint
+    monkeypatch, providers, capsys
 ) -> None:
-    monkeypatch.setenv("CHUNKHOUND_WEBSEARCH_PROVIDER", provider)
     monkeypatch.setattr(websearch_core, "search_multi", AsyncMock(return_value=[]))
 
     with pytest.raises(SystemExit) as exc:
         await ws_mod.websearch_command(make_args("zero"), MagicMock())
 
     assert exc.value.code == 10
-    assert hint in capsys.readouterr().err
+    assert "No results found for 'zero'" in capsys.readouterr().err
+
+
+@pytest.mark.asyncio
+async def test_websearch_command_all_engines_blocked_exits_1(
+    monkeypatch, providers, capsys
+) -> None:
+    monkeypatch.setattr(
+        websearch_core,
+        "search_multi",
+        AsyncMock(
+            side_effect=AllEnginesBlockedError(
+                [("duckduckgo", "refused status 202"), ("bing", "refused status 429")]
+            )
+        ),
+    )
+
+    with pytest.raises(SystemExit) as exc:
+        await ws_mod.websearch_command(make_args(), MagicMock())
+
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "Blocked by" in captured.err
+
+
+@pytest.mark.asyncio
+async def test_websearch_command_all_engines_unavailable_exits_1(
+    monkeypatch, providers, capsys
+) -> None:
+    monkeypatch.setattr(
+        websearch_core,
+        "search_multi",
+        AsyncMock(
+            side_effect=AllEnginesUnavailableError(
+                [("duckduckgo", "transient failure"), ("bing", "drift")]
+            )
+        ),
+    )
+
+    with pytest.raises(SystemExit) as exc:
+        await ws_mod.websearch_command(make_args(), MagicMock())
+
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "engines unavailable" in captured.err
 
 
 @pytest.mark.asyncio

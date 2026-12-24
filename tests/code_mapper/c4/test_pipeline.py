@@ -54,8 +54,7 @@ def merge_answer(prompt):
 
 
 @pytest.fixture
-def pipeline_answers(scripted, monkeypatch):
-    monkeypatch.setenv("CHUNKHOUND_USE_RUST", "0")
+def pipeline_answers(scripted):
     scripted.answers.update(
         {
             "classify": classify_answer,

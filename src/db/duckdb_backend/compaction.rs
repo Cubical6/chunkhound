@@ -184,9 +184,8 @@ impl DuckDbHnswBackend {
             // doesn't include. Without this, Python's post-reconnect
             // _executor_ensure_embedding_upsert_contract finds the unique
             // index missing and repairs it itself — which drops and rebuilds
-            // the HNSW index a second time (this same reopen() already builds
-            // it via ensure_all_hnsw_indexes()), an expensive redundant full
-            // index rebuild on every compaction.
+            // the HNSW index a second time after the staged rebuild, an
+            // expensive redundant full index rebuild on every compaction.
             Self::ensure_embedding_table_dims(&import_conn, dims)?;
         }
 
@@ -567,5 +566,60 @@ mod compaction_index_restore_tests {
                 "{index_name} must exist on embeddings_8 after compaction"
             );
         }
+    }
+
+    #[test]
+    fn run_compaction_preserves_non_cosine_hnsw_metric_without_prior_drop() {
+        use super::super::test_support::{config, embedding_batch};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp
+            .path()
+            .join("metric_compact.db")
+            .to_string_lossy()
+            .into_owned();
+        let mut backend = DuckDbHnswBackend::new(config(db_path));
+        backend.open().expect("open");
+
+        if !backend.has_vss {
+            eprintln!("VSS extension unavailable, skipping Rust compaction metric test");
+            return;
+        }
+
+        backend
+            .write_batch(&embedding_batch("metric.py", 3, 2))
+            .expect("write embeddings");
+        {
+            let conn = backend.conn_or_err().expect("conn");
+            conn.execute_batch(
+                "DROP INDEX IF EXISTS idx_hnsw_3;
+                 CREATE INDEX idx_hnsw_3 ON embeddings_3 USING HNSW (embedding) WITH (metric = 'l2sq');
+                 CREATE TABLE discarded_by_compaction (id INTEGER);",
+
+            )
+            .expect("create l2sq HNSW index");
+            let before = DuckDbHnswBackend::discover_hnsw_indexes(conn).expect("discover before");
+            assert_eq!(before.len(), 1);
+            assert_eq!(before[0].metric, "l2sq");
+        }
+        backend.run_compaction().expect("run_compaction");
+
+        let conn = backend.conn_or_err().expect("conn");
+        // A CHECKPOINT fallback would also retain the metric on the original file.
+        let compacted: bool = conn
+            .query_row(
+                "SELECT NOT EXISTS (SELECT 1 FROM duckdb_tables()
+                 WHERE table_name = 'discarded_by_compaction')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("check compaction did not fall back");
+        assert!(compacted);
+        let after = DuckDbHnswBackend::discover_hnsw_indexes(conn).expect("discover after");
+        assert_eq!(after.len(), 1);
+        assert_eq!(
+            after[0].metric, "l2sq",
+            "run_compaction must preserve non-cosine HNSW metric without a prior drop"
+        );
     }
 }

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from chunkhound.autodoc.architecture.loader import ModelLoader
@@ -41,7 +41,7 @@ from chunkhound.services.extraction.dev_cache import DevCache
 
 
 def _now_isoformat() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 async def cleanup_topics(

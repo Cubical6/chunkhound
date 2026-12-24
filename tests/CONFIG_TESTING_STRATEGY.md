@@ -90,7 +90,7 @@ chunkhound mcp stdio
 cd /project/with/config
 cat > .chunkhound.json << EOF
 {
-  "database": {"provider": "lancedb"},
+  "database": {"provider": "duckdb"},
   "embedding": {"provider": "openai", "base_url": "http://localhost:11434/v1"}
 }
 EOF
@@ -115,13 +115,12 @@ export CHUNKHOUND_DATABASE__PATH=/env/path
 cat > .chunkhound.json << EOF
 {
   "database": {
-    "provider": "lancedb",
-    "lancedb_index_type": "IVF_PQ"
+    "provider": "duckdb"
   }
 }
 EOF
 chunkhound --db /cli/path index .
-# Should have provider=lancedb, path=/cli/path, index_type=IVF_PQ
+# Should have provider=duckdb, path=/cli/path
 ```
 
 ## Regression Prevention

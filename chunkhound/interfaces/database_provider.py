@@ -39,14 +39,6 @@ class DatabaseProvider(Protocol):
         ...
 
     @property
-    def supports_rust_pipeline(self) -> bool:
-        """Whether this provider's backend can be driven by the Rust indexing
-        pipeline (chunkhound_native.IndexingPipeline), which only implements
-        a DuckDB backend.
-        """
-        ...
-
-    @property
     def supports_embedding_sql_queries(self) -> bool:
         """Whether targeted chunk/file/embedding SQL queries are supported."""
         ...
@@ -55,7 +47,7 @@ class DatabaseProvider(Protocol):
         """Release this provider's connection so the Rust pipeline can take
         write ownership of the database file.
 
-        Only called when `supports_rust_pipeline` is True. Implementations
+        Only called for providers the Rust pipeline can drive. Implementations
         must leave themselves able to `connect()` again afterward, since the
         coordinator always reconnects once the Rust pipeline finishes
         (success or failure) so the process doesn't end up permanently
@@ -87,6 +79,26 @@ class DatabaseProvider(Protocol):
     def is_rust_pipeline_in_progress(self) -> bool:
         """Return True when the Rust pipeline currently owns write access to
         the database file (see `set_rust_pipeline_in_progress`)."""
+        ...
+
+    def note_rust_pipeline_progress(self, phase: str) -> None:
+        """Record that the Rust run holding the file reported progress in phase.
+
+        Must not go through the serial executor's queue, which rejects work
+        while the Rust pipeline owns the file.
+        """
+        ...
+
+    def rust_pipeline_progress(self) -> tuple[float, str | None] | None:
+        """Return (seconds since the last progress from any stage, its phase)
+        during a Rust hold, or None when no Rust run holds the file."""
+        ...
+
+    def rust_pipeline_store_phase(self) -> str | None:
+        """Return the phase the store stage last reported during a Rust hold.
+
+        None outside a hold or before the store stage's first report.
+        """
         ...
 
     def is_compaction_in_progress(self) -> bool:
@@ -136,22 +148,11 @@ class DatabaseProvider(Protocol):
         """Drop vector index for specific provider/model/dims combination."""
         ...
 
-    def drop_all_hnsw_indexes(self) -> None:
-        """Drop every HNSW index on all embedding tables.
-
-        No-op for providers without HNSW support (LanceDB).
-        """
-        ...
-
     def ensure_all_hnsw_indexes(self) -> None:
         """Ensure canonical HNSW indexes exist on all embedding tables.
 
-        No-op for providers without HNSW support (LanceDB).
+        No-op for providers without HNSW support.
         """
-        ...
-
-    async def drop_all_hnsw_indexes_async(self) -> None:
-        """Drop provider-managed HNSW indexes without blocking the event loop."""
         ...
 
     async def ensure_all_hnsw_indexes_async(self) -> None:

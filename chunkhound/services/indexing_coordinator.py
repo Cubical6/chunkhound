@@ -14,12 +14,11 @@
 """
 
 import asyncio
-import math
 import multiprocessing
 import os
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
-from datetime import datetime
+from contextlib import ExitStack
 from fnmatch import fnmatch
 from functools import partial
 from pathlib import Path
@@ -37,7 +36,7 @@ from chunkhound.core.exceptions import DiskUsageLimitExceededError, RustPipeline
 from chunkhound.core.models import Chunk, File
 from chunkhound.core.types.common import FilePath, Language
 from chunkhound.core.utils import estimate_tokens_chunking
-from chunkhound.core.utils.path_utils import get_relative_path_safe
+from chunkhound.core.utils.path_utils import cleanup_scope_for, get_relative_path_safe
 from chunkhound.interfaces.database_provider import DatabaseProvider
 from chunkhound.interfaces.embedding_provider import APIEmbeddingProvider
 from chunkhound.parsers.chunk_splitter import (
@@ -48,7 +47,6 @@ from chunkhound.parsers.chunk_splitter import (
     universal_to_chunk,
 )
 from chunkhound.parsers.universal_parser import UniversalParser
-from chunkhound.providers.database.like_utils import escape_like_pattern
 from chunkhound.providers.database.serial_executor import (
     DatabaseTemporarilyUnavailableError,
 )
@@ -58,7 +56,6 @@ from chunkhound.utils.file_patterns import (
     load_gitignore_patterns,
     passes_extension_filter,
     prepare_extension_filter,
-    scan_directory_files,
     walk_directory_tree,
     walk_subtree_worker,
 )
@@ -68,10 +65,9 @@ from chunkhound.utils.mtime import clamp_mtime
 from chunkhound.utils.parent_watch import exit_when_parent_dies
 
 from .base_service import BaseService
-from .batch_processor import ParsedFileResult, process_file_batch
 from .chunk_cache_service import ChunkCacheService
+from .parsed_file_result import ParsedFileResult
 from .progress_utils import _update_speed_field
-from .realtime_path_filter import RealtimePathFilter, RealtimePathFilterSettings
 from .rust_incremental_precheck import RustRunPlan, plan_rust_run
 
 
@@ -81,6 +77,23 @@ def _progress_info(stored: int, skipped: int, errs: int, chunks: int) -> str:
 
 class _IgnoreMatcher(Protocol):
     def matches(self, path: Path, is_dir: bool = False) -> bool: ...
+
+
+class DiscoveryResult(list[Path]):
+    """Discovered files, plus whether the tree could be enumerated completely.
+
+    A ``list`` subclass so existing callers (and the discovery cache) keep
+    treating it as a plain list. ``incomplete`` is the signal that stops a run
+    from deleting orphan rows it merely failed to read. It is per-call state
+    returned by every discovery path — not a coordinator attribute — so two
+    concurrent runs on one coordinator cannot race on it.
+    """
+
+    incomplete: bool
+
+    def __init__(self, files: list[Path], *, incomplete: bool = False) -> None:
+        super().__init__(files)
+        self.incomplete = incomplete
 
 
 def _mem_available_bytes() -> int:
@@ -103,40 +116,8 @@ def _mem_available_bytes() -> int:
     return 0
 
 
-# Performance tuning constants for parallel operations
-# RATIONALE: Balance parallelism overhead vs throughput for different workload sizes
-
-# File parsing batch sizes
-SMALL_FILE_COUNT_THRESHOLD = (
-    100  # Below this: use minimal workers (overhead not worth it)
-)
-MEDIUM_FILE_COUNT_THRESHOLD = 1000  # Above this: scale up for enterprise monorepos
-MAX_WORKERS_SMALL_BATCH = 4  # Worker cap for small file batches
-MAX_WORKERS_MEDIUM_BATCH = 8  # Worker cap for medium file batches (original behavior)
-MAX_WORKERS_LARGE_BATCH = (
-    16  # Worker cap for large file batches (prevents resource exhaustion)
-)
-
 # Fallback CPU count when os.cpu_count() returns None
 DEFAULT_CPU_COUNT = 4
-
-
-def _calculate_worker_count(file_count: int, cpu_count: int) -> int:
-    """Calculate optimal worker count based on file count and available CPUs.
-
-    Args:
-        file_count: Number of files to process
-        cpu_count: Number of available CPU cores
-
-    Returns:
-        Optimal number of workers (capped based on workload size)
-    """
-    if file_count < SMALL_FILE_COUNT_THRESHOLD:
-        return min(cpu_count, MAX_WORKERS_SMALL_BATCH, file_count)
-    elif file_count < MEDIUM_FILE_COUNT_THRESHOLD:
-        return min(cpu_count, MAX_WORKERS_MEDIUM_BATCH, file_count)
-    else:
-        return min(cpu_count, MAX_WORKERS_LARGE_BATCH, file_count)
 
 
 def _normalize_to_path_tuples(
@@ -144,7 +125,7 @@ def _normalize_to_path_tuples(
 ) -> list[tuple[Path, str | None]]:
     """Normalize a bare-path-or-tuple file list to the tuple form.
 
-    Callers accept either representation (see `_process_files_in_batches`),
+    Callers accept either representation (see `run_rust_pipeline`),
     but `run_rust_pipeline` and similar single-shape consumers need one
     concrete type. An isinstance check here (rather than relying on static
     narrowing of a union-typed variable across branches) is what actually
@@ -159,8 +140,8 @@ async def run_batch_compaction_boundary(
 ) -> None:
     """Run one mandatory batch-compaction boundary and enforce its contract.
 
-    Shared implementation used by both ``Database.process_directory`` (legacy)
-    and ``DirectoryIndexingService.process_directory`` (canonical). Raises
+    Shared by ``Database.process_directory`` and
+    ``DirectoryIndexingService.process_directory``. Raises
     RuntimeError on failure. Skips silently when the provider reports
     compaction as unsupported. Updates ``stats.db_compactions`` when provided.
     """
@@ -204,8 +185,6 @@ class IndexingCoordinator(BaseService):
     # TRANSACTION_SAFETY: All DB operations wrapped in transactions
     """
 
-    _ORPHAN_CLEANUP_BATCH_SIZE = 128
-
     def __init__(
         self,
         database_provider: DatabaseProvider,
@@ -242,9 +221,9 @@ class IndexingCoordinator(BaseService):
         self._chunk_validation_splitter = ChunkSplitter(self._chunk_validation_config)
 
         # Per-run cache for repo-aware ignore engines to avoid repeated tree scans
-        # Key: (root, tuple(sources), chignore_file, tuple(cfg_excludes))
+        # Key: (root, tuple(sources), tuple(cfg_excludes), backend, overlay)
         self._ignore_engine_cache: dict[
-            tuple[str, tuple[str, ...], str, tuple[str, ...], str, int],
+            tuple[str, tuple[str, ...], tuple[str, ...], str, int],
             _IgnoreMatcher,
         ] = {}
 
@@ -264,6 +243,7 @@ class IndexingCoordinator(BaseService):
         self._base_directory: Path = base_directory
         self._root_identity_validated = False
         self._skip_compaction = False
+        self._files_seen_during_discovery: set[Path] | None = None
 
     def _get_relative_path(self, file_path: Path) -> Path:
         """Get relative path, preserving symlink logical paths.
@@ -272,6 +252,15 @@ class IndexingCoordinator(BaseService):
         and preserves symlink logical paths for git worktree support.
         """
         return get_relative_path_safe(file_path, self._base_directory)
+
+    def _db_base_directory(self, fallback: Path) -> Path:
+        """The provider's DB-key root, or *fallback* when the provider lacks it.
+
+        One reader so the realtime and directory paths cannot drift on how
+        they read the namespace the DB keys are relative to.
+        """
+        get_base = getattr(self._db, "get_base_directory", None)
+        return get_base() if callable(get_base) else fallback
 
     def add_language_parser(self, language: Language, parser: UniversalParser) -> None:
         """Add or update a language parser.
@@ -364,15 +353,13 @@ class IndexingCoordinator(BaseService):
         self,
         root: Path,
         sources: list[str],
-        chf: str,
         cfg: list[str] | tuple[str, ...],
         backend: str = "python",
         overlay: bool | None = None,
-    ) -> tuple[str, tuple[str, ...], str, tuple[str, ...], str, int]:
+    ) -> tuple[str, tuple[str, ...], tuple[str, ...], str, int]:
         return (
             str(root.resolve()),
             tuple(sources),
-            chf,
             tuple(cfg),
             backend,
             1 if overlay else 0,
@@ -382,12 +369,11 @@ class IndexingCoordinator(BaseService):
         self,
         root: Path,
         sources: list[str],
-        chf: str,
         cfg: list[str] | tuple[str, ...],
         backend: str = "python",
         overlay: bool | None = None,
     ) -> _IgnoreMatcher | None:
-        key = self._engine_cache_key(root, sources, chf, cfg, backend, overlay)
+        key = self._engine_cache_key(root, sources, cfg, backend, overlay)
         eng = self._ignore_engine_cache.get(key)
         if eng is not None:
             return eng
@@ -401,7 +387,6 @@ class IndexingCoordinator(BaseService):
                 _bre(
                     root=root,
                     sources=sources,
-                    chignore_file=chf,
                     config_exclude=list(cfg),
                     backend=backend,
                     workspace_root_only_gitignore=overlay,
@@ -417,6 +402,23 @@ class IndexingCoordinator(BaseService):
         if config is None:
             return None
         return getattr(config, "indexing", None)
+
+    def _ignore_backend_and_overlay(self) -> tuple[str, bool]:
+        """The configured gitignore backend and non-repo overlay flag.
+
+        One lookup for every engine the discovery paths build, so a native
+        backend cannot reach one path (serial, git, parallel worker) and be
+        dropped by another. ``IndexingConfig.workspace_gitignore_nonrepo`` is a
+        non-optional ``bool`` defaulting to ``True``; with no config object at
+        all, mirror that default rather than inventing a different one.
+        """
+        idx = self._indexing_config_or_none()
+        if idx is None:
+            return "python", True
+        return (
+            getattr(idx, "gitignore_backend", "python"),
+            bool(getattr(idx, "workspace_gitignore_nonrepo", False)),
+        )
 
     def _determine_db_batch_size(self, pending_inserts: list[Chunk]) -> int:
         """Compute an insert batch size using env/config or dynamic memory heuristics.
@@ -517,8 +519,8 @@ class IndexingCoordinator(BaseService):
     ) -> dict[str, Any]:
         """Process a single file through the complete indexing pipeline.
 
-        Uses the same parallel batch processing path as process_directory,
-        but with a single-file batch for consistency.
+        Uses the same parser as process_directory, then stores the result
+        through the realtime path.
 
         Args:
             file_path: Path to the file to process
@@ -527,6 +529,9 @@ class IndexingCoordinator(BaseService):
         Returns:
             Dictionary with processing results including status, chunks, and embeddings
         """
+        if self._files_seen_during_discovery is not None:
+            self._files_seen_during_discovery.add(file_path)
+
         # CRITICAL: File-level locking prevents concurrent async processing
         # PATTERN: All processing happens inside the lock
         # PREVENTS: Race conditions in read-modify-write operations
@@ -535,37 +540,32 @@ class IndexingCoordinator(BaseService):
             if not self._root_identity_validated:
                 ensure_root = getattr(self._db, "ensure_indexed_root_identity", None)
                 if callable(ensure_root):
-                    get_base = getattr(self._db, "get_base_directory", None)
-                    requested_root = (
-                        get_base() if callable(get_base) else self._base_directory
-                    )
+                    requested_root = self._db_base_directory(self._base_directory)
                     ensure_root(
                         requested_root=requested_root,
                         allow_claim_if_missing=True,
                     )
                 self._root_identity_validated = True
 
-            # Use batch processor with single file for consistency. Pass the
+            # Parse the single file through the shared realtime path. Pass the
             # content hash: a None here is stored as content_hash = NULL, which
             # stops the next directory scan's hash-confirm from skipping this
             # file when only its mtime moves (checkout, branch switch, copied
             # index), so the whole file is re-parsed and re-embedded. A path
-            # that is gone (realtime delete race) keeps None, so the batch
-            # processor reports it as before instead of compute_file_hash
-            # raising ValueError here.
+            # that is gone (realtime delete race) keeps None, so the parse
+            # reports it instead of compute_file_hash raising ValueError here.
             content_hash = (
                 self._compute_hash_with_fallback(file_path)
                 if Path(file_path).is_file()
                 else None
             )
-            single_file: list[tuple[Path, str | None]] = [(file_path, content_hash)]
-            parsed_results = await self._process_files_in_batches(single_file)
+            parsed_results = await self._parse_files([(file_path, content_hash)])
 
             if not parsed_results:
                 return {
                     "status": "error",
                     "chunks": 0,
-                    "error": "No results from batch processor",
+                    "error": "No results from the parse step",
                 }
 
             result = parsed_results[0]
@@ -659,205 +659,161 @@ class IndexingCoordinator(BaseService):
                 )
             return return_dict
 
-    async def _process_files_in_batches(
-        self,
-        files: list[tuple[Path, str | None]] | list[Path],
-        config_file_size_threshold_kb: int = 20,
-        parse_task: TaskID | None = None,
-        on_batch: Any | None = None,
+    async def _parse_files(
+        self, files: list[tuple[Path, str | None]]
     ) -> list[ParsedFileResult]:
-        """Process files in parallel batches across CPU cores.
+        """Parse files through the same primitive the Rust parse thread uses.
 
-        # PARALLELIZATION_STRATEGY:
-        #   - File parsing: CPU-bound tree-sitter operations (parallelizable)
-        #   - Batch processing: Each worker handles multiple files independently
-        #   - Result aggregation: Collected in main thread for serial storage
-        # CRITICAL: Only parsing is parallel, database operations remain single-threaded
-
-        Each CPU core receives a batch of files and performs the complete
-        read→parse→chunk pipeline independently before returning results.
-
-        Args:
-            files: List of file paths to process
-            config_file_size_threshold_kb: Skip structured config files (JSON/YAML/TOML) larger than this (KB)
-
-        Returns:
-            List of ParsedFileResult objects with parsed chunks and metadata
+        Single-file today: the bulk path belongs to the Rust pipeline. Kept
+        list-shaped so the results/index pairing below cannot drift.
         """
-        if not files:
-            return []
-
-        # Calculate optimal worker count based on file count
-        cpu_count = os.cpu_count() or DEFAULT_CPU_COUNT
-        file_count = len(files)
-
-        # Determine timeout settings early to adjust worker count and batch sizing
-        timeout_s_probe = 0.0
-        try:
-            if self.config and getattr(self.config, "indexing", None):
-                timeout_s_probe = float(
-                    getattr(self.config.indexing, "per_file_timeout_seconds", 0.0)
-                    or 0.0
-                )
-        except Exception:
-            timeout_s_probe = 0.0
-
-        min_timeout_kb = 128
-        try:
-            if self.config and getattr(self.config, "indexing", None):
-                min_timeout_kb = int(
-                    getattr(self.config.indexing, "per_file_timeout_min_size_kb", 128)
-                )
-        except Exception:
-            min_timeout_kb = 128
-
-        # Inspect explicit concurrency override
-        max_concurrent = 0
-        try:
-            if self.config and getattr(self.config, "indexing", None):
-                max_concurrent = int(
-                    getattr(self.config.indexing, "max_concurrent", 0) or 0
-                )
-        except Exception:
-            max_concurrent = 0
-
-        detect_embedded_sql = getattr(
-            getattr(self.config, "indexing", None), "detect_embedded_sql", True
+        from chunkhound.pipeline_bridge import (
+            _parse_one_file,
+            parse_pool_config_from_config,
         )
 
-        # Default behavior:
-        # - If timeouts are enabled and no explicit max_concurrent given,
-        #   auto-scale to cpu_count (clamped to a safe upper bound).
-        # - Otherwise, use heuristic based on file count with existing caps.
-        SAFE_MAX = 32
-        if timeout_s_probe > 0 and max_concurrent <= 0:
-            num_workers = max(1, min(cpu_count, SAFE_MAX))
-        else:
-            num_workers = _calculate_worker_count(file_count, cpu_count)
-            if max_concurrent > 0:
-                num_workers = max(1, min(num_workers, max_concurrent))
+        cfg = parse_pool_config_from_config(self.config)
 
-        logger.debug(
-            f"Parsing {file_count} files with {num_workers} workers (timeout={timeout_s_probe}s, max_concurrent={max_concurrent or 'auto'})"
-        )
-
-        # Fast path for single-file processing: avoid creating a ProcessPoolExecutor
-        # This eliminates sporadic BrokenProcessPool errors seen in CI on tiny files
-        # and removes overhead when there is nothing to parallelize.
-        if file_count == 1:
-            # Build the same config dict as the parallel branch uses
-            timeout_s = timeout_s_probe
-
-            config_dict = {
-                "config_file_size_threshold_kb": config_file_size_threshold_kb,
-                "per_file_timeout_seconds": timeout_s,
-                "per_file_timeout_min_size_kb": min_timeout_kb,
-                # Cap concurrent timeout children to avoid resource exhaustion
-                "max_concurrent_timeouts": min(max(1, num_workers) * 2, 32),
-                "detect_embedded_sql": detect_embedded_sql,
-            }
-
-            # Normalize to the batch-processor input format
-            single_batch_norm: list[tuple[Path, str | None]] = []
-            for item in files:
-                if isinstance(item, tuple):
-                    single_batch_norm.append(item)
-                else:
-                    single_batch_norm.append((item, None))
-
-            # Keep the event loop responsive during realtime shutdown by
-            # offloading even single-file parse work off-thread.
-            results = await asyncio.to_thread(
-                process_file_batch, single_batch_norm, config_dict
+        def _stat_and_parse(
+            path: Path,
+        ) -> tuple[int, float, str, list[dict], str | None, str | None]:
+            # Stat on the parse thread, not the event loop: a slow or networked
+            # filesystem must not stall realtime/MCP. Keep the stat adjacent to
+            # the parse so the stored size/mtime describe the bytes actually
+            # parsed, and let OSError propagate so a vanished path becomes a
+            # parse error instead of a skip row.
+            stat = path.stat()
+            language_value, chunks, error, skip = _parse_one_file((str(path), cfg))
+            return (
+                stat.st_size,
+                clamp_mtime(stat.st_mtime),
+                language_value,
+                chunks,
+                error,
+                skip,
             )
 
-            # Stream directly to storage to keep behavior consistent with the
-            # parallel path where batches are stored as they complete.
-            if on_batch is not None and results:
-                try:
-                    if asyncio.iscoroutinefunction(on_batch):
-                        await on_batch(results)
-                    else:
-                        on_batch(results)
-                except Exception as e:
-                    logger.warning(f"on_batch handler failed: {e}")
+        results: list[ParsedFileResult] = []
+        for file_path, content_hash in files:
+            try:
+                file_size, file_mtime, language_value, chunks, error, skip = (
+                    await asyncio.to_thread(_stat_and_parse, file_path)
+                )
+            except OSError as exc:
+                # The path disappeared (or cannot be stat'd) before we read it.
+                # Report an error rather than writing a skip row for a file that
+                # was never opened.
+                results.append(
+                    self._build_parsed_file_result(
+                        file_path=file_path,
+                        content_hash=content_hash,
+                        file_size=0,
+                        file_mtime=0.0,
+                        language_value="",
+                        chunks=[],
+                        error=str(exc),
+                        skip=None,
+                    )
+                )
+                continue
+            results.append(
+                self._build_parsed_file_result(
+                    file_path=file_path,
+                    content_hash=content_hash,
+                    file_size=file_size,
+                    file_mtime=file_mtime,
+                    language_value=language_value,
+                    chunks=chunks,
+                    error=error,
+                    skip=skip,
+                )
+            )
+        return results
 
-            return results
+    def _build_parsed_file_result(
+        self,
+        *,
+        file_path: Path,
+        content_hash: str | None,
+        file_size: int,
+        file_mtime: float,
+        language_value: str,
+        chunks: list[dict],
+        error: str | None,
+        skip: str | None,
+    ) -> ParsedFileResult:
+        """Map the shared parser's 4-tuple onto the store contract.
 
-        # Heuristic: increase batch granularity when per-file timeouts are enabled to avoid long silent stalls
-        # (long stalls happen when large batches contain many files that each hit the timeout)
-        dynamic_factor = 8 if timeout_s_probe > 0 else 4
-        target_batches = max(num_workers * dynamic_factor, 1)
-        # Compute base size from target_batches then clamp to [MIN_BATCH, file_count]
-        # Use smaller minimum when timeouts are enabled to surface progress more frequently
-        MIN_BATCH = 16 if timeout_s_probe > 0 else 128
-        base = max(1, math.ceil(len(files) / target_batches))
-        batch_size = min(len(files), max(MIN_BATCH, base))
-        # Additional clamp: target ~60s worst-case batch wall time when timeouts are enabled
-        if timeout_s_probe > 0:
-            target_secs = 60.0
-            per_file_cap = max(4, int(target_secs / max(0.001, timeout_s_probe)))
-            batch_size = min(batch_size, per_file_cap)
-        # Normalize input to list[tuple[Path, str|None]]
-        normalized_files = _normalize_to_path_tuples(files)
-        file_batches = [
-            normalized_files[i : i + batch_size]
-            for i in range(0, len(normalized_files), batch_size)
-        ]
+        Parity rules: skip tokens are
+        `Unknown file type`, `binary_file`, `large_config_file`; a timeout is
+        recorded as `timeout`, not as the parser's `parse timed out after Ns`
+        wording, because the DB skip row and the CLI's timeout prompt key on
+        it; skip rows carry the detected language, not UNKNOWN.
+        """
+        # Reuse the parser's language when it reports one instead of re-detecting.
+        # parse_file_callback returns ``lang.value`` for a successful parse and
+        # for a large_config_file skip, but an empty string on a timeout and on
+        # the binary/unknown skips. Fall back to detection so a timed-out file's
+        # skip row still carries its real language (the retired batch path did).
+        if language_value:
+            try:
+                detected = Language(language_value)
+            except ValueError:
+                detected = Language.UNKNOWN
+        else:
+            detected = detect_language(file_path)
 
-        # Process batches in parallel using ProcessPoolExecutor
-        loop = asyncio.get_running_loop()
-        with ProcessPoolExecutor(
-            max_workers=num_workers,
-            mp_context=multiprocessing.get_context("spawn"),
-            initializer=exit_when_parent_dies,
-        ) as executor:
-            # Submit all batches for concurrent processing
-            # Pass config for structured file size filtering (JSON/YAML/TOML)
-            timeout_s = timeout_s_probe
-            config_dict = {
-                "config_file_size_threshold_kb": config_file_size_threshold_kb,
-                "per_file_timeout_seconds": timeout_s,
-                "per_file_timeout_min_size_kb": min_timeout_kb,
-                # Cap concurrent timeout children to avoid resource exhaustion
-                "max_concurrent_timeouts": min(num_workers * 2, 32),
-                "detect_embedded_sql": detect_embedded_sql,
-            }
-            futures = [
-                loop.run_in_executor(executor, process_file_batch, batch, config_dict)
-                for batch in file_batches
-            ]
+        if skip is not None:
+            return ParsedFileResult(
+                file_path=file_path,
+                chunks=[],
+                language=detected,
+                file_size=file_size,
+                file_mtime=file_mtime,
+                status="skipped",
+                error=skip,
+                content_hash=None,
+            )
+        if error is not None:
+            from chunkhound.pipeline_bridge import PARSE_TIMEOUT_ERROR_PREFIX
 
-            # Consume results as they complete to stream progress
-            all_results: list[ParsedFileResult] = []
-            completed_files = 0
-            for fut in asyncio.as_completed(futures):
-                batch_result = await fut
-                all_results.extend(batch_result)
-                # Update parse progress
-                if parse_task is not None and self.progress:
-                    inc = len(batch_result)
-                    completed_files += inc
-                    self.progress.advance(parse_task, inc)
-                    _update_speed_field(self.progress, parse_task, "files/min")
-                    self.progress.update(parse_task, info=f"{completed_files} parsed")
-                # Stream results to storage if callback provided
-                if on_batch is not None:
-                    try:
-                        if asyncio.iscoroutinefunction(on_batch):
-                            await on_batch(batch_result)
-                        else:
-                            on_batch(batch_result)
-                    except Exception:
-                        # Re-raise all exceptions from on_batch to propagate disk limit errors
-                        raise
+            if error.startswith(PARSE_TIMEOUT_ERROR_PREFIX):
+                return ParsedFileResult(
+                    file_path=file_path,
+                    chunks=[],
+                    language=detected,
+                    file_size=file_size,
+                    file_mtime=file_mtime,
+                    status="skipped",
+                    error="timeout",
+                    content_hash=content_hash,
+                )
+            return ParsedFileResult(
+                file_path=file_path,
+                chunks=[],
+                language=detected,
+                file_size=file_size,
+                file_mtime=file_mtime,
+                status="error",
+                error=error,
+                content_hash=content_hash,
+            )
 
-        return all_results
+        language = Language.from_string(language_value) if language_value else detected
+        return ParsedFileResult(
+            file_path=file_path,
+            chunks=chunks,
+            language=language,
+            file_size=file_size,
+            file_mtime=file_mtime,
+            status="success",
+            content_hash=content_hash,
+        )
 
     def _check_disk_usage_limit(self) -> DiskUsageLimitExceededError | None:
         """Check if database size exceeds configured limit.
 
-        For directory-based databases (e.g., LanceDB), calculates total size of all files
+        For directory-based databases, calculates total size of all files
         in the directory recursively. For file-based databases (e.g., DuckDB), checks
         the main database file size.
 
@@ -1166,63 +1122,11 @@ class IndexingCoordinator(BaseService):
             stats["file_id"] = file_ids[0]
         return stats
 
-    def resolve_rust_pipeline_decision(self, *, log_reason: bool = True) -> bool:
-        """Resolve whether the Rust write pipeline will actually run for this
-        DB provider, downgrading to Python for providers/paths it can't
-        handle.
-
-        Depends only on the CHUNKHOUND_USE_RUST env var and self._db (not on
-        any state process_directory computes), so it's safe to call before
-        process_directory actually runs — e.g. DirectoryIndexingService uses
-        this to decide whether to pre-drop HNSW indexes, since the Rust
-        pipeline handles HNSW internally only when it actually ends up
-        running.
-        """
-        from chunkhound.utils.rust_pipeline_flag import _get_use_rust
-
-        if not _get_use_rust():
-            return False
-        # The Rust pipeline (chunkhound_native.IndexingPipeline) only
-        # implements a DuckDB backend (DuckDbHnswBackend) — running it
-        # against a LanceDB-configured project would disconnect the live
-        # LanceDB provider and then hand Rust a db_path it can't use. Check
-        # the *actual* provider instance's declared capability (not
-        # self.config, which may be None or out of sync with self._db) so a
-        # non-DuckDB provider falls back to the Python path cleanly instead
-        # of breaking partway through. Uses getattr rather than isinstance
-        # against a concrete class so IndexingCoordinator stays coupled only
-        # to the DatabaseProvider interface, not one backend.
-        if not getattr(self._db, "supports_rust_pipeline", False):
-            if log_reason:
-                logger.info(
-                    "Rust pipeline requested but database provider is '{}' "
-                    "(Rust pipeline only supports DuckDB) — using Python path",
-                    type(self._db).__name__,
-                )
-            return False
-        if not hasattr(self._db, "db_path"):
-            # Test DB fakes may not expose db_path — fall through to Python
-            # before the cleanup gate fires so orphan cleanup isn't skipped.
-            return False
-        if Path(str(self._db.db_path)).name != "chunks.db":
-            # Rust pipeline hardcodes appending "chunks.db" to the directory
-            # it receives, so it can only write to a file named chunks.db.
-            # Fall back to Python for any other DB filename.
-            if log_reason:
-                logger.info(
-                    "Rust pipeline skipped — db_path '{}' is not named chunks.db; "
-                    "using Python path",
-                    self._db.db_path,
-                )
-            return False
-        return True
-
     async def process_directory(
         self,
         directory: Path,
         patterns: list[str] | None = None,
         exclude_patterns: list[str] | None = None,
-        config_file_size_threshold_kb: int = 20,
     ) -> dict[str, Any]:
         """Process all supported files in a directory with batch optimization and consistency checks.
 
@@ -1230,11 +1134,25 @@ class IndexingCoordinator(BaseService):
             directory: Directory path to process
             patterns: Optional file patterns to include
             exclude_patterns: Optional file patterns to exclude
-            config_file_size_threshold_kb: Skip structured config files (JSON/YAML/TOML) larger than this (KB)
 
         Returns:
             Dictionary with processing statistics
         """
+        # The Rust pipeline cannot open an in-memory database (it opens its
+        # own connection, so the data would vanish with the run). `:memory:`
+        # is not user-reachable — Config.model_post_init resolves the path —
+        # so this only guards direct programmatic construction. Reject it
+        # before the identity guard below can claim a sidecar for a root we
+        # are about to refuse.
+        provider_db_path = getattr(self._db, "db_path", None)
+        if provider_db_path is not None and str(provider_db_path) == ":memory:":
+            raise ValueError(
+                "In-memory databases (`:memory:`) are not supported for bulk "
+                "indexing: the Rust pipeline opens its own DuckDB connection "
+                "and cannot share an in-memory database. Use a file-backed "
+                "DuckDB path (e.g. `--db ./index.duckdb`)."
+            )
+
         # Fail-closed indexed-root identity guard BEFORE any discovery or
         # cleanup. Wrong-root reopens must not do any destructive work.
         # Validate against the provider's authoritative base_directory so the
@@ -1244,33 +1162,17 @@ class IndexingCoordinator(BaseService):
         # `directory` to diverge from the already-validated provider base.
         ensure_root = getattr(self._db, "ensure_indexed_root_identity", None)
         if callable(ensure_root):
-            get_base = getattr(self._db, "get_base_directory", None)
-            requested_root = get_base() if callable(get_base) else directory
+            requested_root = self._db_base_directory(directory)
             ensure_root(
                 requested_root=requested_root,
                 allow_claim_if_missing=True,
             )
             self._root_identity_validated = True
 
-        # Detect Rust pipeline early so we can skip DB-queried phases below.
-        from chunkhound.utils.rust_pipeline_flag import _get_use_rust
-
-        # Discovery (file scanning) has no DB-specific constraints, so it
-        # always follows the raw flag; the write pipeline (_use_rust below)
-        # can still be downgraded to Python for a non-DuckDB provider.
-        _rust_flag = _get_use_rust()
-        _use_rust = self.resolve_rust_pipeline_decision()
-        logger.info(
-            "Indexing backend: discovery={} pipeline={}",
-            "rust" if _rust_flag else "python",
-            "rust" if _use_rust else "python",
-        )
-
         try:
             import time as _t
 
             _t0 = _t.perf_counter()
-            _t2 = _t3 = _t4 = _t5 = None
 
             discovery_task: TaskID | None = None
             if self.progress:
@@ -1279,7 +1181,7 @@ class IndexingCoordinator(BaseService):
                 )
 
             _diff_task: TaskID | None = None
-            if _use_rust and self.progress:
+            if self.progress:
                 _diff_task = self.progress.add_task(
                     "  └─ Checking for changes",
                     total=1,
@@ -1289,12 +1191,58 @@ class IndexingCoordinator(BaseService):
                 )
 
             # Phase 1: Discovery - Discover files in directory (now parallelized)
-            files = await self._discover_files(
-                directory,
-                patterns,
-                exclude_patterns,
-                discovery_task_id=discovery_task,
-            )
+            realtime_files: set[Path] = set()
+            self._files_seen_during_discovery = realtime_files
+            try:
+                files = await self._discover_files(
+                    directory,
+                    patterns,
+                    exclude_patterns,
+                    discovery_task_id=discovery_task,
+                )
+            finally:
+                self._files_seen_during_discovery = None
+            if realtime_files:
+                # Realtime can add or remove files after discovery lists them.
+                def _reconcile_realtime_files() -> DiscoveryResult:
+                    root = directory.resolve()
+                    regular: dict[Path, Path] = {}
+                    gone: set[Path] = set()
+                    for path in realtime_files:
+                        try:
+                            resolved = path.resolve()
+                            if path.is_file():
+                                regular[path] = resolved
+                            else:
+                                gone.add(resolved)
+                        except (OSError, RuntimeError):
+                            continue
+
+                    reconciled = []
+                    seen = set()
+                    for path in files:
+                        try:
+                            resolved = path.resolve()
+                        except (OSError, RuntimeError):
+                            reconciled.append(path)
+                            continue
+                        if resolved not in gone:
+                            reconciled.append(path)
+                            seen.add(resolved)
+
+                    normalized_patterns = self._normalize_discovery_patterns(
+                        patterns or []
+                    )
+                    for path in self._filter_unsupported_extensions(
+                        sorted(regular), normalized_patterns
+                    ):
+                        resolved = regular[path]
+                        if resolved not in seen and resolved.is_relative_to(root):
+                            reconciled.append(path)
+                            seen.add(resolved)
+                    return DiscoveryResult(reconciled, incomplete=files.incomplete)
+
+                files = await asyncio.to_thread(_reconcile_realtime_files)
             _t1 = _t.perf_counter()
             if discovery_task is not None and self.progress:
                 self.progress.update(
@@ -1308,48 +1256,34 @@ class IndexingCoordinator(BaseService):
                 f"(backend={getattr(self, '_resolved_discovery_backend', 'n/a')})"
             )
 
-            # The Rust pipeline must see an empty discovered-file list when a
-            # previously indexed directory has been emptied. Its incremental
-            # diff uses that list to discover and delete all orphaned DB rows.
-            # Keep the legacy Python fast return; Rust has its own fresh-DB
-            # empty-input short circuit in IndexingPipeline.run().
-            if not files and not _use_rust:
-                if _diff_task is not None and self.progress:
-                    self.progress.remove_task(_diff_task)
-                return {
-                    "status": "no_files",
-                    "files_processed": 0,
-                    "total_chunks": 0,
-                    "pipeline": "rust" if _use_rust else "python",
-                }
-
-            # Phase 2: Reconciliation - Ensure database consistency by removing orphaned files.
-            # Runs regardless of which pipeline (Python or Rust) processes this
-            # directory: it executes here, before either path touches the DB
-            # connection further (Rust's own connection + disconnect happen much
-            # later, right before run_rust_pipeline() is dispatched), so self._db
-            # is always a live, normal Python connection at this point.
+            # Phase 2: decide whether orphan cleanup runs at all. The actual
+            # row removal is Rust's diff (scoped by cleanup_scope); Python only
+            # reads the cleanup flag here, before the handoff, so a
+            # cleanup-disabled run never hands the DB over for deletion.
             cleaned_files = 0
             do_cleanup = True
             if self.config and getattr(self.config, "indexing", None) is not None:
                 do_cleanup = bool(getattr(self.config.indexing, "cleanup", True))
-            if do_cleanup and not _use_rust:
-                _t2 = _t.perf_counter()
-                cleaned_files = self._cleanup_orphaned_files(
-                    directory, files, patterns, exclude_patterns
+            if not do_cleanup:
+                logger.debug("Skipping orphaned file cleanup (cleanup disabled)")
+            elif files.incomplete:
+                # Fail closed: discovery tolerated a walk error (an unreadable
+                # subtree), so the file list is not trustworthy enough to treat
+                # every missing DB row as deleted.
+                logger.warning(
+                    "Discovery was incomplete (walk errors); skipping orphan "
+                    "cleanup for this run to avoid deleting rows for files "
+                    "that could not be read"
                 )
-                _t3 = _t.perf_counter()
-            else:
-                if not do_cleanup:
-                    logger.debug("Skipping orphaned file cleanup (cleanup disabled)")
-                # else: Rust pipeline owns orphan cleanup via its own diff
+                do_cleanup = False
+            # else: the Rust pipeline owns orphan cleanup via its own diff
 
             logger.debug(
-                f"Directory consistency: {len(files)} files discovered, {cleaned_files} orphaned files cleaned"
+                f"Directory consistency: {len(files)} files discovered; "
+                f"orphan cleanup {'enabled' if do_cleanup else 'disabled'}"
             )
 
             # Phase 2.5: Change detection (skip unchanged files unless force_reindex).
-            # Detect force_reindex early for both paths.
             force_reindex = False
             try:
                 if self.config and getattr(self.config, "indexing", None):
@@ -1359,229 +1293,34 @@ class IndexingCoordinator(BaseService):
             except Exception:
                 force_reindex = False
 
-            files_to_process: list[Path] | list[tuple[Path, str | None]] = list(files)
+            files_to_process: list[tuple[Path, str | None]] = [
+                (p, None) for p in files
+            ]
             skipped_unchanged = 0
-            if _use_rust:
-                # Rust pipeline: convert plain paths to (path, None) tuples
-                # matching run_rust_pipeline's expected signature. Built from
-                # `files` (known list[Path]) rather than `files_to_process`
-                # (the union-typed variable) so mypy can verify the element
-                # type without treating it as Path | tuple[Path, str | None].
-                # The explicit annotation matters too: list is invariant, so
-                # without it mypy infers list[tuple[Path, None]] (from the
-                # bare `None` literal) rather than list[tuple[Path, str |
-                # None]], and rejects the assignment below.
-                rust_files: list[tuple[Path, str | None]] = [(p, None) for p in files]
-                files_to_process = rust_files
-            elif not force_reindex:
-                _t4 = _t.perf_counter()
-                change_task: TaskID | None = None
-                if self.progress:
-                    change_task = self.progress.add_task(
-                        "  └─ Scanning changes", total=len(files), speed="", info=""
-                    )
 
-                debug_skip = bool(os.getenv("CHUNKHOUND_DEBUG_SKIP"))
-                reasons = {"not_found": 0, "size": 0, "mtime": 0, "ok": 0, "error": 0}
-                # Configurable tolerances
-                mtime_eps = 0.01
-                try:
-                    if self.config and getattr(self.config, "indexing", None):
-                        mtime_eps = float(
-                            getattr(self.config.indexing, "mtime_epsilon_seconds", 0.01)
-                            or 0.01
-                        )
-                except Exception:
-                    mtime_eps = 0.01
-
-                files_to_process_with_hashes: list[tuple[Path, str | None]] = []
-                # Batch-fetch DB metadata once to avoid per-file lookups
-                db_meta_map: dict[str, tuple[int | None, float | None, str | None]] = {}
-                try:
-                    # Prefer content_hash if available but tolerate schema variance
-                    try:
-                        rows = self._db.execute_query(
-                            "SELECT path, size, modified_time, content_hash FROM files",
-                            [],
-                        )
-                    except Exception:
-                        rows = self._db.execute_query(
-                            "SELECT path, size, modified_time FROM files",
-                            [],
-                        )
-                    for r in rows or []:
-                        p = r.get("path") if isinstance(r, dict) else None
-                        if not p:
-                            continue
-                        sz = r.get("size") if isinstance(r, dict) else None
-                        mt = r.get("modified_time") if isinstance(r, dict) else None
-                        try:
-                            if isinstance(mt, datetime):
-                                mtv = float(mt.timestamp())
-                            elif mt is not None:
-                                mtv = float(mt)
-                            else:
-                                mtv = None
-                        except Exception:
-                            mtv = None
-                        ch = r.get("content_hash") if isinstance(r, dict) else None
-                        db_meta_map[str(p)] = (
-                            int(sz) if sz is not None else None,
-                            mtv,
-                            ch,
-                        )
-                except Exception:
-                    db_meta_map = {}
-                precomputed_hashes: dict[str, str] = {}
-                # (stored path, current st_mtime, confirmed content_hash) per
-                # file confirmed unchanged by hash; its stored mtime is
-                # refreshed so the next run does not hash it again.
-                mtime_refresh: list[tuple[str, float, str]] = []
-                for f in files:
-                    try:
-                        rel = self._get_relative_path(f).as_posix()
-                        db_tuple = db_meta_map.get(rel)
-                        if db_tuple is None:
-                            # Fallback for providers without execute_query() (e.g., fake or limited providers)
-                            try:
-                                rec = await self._db.get_file_by_path_async(
-                                    rel, as_model=False
-                                )
-                                if rec:
-                                    sz = (
-                                        rec.get("size")
-                                        if isinstance(rec, dict)
-                                        else None
-                                    )
-                                    mt = (
-                                        rec.get("modified_time")
-                                        if isinstance(rec, dict)
-                                        else None
-                                    )
-                                    try:
-                                        if isinstance(mt, datetime):
-                                            mtv = float(mt.timestamp())
-                                        elif mt is not None:
-                                            mtv = float(mt)
-                                        else:
-                                            mtv = None
-                                    except Exception:
-                                        mtv = None
-                                    ch = (
-                                        rec.get("content_hash")
-                                        if isinstance(rec, dict)
-                                        else None
-                                    )
-                                    db_tuple = (
-                                        int(sz) if sz is not None else None,
-                                        mtv,
-                                        ch,
-                                    )
-                            except Exception:
-                                logger.debug(
-                                    "change-detection fallback failed for %s",
-                                    rel,
-                                    exc_info=True,
-                                )
-                                db_tuple = None
-                        st = f.stat()
-                        if db_tuple is not None:
-                            db_size, stored_mtime, db_hash = db_tuple
-                            db_size = int(db_size) if db_size is not None else -1
-                            same_size = db_size == int(st.st_size)
-                            smt = (
-                                float(stored_mtime)
-                                if stored_mtime is not None
-                                else -1.0
-                            )
-                            mtime = clamp_mtime(st.st_mtime)
-                            same_mtime = abs(smt - mtime) <= mtime_eps
-                            if same_size and same_mtime:
-                                # Fast skip - trust filesystem metadata (mtime+size match)
-                                skipped_unchanged += 1
-                                reasons["ok"] += 1
-                            else:
-                                # Size or mtime changed - verify if content actually changed via checksum
-                                cur_hash = self._compute_hash_with_fallback(f)
-
-                                if db_hash and cur_hash and db_hash == cur_hash:
-                                    # False positive - metadata changed but content didn't
-                                    skipped_unchanged += 1
-                                    reasons["ok"] += 1
-                                    mtime_refresh.append(
-                                        (rel, mtime, db_hash)
-                                    )
-                                else:
-                                    # Content actually changed (or hash unavailable) - reindex
-                                    precomputed_hashes[str(f.resolve())] = cur_hash
-                                    files_to_process_with_hashes.append((f, cur_hash))
-                                    if not same_size:
-                                        reasons["size"] += 1
-                                    elif not same_mtime:
-                                        reasons["mtime"] += 1
-                                    if cur_hash is None:
-                                        reasons["error"] += 1
-                        else:
-                            # New file not in DB - compute hash for skip optimization on next run
-                            cur_hash = self._compute_hash_with_fallback(f)
-                            precomputed_hashes[str(f.resolve())] = cur_hash
-                            files_to_process_with_hashes.append((f, cur_hash))
-                            if cur_hash is None:
-                                reasons["error"] += 1
-                            else:
-                                reasons["not_found"] += 1
-                    except Exception:
-                        files_to_process_with_hashes.append((f, None))
-                        reasons["error"] += 1
-                    finally:
-                        if change_task is not None and self.progress:
-                            self.progress.advance(change_task, 1)
-
-                if change_task is not None and self.progress:
-                    task = self.progress.tasks[change_task]
-                    if task.total:
-                        self.progress.update(change_task, completed=task.total)
-                files_to_process = files_to_process_with_hashes
-                mtimes_refreshed = 0
-                if mtime_refresh:
-                    try:
-                        mtimes_refreshed = await self._db.refresh_file_mtimes_async(
-                            mtime_refresh
-                        )
-                    except Exception as e:
-                        # Costs only a re-hash on the next run.
-                        logger.warning(f"Could not refresh stored mtimes: {e}")
-                _t5 = _t.perf_counter()
-                logger.info(
-                    f"Change scan: {len(files_to_process)}/{len(files)} to process "
-                    f"in {(_t5 - _t4) * 1000:.0f}ms ({skipped_unchanged} unchanged, "
-                    f"{mtimes_refreshed} mtimes refreshed)"
-                )
-                if debug_skip:
-                    logger.warning(
-                        f"Skip-check summary: ok={reasons['ok']} not_found={reasons['not_found']} "
-                        f"size_mismatch={reasons['size']} mtime_mismatch={reasons['mtime']} error={reasons['error']} "
-                        f"mtime_eps={mtime_eps} files_to_process={len(files_to_process)} total={len(files)}"
-                    )
-
-            # Phase 2.6 (Rust only): decide on Python's own connection whether
+            # Phase 2.6: decide on Python's own connection whether
             # the Rust run has anything to write, BEFORE the database is handed
             # to Rust -- the handoff refuses every reader until Rust returns.
             # See chunkhound/services/rust_incremental_precheck.py.
+            base_directory = self._db_base_directory(self._base_directory)
+            cleanup_scope = cleanup_scope_for(directory, base_directory)
             rust_plan: RustRunPlan | None = None
             rust_do_cleanup = do_cleanup
-            if _use_rust and not force_reindex:
+            if not force_reindex:
                 from chunkhound.pipeline_bridge import rust_mtime_epsilon
 
                 rust_plan = await plan_rust_run(
                     self._db,
                     files,
-                    directory,
+                    base_directory,
                     rust_mtime_epsilon(self.config),
                     do_cleanup=do_cleanup,
                     files_to_process=files_to_process,
+                    cleanup_scope=cleanup_scope,
                 )
-                files_to_process = rust_plan.files_to_process
+                files_to_process = _normalize_to_path_tuples(
+                    rust_plan.files_to_process
+                )
                 rust_do_cleanup = rust_plan.do_cleanup
             skip_rust = rust_plan is not None and rust_plan.skip
 
@@ -1600,10 +1339,10 @@ class IndexingCoordinator(BaseService):
                 # their real total to a reset() once Rust reports it.
                 parse_task = self.progress.add_task(
                     "  └─ Parsing files",
-                    total=1 if _use_rust else len(files_to_process),
+                    total=1,
                     speed="",
                     info="",
-                    start=not _use_rust,
+                    start=False,
                 )
                 store_task = self.progress.add_task(
                     "  └─ Handling files",
@@ -1621,22 +1360,21 @@ class IndexingCoordinator(BaseService):
             agg_skipped_timeout: list[str] = []
             agg_skipped_paths: list[tuple[str, str]] = []
             _diff_elapsed = 0.0
+            _cleanup_secs = 0.0
 
-            # Compaction outcome for this run (Rust path only — the Python
-            # path's compaction happens later, at the DirectoryIndexingService
-            # batch-compaction boundary via run_batch_compaction_boundary(),
-            # which writes directly onto IndexingStats instead of through
-            # this return dict). Only populated when a progress instance is
-            # attached, since only the progress-callback phases below
-            # observe which branch (write-compact vs write-index) Rust took.
+            # Compaction outcome for this run. Python's own compaction happens
+            # later, at the DirectoryIndexingService batch-compaction boundary
+            # via run_batch_compaction_boundary(), which writes directly onto
+            # IndexingStats instead of through this return dict. Only populated
+            # when a progress instance is attached, since only the
+            # progress-callback phases below observe which branch
+            # (write-compact vs write-index) Rust took.
             _compact_ran = False
             _compact_size_before: int | None = None
             _compact_size_after: int | None = None
             _compact_reduction_pct: float | None = None
 
-            # Pre-check disk usage limit before either pipeline starts.
-            # _store_parsed_results checks this for the Python path, but the
-            # Rust pipeline bypasses that function — a pre-check here covers both.
+            # Pre-check the disk usage limit before the Rust pipeline starts.
             _pre_disk_error = self._check_disk_usage_limit()
             if _pre_disk_error:
                 return {
@@ -1644,19 +1382,18 @@ class IndexingCoordinator(BaseService):
                     "current_size_mb": _pre_disk_error.current_size_mb,
                     "limit_mb": _pre_disk_error.limit_mb,
                     "error": str(_pre_disk_error),
-                    "pipeline": "rust" if _use_rust else "python",
+                    "pipeline": "rust",
                 }
 
-            # Skip coordinator-side compaction only for this call's Rust run —
+            # Skip coordinator-side compaction for this call's Rust run —
             # the Rust pipeline runs its own compaction via
             # DbBackend::run_compaction() internally. Set unconditionally
-            # (not just inside the `if _use_rust` branch below) since
-            # `self` is a cached/reused coordinator: without a reset here, a
-            # later Python-path call on the same instance would inherit a
-            # stale `True` from a prior Rust run and skip compaction forever.
-            self._skip_compaction = _use_rust
+            # since `self` is a cached/reused coordinator: without a reset
+            # here, a later call on the same instance would inherit a stale
+            # `True` and skip compaction forever.
+            self._skip_compaction = True
 
-            # ── Rust path (CHUNKHOUND_USE_RUST=1) ─────────────────
+            # ── Bulk-index path ─────────────────
             # Detected at top of process_directory to gate cleanup + change detection.
             if skip_rust:
                 # Nothing to write or remove: the database is never handed to
@@ -1679,7 +1416,7 @@ class IndexingCoordinator(BaseService):
                     "mtimes refreshed); Rust pipeline not started"
                 )
 
-            elif _use_rust:
+            else:
                 # The Rust pipeline handles parse → embed → write in one call.
                 from chunkhound.services.rust_pipeline_runner import (
                     run_rust_indexing_phase,
@@ -1699,7 +1436,8 @@ class IndexingCoordinator(BaseService):
                     embedding_provider=self._embedding_provider,
                     progress=self.progress,
                     files_to_process=_normalize_to_path_tuples(files_to_process),
-                    directory=directory,
+                    project_root=base_directory,
+                    cleanup_scope=cleanup_scope,
                     force_reindex=force_reindex,
                     do_cleanup=rust_do_cleanup,
                     diff_task=_diff_task,
@@ -1711,6 +1449,10 @@ class IndexingCoordinator(BaseService):
                 _compact_size_before = rust_result.compact_size_before
                 _compact_size_after = rust_result.compact_size_after
                 _compact_reduction_pct = rust_result.compact_reduction_pct
+                # Orphan cleanup is Rust-owned; take its real count/duration
+                # from the report instead of leaving the profile at 0.
+                cleaned_files = rust_result.files_removed
+                _cleanup_secs = rust_result.cleanup_secs
 
                 agg_total_files = rust_result.total_files
                 agg_total_chunks = rust_result.total_chunks
@@ -1718,8 +1460,8 @@ class IndexingCoordinator(BaseService):
                 # Per-file parse timeouts arrive inside rust_result.errors as
                 # "parse timed out after {N}s" (chunkhound/pipeline_bridge.py's
                 # _parse_with_timeout, surfaced via _split_rust_error). Split
-                # those out into the skipped-due-to-timeout bucket — mirroring
-                # the Python path's equivalent split in _on_batch_store above —
+                # those out into the skipped-due-to-timeout bucket, matching
+                # realtime process_file's handling,
                 # so run.py's timeout-exclusion prompt fires for the Rust path
                 # too. _split_rust_error() has already stripped the "{path}: "
                 # prefix, so err["error"] is exactly _parse_with_timeout's
@@ -1737,8 +1479,12 @@ class IndexingCoordinator(BaseService):
                 # on rust_result.skipped_paths, not in errors.
                 agg_errors = []
                 agg_skipped_timeout = []
+                from chunkhound.pipeline_bridge import PARSE_TIMEOUT_ERROR_PREFIX
+
                 for err in rust_result.errors:
-                    if (err.get("error") or "").startswith("parse timed out after"):
+                    if (err.get("error") or "").startswith(
+                        PARSE_TIMEOUT_ERROR_PREFIX
+                    ):
                         agg_skipped_timeout.append(str(err.get("file")))
                     else:
                         agg_errors.append(err)
@@ -1760,75 +1506,15 @@ class IndexingCoordinator(BaseService):
                 # the majority (mtime-matched) are not counted in any Rust stat.
                 skipped_unchanged = len(files) - agg_total_files
 
-            else:
-                # ── Python path (existing) ─────────────────────────
-
-                store_progress_counters = {
-                    "chunks": 0,
-                    "files": 0,
-                    "stored": 0,
-                    "skipped": 0,
-                    "errors": 0,
-                }
-
-                async def _on_batch_store(batch: list[ParsedFileResult]) -> None:
-                    nonlocal \
-                        agg_total_files, \
-                        agg_total_chunks, \
-                        agg_errors, \
-                        agg_skipped, \
-                        agg_skipped_timeout, \
-                        agg_skipped_paths
-                    # Update skip counters from parse results
-                    for r in batch:
-                        if r.status == "skipped":
-                            agg_skipped += 1
-                            if (r.error or "").lower() == "timeout":
-                                agg_skipped_timeout.append(str(r.file_path))
-
-                    # Store this batch immediately
-                    stats_part = await self._store_parsed_results(
-                        batch, store_task, cumulative_counters=store_progress_counters
-                    )
-
-                    agg_total_files += stats_part.get("total_files", 0)
-                    agg_total_chunks += stats_part.get("total_chunks", 0)
-                    agg_errors.extend(stats_part.get("errors", []))
-                    agg_skipped_paths.extend(stats_part.get("skipped_paths", []))
-
-                # Parse files (streaming progress as batches complete and store concurrently)
-                # Pass files_to_process directly - preserves hash for each file
-                # Results flow to storage via on_batch=_on_batch_store; return value unused.
-                await self._process_files_in_batches(
-                    files_to_process,
-                    config_file_size_threshold_kb,
-                    parse_task,
-                    on_batch=_on_batch_store,
-                )
-
-                # Mark parse task complete
-                if parse_task is not None and self.progress:
-                    task = self.progress.tasks[parse_task]
-                    if task.total:
-                        self.progress.update(parse_task, completed=task.total)
-
             # Record startup profile if enabled (before heavy parse+store dominates totals)
             try:
-                # _t0/_t1 are set unconditionally above; _t2.._t5 stay None when
-                # the Rust pipeline runs or cleanup/change-scan is skipped, so
-                # those phases fall back to 0.0 rather than dropping the profile.
+                # Cleanup is Rust-owned (its Python phase is gone); its own
+                # report supplies the real duration/count. Change-scan stays 0
+                # rather than dropping the key run.py's --profile-startup prints.
                 self._startup_profile = {
                     "discovery_ms": round((_t1 - _t0) * 1000.0, 3),
-                    "cleanup_ms": round(
-                        ((_t3 - _t2) if (_t3 is not None and _t2 is not None) else 0.0)
-                        * 1000.0,
-                        3,
-                    ),
-                    "change_scan_ms": round(
-                        ((_t5 - _t4) if (_t5 is not None and _t4 is not None) else 0.0)
-                        * 1000.0,
-                        3,
-                    ),
+                    "cleanup_ms": round(_cleanup_secs * 1000.0, 3),
+                    "change_scan_ms": 0.0,
                     "files_discovered": len(files),
                     "orphaned_cleaned": cleaned_files,
                     "files_after_change_scan": len(files_to_process),
@@ -1839,7 +1525,7 @@ class IndexingCoordinator(BaseService):
             except Exception:
                 pass
 
-            # At this point, all parsed results have been stored via _on_batch_store
+            # At this point, all parsed results have been stored by the Rust run
             stats: dict[str, Any] = {
                 "total_files": agg_total_files,
                 "total_chunks": agg_total_chunks,
@@ -1895,7 +1581,7 @@ class IndexingCoordinator(BaseService):
                         "current_size_mb": error["current_size_mb"],
                         "limit_mb": error["limit_mb"],
                         "error": error["error"],
-                        "pipeline": "rust" if _use_rust else "python",
+                        "pipeline": "rust",
                     }
 
             return {
@@ -1908,7 +1594,7 @@ class IndexingCoordinator(BaseService):
                 "skipped_due_to_timeout": skipped_due_to_timeout,
                 "skipped_unchanged": skipped_unchanged,
                 "skipped_filtered": skipped_filtered,
-                "pipeline": "rust" if _use_rust else "python",
+                "pipeline": "rust",
                 "compaction_ran": _compact_ran,
                 "compaction_size_before": _compact_size_before,
                 "compaction_size_after": _compact_size_after,
@@ -1927,7 +1613,7 @@ class IndexingCoordinator(BaseService):
                     "current_size_mb": e.current_size_mb,
                     "limit_mb": e.limit_mb,
                     "error": str(e),
-                    "pipeline": "rust" if _use_rust else "python",
+                    "pipeline": "rust",
                 }
             elif isinstance(e, RustPipelineError):
                 return {
@@ -1941,9 +1627,9 @@ class IndexingCoordinator(BaseService):
                 return {
                     "status": "error",
                     "error": str(e),
-                    "pipeline": "rust" if _use_rust else "python",
+                    "pipeline": "rust",
                     # A worker died in a process pool this run created (the
-                    # Python path's parse pool); the next run creates another.
+                    # parse pool); the next run creates another.
                     "transient": isinstance(e, BrokenProcessPool),
                 }
 
@@ -2044,13 +1730,10 @@ class IndexingCoordinator(BaseService):
             return {"status": "skipped", "reason": "Rust pipeline owns compaction"}
 
         db_path = str(self._db.db_path)
-        if db_path == ":memory:":
+        try:
+            size_before = os.path.getsize(db_path)
+        except OSError:
             size_before = 0
-        else:
-            try:
-                size_before = os.path.getsize(db_path)
-            except OSError:
-                size_before = 0
 
         try:
             compacted_size = await self._db.compact_database_async()
@@ -2110,6 +1793,8 @@ class IndexingCoordinator(BaseService):
         try:
             # Convert path to relative format for database lookup
             file_path_obj = Path(file_path)
+            if self._files_seen_during_discovery is not None:
+                self._files_seen_during_discovery.add(file_path_obj)
             relative_path = self._get_relative_path(file_path_obj).as_posix()
 
             # Get file record to get chunk count before deletion
@@ -2332,9 +2017,8 @@ class IndexingCoordinator(BaseService):
         directory: Path,
         patterns: list[str],
         exclude_patterns: list[str],
-        use_inode_ordering: bool = False,
         discovery_task_id: TaskID | None = None,
-    ) -> list[Path] | None:
+    ) -> DiscoveryResult | None:
         """Parallel directory discovery using multi-core traversal.
 
         ARCHITECTURE: Partitions directory tree at top level and processes subtrees
@@ -2345,7 +2029,6 @@ class IndexingCoordinator(BaseService):
             directory: Resolved directory path to search
             patterns: File patterns to include (validated non-empty)
             exclude_patterns: Patterns to exclude
-            use_inode_ordering: Sort directories by inode
 
         Returns:
             List of discovered file paths on successful parallel discovery,
@@ -2354,6 +2037,93 @@ class IndexingCoordinator(BaseService):
         Raises:
             Logs warnings and returns None on errors
         """
+        setup = await asyncio.to_thread(
+            self._prepare_parallel_discovery, directory, exclude_patterns
+        )
+        if setup is None:
+            return None
+        subtrees, parent_gitignores, effective_excludes, num_workers = setup
+
+        # Now that parallel mode is confirmed, switch the discovery task from
+        # an indeterminate spinner to a determinate per-subtree count. The
+        # +1 accounts for the root-directory-itself scan below — folded into
+        # the same denominator as the bar's total so the info text's count
+        # never disagrees with the bar (see the root-scan tick further down).
+        _discovery_units = len(subtrees) + 1
+        if discovery_task_id is not None and self.progress is not None:
+            self.progress.update(
+                discovery_task_id,
+                total=_discovery_units,
+                completed=0,
+                info=f"0/{_discovery_units} subtrees",
+            )
+
+        # Process subtrees in parallel
+        loop = asyncio.get_running_loop()
+        pool = ExitStack()
+        try:
+            executor = pool.enter_context(
+                ProcessPoolExecutor(
+                    max_workers=num_workers,
+                    mp_context=multiprocessing.get_context("spawn"),
+                    initializer=exit_when_parent_dies,
+                )
+            )
+            futures = []
+            for subtree, engine_args in subtrees:
+                fut = loop.run_in_executor(
+                    executor,
+                    walk_subtree_worker,
+                    subtree,
+                    directory,
+                    patterns,
+                    exclude_patterns,
+                    parent_gitignores,
+                    engine_args,
+                )
+                futures.append(fut)
+
+            # Wait for all subtrees to complete, ticking progress as each one
+            # finishes. Completion order doesn't matter here — the
+            # aggregation below re-sorts/merges results regardless of the
+            # order they arrive in.
+            subtree_results = []
+            for _fut in asyncio.as_completed(futures):
+                subtree_results.append(await _fut)
+                if discovery_task_id is not None and self.progress is not None:
+                    self.progress.update(
+                        discovery_task_id,
+                        advance=1,
+                        info=f"{len(subtree_results)}/{_discovery_units} subtrees",
+                    )
+        finally:
+            # Waiting for workers (including after a worker failure) can block.
+            await asyncio.to_thread(pool.close)
+
+        root_files = await asyncio.to_thread(
+            self._scan_parallel_discovery_root,
+            directory,
+            patterns,
+            exclude_patterns,
+            effective_excludes,
+            parent_gitignores,
+        )
+        if discovery_task_id is not None and self.progress is not None:
+            self.progress.update(
+                discovery_task_id,
+                advance=1,
+                info=f"{_discovery_units}/{_discovery_units} subtrees",
+            )
+
+        return await asyncio.to_thread(
+            self._merge_parallel_discovery_results, subtree_results, root_files
+        )
+
+    def _prepare_parallel_discovery(
+        self, directory: Path, exclude_patterns: list[str]
+    ) -> tuple[
+        list[tuple[Path, dict[str, Any]]], dict[Path, list[str]], list[str], int
+    ] | None:
         # Get top-level directories (first level subdirectories)
         # RACE CONDITION SAFETY: Handle directories deleted/modified during iteration
         top_level_items = []
@@ -2439,24 +2209,22 @@ class IndexingCoordinator(BaseService):
         except ImportError:
             detect_repo_roots = None  # type: ignore[assignment]
 
+        worker_backend, worker_overlay = self._ignore_backend_and_overlay()
         if detect_repo_roots is not None:
-            idx = getattr(getattr(self, "config", None), "indexing", None)
+            idx = self._indexing_config_or_none()
             prune_gitfile_roots = (
                 idx is not None and "gitignore" in idx.resolve_ignore_sources()
-            )
-            workspace_root_only_gitignore = bool(
-                getattr(idx, "workspace_gitignore_nonrepo", False)
             )
             try:
                 precomputed_roots = detect_repo_roots(
                     directory,
                     effective_excludes,
                     prune_ignored_gitfile_roots=prune_gitfile_roots,
-                    workspace_root_only_gitignore=workspace_root_only_gitignore,
+                    workspace_root_only_gitignore=worker_overlay,
                 )
             except Exception as e:
                 logger.debug(
-                    "Failed to precompute repo roots for parallel discovery: %s", e
+                    "Failed to precompute repo roots for parallel discovery: {}", e
                 )
                 precomputed_roots = []
 
@@ -2473,97 +2241,108 @@ class IndexingCoordinator(BaseService):
             f"{num_workers} workers (max: {max_workers})"
         )
 
-        # Now that parallel mode is confirmed, switch the discovery task from
-        # an indeterminate spinner to a determinate per-subtree count. The
-        # +1 accounts for the root-directory-itself scan below — folded into
-        # the same denominator as the bar's total so the info text's count
-        # never disagrees with the bar (see the root-scan tick further down).
-        _discovery_units = len(top_level_items) + 1
-        if discovery_task_id is not None and self.progress is not None:
-            self.progress.update(
-                discovery_task_id,
-                total=_discovery_units,
-                completed=0,
-                info=f"0/{_discovery_units} subtrees",
-            )
-
-        # Process subtrees in parallel
-        loop = asyncio.get_running_loop()
-        with ProcessPoolExecutor(
-            max_workers=num_workers,
-            mp_context=multiprocessing.get_context("spawn"),
-            initializer=exit_when_parent_dies,
-        ) as executor:
-            futures = []
-            for subtree in top_level_items:
-                # Filter precomputed repo roots to those under this subtree
-                roots_for_subtree = []
-                try:
-                    sres = subtree.resolve()
-                    for rr in precomputed_roots:
+        subtrees: list[tuple[Path, dict[str, Any]]] = []
+        for subtree in top_level_items:
+            # Filter precomputed repo roots to those under this subtree
+            roots_for_subtree = []
+            try:
+                sres = subtree.resolve()
+                for rr in precomputed_roots:
+                    try:
+                        if rr.resolve().is_relative_to(sres):
+                            roots_for_subtree.append(rr)
+                    except Exception:
+                        # Fallback for Python versions without is_relative_to or resolution issues
                         try:
-                            if rr.resolve().is_relative_to(sres):
-                                roots_for_subtree.append(rr)
+                            rr.resolve().relative_to(sres)
+                            roots_for_subtree.append(rr)
                         except Exception:
-                            # Fallback for Python versions without is_relative_to or resolution issues
-                            try:
-                                rr.resolve().relative_to(sres)
-                                roots_for_subtree.append(rr)
-                            except Exception:
-                                pass
-                except Exception:
-                    roots_for_subtree = precomputed_roots
+                            pass
+            except Exception:
+                roots_for_subtree = precomputed_roots
 
-                fut = loop.run_in_executor(
-                    executor,
-                    walk_subtree_worker,
+            subtrees.append(
+                (
                     subtree,
-                    directory,
-                    patterns,
-                    exclude_patterns,
-                    parent_gitignores,
-                    use_inode_ordering,
-                    (
-                        {
-                            "mode": "repo_aware",
-                            "root": directory,
-                            "sources": (
-                                self.config.indexing.resolve_ignore_sources()
-                                if getattr(self, "config", None)
-                                and getattr(self.config, "indexing", None)
-                                else ["config"]
-                            ),
-                            "chf": (
-                                getattr(
-                                    self._indexing_config_or_none(),
-                                    "chignore_file",
-                                    ".chignore",
-                                )
-                            ),  # deprecated; ignored
-                            "cfg": list(effective_excludes),
-                            "roots": roots_for_subtree,
-                        }
-                    ),
+                    {
+                        "mode": "repo_aware",
+                        "root": directory,
+                        "sources": (
+                            self.config.indexing.resolve_ignore_sources()
+                            if getattr(self, "config", None)
+                            and getattr(self.config, "indexing", None)
+                            else ["config"]
+                        ),
+                        "cfg": list(effective_excludes),
+                        "roots": roots_for_subtree,
+                        # Workers must use the same matcher mode and overlay as
+                        # the serial walk, rather than the worker defaults.
+                        "backend": worker_backend,
+                        "workspace_nonrepo_overlay": worker_overlay,
+                    },
                 )
-                futures.append(fut)
+            )
+        return subtrees, parent_gitignores, effective_excludes, num_workers
 
-            # Wait for all subtrees to complete, ticking progress as each one
-            # finishes. Completion order doesn't matter here — the
-            # aggregation below re-sorts/merges results regardless of the
-            # order they arrive in.
-            subtree_results = []
-            for _fut in asyncio.as_completed(futures):
-                subtree_results.append(await _fut)
-                if discovery_task_id is not None and self.progress is not None:
-                    self.progress.update(
-                        discovery_task_id,
-                        advance=1,
-                        info=f"{len(subtree_results)}/{_discovery_units} subtrees",
-                    )
+    def _scan_parallel_discovery_root(
+        self,
+        directory: Path,
+        patterns: list[str],
+        exclude_patterns: list[str],
+        effective_excludes: list[str],
+        parent_gitignores: dict[Path, list[str]],
+    ) -> DiscoveryResult:
+        # Build or reuse local repo-aware engine for the root directory scan
+        _root_backend, _root_overlay = self._ignore_backend_and_overlay()
+        local_engine = self._get_or_build_ignore_engine(
+            root=directory,
+            sources=(
+                self.config.indexing.resolve_ignore_sources()
+                if getattr(self, "config", None)
+                and getattr(self.config, "indexing", None)
+                else ["config"]
+            ),
+            cfg=list(effective_excludes),
+            backend=_root_backend,
+            overlay=_root_overlay,
+        )
 
-        # Aggregate and log worker errors
+        # Enumerate the root directory's own files (not its subdirectories --
+        # those went to the workers above). This goes through the same native
+        # scan as any other walk, capped at depth 1: listing the directory in
+        # Python re-ran the include filter with Python fnmatch, which disagreed
+        # with the walker's for directory-anchored patterns (`src/**/*.py`
+        # dropped a root-level `x.py` while keeping `docs/y.py`). One scanner,
+        # one answer, whatever a file's depth.
+        root_error_sink: list[int] = []
+        root_files, _ = walk_directory_tree(
+            directory,
+            directory,
+            patterns,
+            exclude_patterns,
+            parent_gitignores,
+            ignore_engine=local_engine,
+            max_depth=1,
+            error_sink=root_error_sink,
+        )
+        return DiscoveryResult(
+            root_files, incomplete=bool(root_error_sink and root_error_sink[0] > 0)
+        )
+
+    @staticmethod
+    def _merge_parallel_discovery_results(
+        subtree_results: list[tuple[list[Path], list[str]]], root_files: DiscoveryResult
+    ) -> DiscoveryResult:
+        # Merge sorted worker results efficiently using heap-based merge
+        # Workers already sort their results, so we merge k sorted lists
+        import heapq
+
+        # Collect sorted file lists and errors from workers
+        sorted_worker_results = []
         all_errors = []
         for files, errors in subtree_results:
+            if files:  # Only include non-empty results
+                sorted_worker_results.append(sorted(files))
             all_errors.extend(errors)
         if all_errors:
             logger.error(
@@ -2573,56 +2352,8 @@ class IndexingCoordinator(BaseService):
                 logger.error(f"  - {error}")
             if len(all_errors) > 5:
                 logger.error(f"  ... and {len(all_errors) - 5} more errors")
-
-        # Scan files in the root directory itself (not in subdirs) using helper
-        root_gitignore_patterns = parent_gitignores.get(directory, [])
-        # Build or reuse local repo-aware engine for the root directory scan
-        local_engine = self._get_or_build_ignore_engine(
-            root=directory,
-            sources=(
-                self.config.indexing.resolve_ignore_sources()
-                if getattr(self, "config", None)
-                and getattr(self.config, "indexing", None)
-                else ["config"]
-            ),
-            chf=(
-                getattr(self.config.indexing, "chignore_file", ".chignore")
-                if getattr(self, "config", None)
-                and getattr(self.config, "indexing", None)
-                else ".chignore"
-            ),  # deprecated; ignored
-            cfg=list(effective_excludes),
-            backend=(
-                getattr(self.config.indexing, "gitignore_backend", "python")
-                if getattr(self, "config", None)
-                and getattr(self.config, "indexing", None)
-                else "python"
-            ),
-        )
-
-        root_files = scan_directory_files(
-            directory,
-            patterns,
-            exclude_patterns,
-            None,
-            local_engine,
-        )
-        if discovery_task_id is not None and self.progress is not None:
-            self.progress.update(
-                discovery_task_id,
-                advance=1,
-                info=f"{_discovery_units}/{_discovery_units} subtrees",
-            )
-
-        # Merge sorted worker results efficiently using heap-based merge
-        # Workers already sort their results, so we merge k sorted lists
-        import heapq
-
-        # Collect sorted file lists from workers
-        sorted_worker_results = []
-        for files, errors in subtree_results:
-            if files:  # Only include non-empty results
-                sorted_worker_results.append(sorted(files))
+        # A partial root or worker listing must not authorize orphan cleanup.
+        incomplete = root_files.incomplete or bool(all_errors)
 
         # Add root files as a sorted list
         if root_files:
@@ -2636,7 +2367,7 @@ class IndexingCoordinator(BaseService):
             all_files = []
 
         logger.info(f"Parallel discovery complete: found {len(all_files)} files")
-        return all_files
+        return DiscoveryResult(all_files, incomplete=incomplete)
 
     async def _discover_files(
         self,
@@ -2644,9 +2375,8 @@ class IndexingCoordinator(BaseService):
         patterns: list[str] | None,
         exclude_patterns: list[str] | None,
         parallel_discovery: bool | None = None,
-        use_inode_ordering: bool = False,
         discovery_task_id: TaskID | None = None,
-    ) -> list[Path]:
+    ) -> DiscoveryResult:
         """Discover files in directory matching patterns with efficient exclude filtering.
 
         PERFORMANCE: Automatically selects parallel vs sequential discovery based on:
@@ -2662,10 +2392,6 @@ class IndexingCoordinator(BaseService):
                 - Activates when >= min_dirs_for_parallel top-level directories exist
                 - Scales workers based on number of subdirectories (max: max_discovery_workers)
                 - Falls back to sequential for small directory structures
-            use_inode_ordering: Sort directories by inode for improved disk locality (default: False)
-                - Beneficial on rotational drives (HDDs) to reduce seek time
-                - Minimal benefit on SSDs
-                - Slight overhead from stat() calls per directory
 
         Raises:
             ValueError: If patterns is None/empty (configuration layer error)
@@ -2679,12 +2405,87 @@ class IndexingCoordinator(BaseService):
             )
 
         # Default exclude patterns if not provided
-        if not exclude_patterns:
-            exclude_patterns = []
+        discovery_excludes = exclude_patterns or []
 
-        # Prepare IgnoreEngine parameters (defer heavy engine build unless sequential path is taken)
+        # Use default (enabled) if not explicitly specified
+        if parallel_discovery is None:
+            parallel_discovery = True  # Default: parallel discovery enabled
+
+        (
+            directory,
+            normalized_patterns,
+            engine_args,
+            git_files,
+        ) = await asyncio.to_thread(
+            self._prepare_discovery, directory, patterns, discovery_excludes
+        )
+        if git_files is not None:
+            return git_files
+
+        # Try parallel discovery if enabled
+        if parallel_discovery:
+            try:
+                discovered_files = await self._discover_files_parallel(
+                    directory,
+                    normalized_patterns,
+                    discovery_excludes,
+                    discovery_task_id=discovery_task_id,
+                )
+                # Check if parallel succeeded (returns files) or signaled fallback (returns None)
+                if discovered_files is not None:
+                    # Parallel discovery returns pre-sorted results (via heapq.merge)
+                    try:
+                        # mark for startup profile that parallel was used
+                        setattr(self, "_profile_parallel_used", True)
+                    except Exception:
+                        pass
+                    return await asyncio.to_thread(
+                        self._filter_discovery_result,
+                        discovered_files,
+                        normalized_patterns,
+                    )
+                # Otherwise fall through to sequential (None signal)
+            except Exception as e:
+                # Preserve full error context for debugging large repo issues
+                import traceback
+
+                error_traceback = traceback.format_exc()
+                logger.warning(
+                    f"Parallel discovery failed for {directory}, falling back to sequential:\n"
+                    f"  Error: {type(e).__name__}: {e}\n"
+                    f"  Traceback (last 3 frames):\n"
+                    f"{''.join(traceback.format_tb(e.__traceback__)[-3:])}"
+                )
+                logger.debug(f"Full traceback:\n{error_traceback}")
+                # Fall through to sequential
+
+        def _discover_sequential() -> DiscoveryResult:
+            ignore_engine_obj = self._build_sequential_discovery_engine(engine_args)
+            logger.debug("Falling through to sequential walker")
+            discovered_files = self._walk_directory_with_excludes(
+                directory,
+                normalized_patterns,
+                discovery_excludes,
+                ignore_engine_obj,
+                engine_args,
+            )
+            logger.debug(f"Sequential walker found {len(discovered_files)} files")
+            try:
+                setattr(self, "_profile_parallel_used", False)
+            except Exception:
+                pass
+            return self._filter_discovery_result(
+                discovered_files, normalized_patterns, sort=True
+            )
+
+        return await asyncio.to_thread(_discover_sequential)
+
+    def _prepare_discovery(
+        self, directory: Path, patterns: list[str], exclude_patterns: list[str]
+    ) -> tuple[Path, list[str], dict[str, Any] | None, DiscoveryResult | None]:
+        """Prepare traversal and return the filtered Git listing if it suffices."""
+        # Prepare ignore engine parameters (defer heavy engine build unless sequential path is taken)
         engine_args: dict[str, Any] | None = None
-        ignore_engine_obj: _IgnoreMatcher | None = None
         indexing_config = self._indexing_config_or_none()
         if indexing_config is not None:
             # Resolve ignore sources/config with backward-compatible fallbacks
@@ -2696,11 +2497,6 @@ class IndexingCoordinator(BaseService):
             else:
                 # Default to gitignore-only semantics when unspecified
                 sources = ["gitignore"]
-            chf = (
-                getattr(_idx, "chignore_file", ".chignore")
-                if _idx is not None
-                else ".chignore"
-            )
             if _idx is not None and callable(
                 getattr(_idx, "get_effective_config_excludes", None)
             ):
@@ -2735,29 +2531,15 @@ class IndexingCoordinator(BaseService):
                         pass
             except Exception:
                 pass
-            backend = (
-                getattr(_idx, "gitignore_backend", "python")
-                if _idx is not None
-                else "python"
-            )
+            backend, workspace_root_only_gitignore = self._ignore_backend_and_overlay()
             engine_args = {
                 "mode": "repo_aware",
                 "root": directory.resolve(),
                 "sources": sources,
-                "chf": chf,
                 "cfg": list(cfg_excludes),
                 "backend": backend,
-                "workspace_nonrepo_overlay": bool(
-                    getattr(_idx, "workspace_gitignore_nonrepo", False)
-                )
-                if _idx is not None
-                else False,
+                "workspace_nonrepo_overlay": workspace_root_only_gitignore,
             }
-            workspace_root_only_gitignore = (
-                bool(getattr(_idx, "workspace_gitignore_nonrepo", False))
-                if _idx is not None
-                else False
-            )
             # Provide precomputed repo roots to parallel workers so they can
             # avoid re-detecting per process
             try:
@@ -2772,22 +2554,10 @@ class IndexingCoordinator(BaseService):
             except Exception:
                 pass
 
-        # Use default (enabled) if not explicitly specified
-        if parallel_discovery is None:
-            parallel_discovery = True  # Default: parallel discovery enabled
-
         # Resolve directory once for consistent path handling
         directory = directory.resolve()
 
-        # Normalize include patterns for consistent matching
-        try:
-            from chunkhound.utils.file_patterns import (
-                normalize_include_patterns as _norm,
-            )
-
-            patterns = _norm(list(patterns)) if patterns else patterns
-        except Exception:
-            pass
+        patterns = self._normalize_discovery_patterns(patterns)
 
         # If configured, try Git-backed discovery first (fast path)
         try:
@@ -2915,76 +2685,48 @@ class IndexingCoordinator(BaseService):
                         setattr(self, "_profile_parallel_used", False)
                     except Exception:
                         pass
-                    return self._filter_unsupported_extensions(
-                        sorted(files_git), patterns
+                    filtered = self._filter_discovery_result(
+                        files_git, patterns, sort=True
                     )
+                    return directory, patterns, engine_args, filtered
 
-        # Try parallel discovery if enabled
-        if parallel_discovery:
-            try:
-                discovered_files = await self._discover_files_parallel(
-                    directory,
-                    patterns,
-                    exclude_patterns,
-                    use_inode_ordering,
-                    discovery_task_id=discovery_task_id,
-                )
-                # Check if parallel succeeded (returns files) or signaled fallback (returns None)
-                if discovered_files is not None:
-                    # Parallel discovery returns pre-sorted results (via heapq.merge)
-                    try:
-                        # mark for startup profile that parallel was used
-                        setattr(self, "_profile_parallel_used", True)
-                    except Exception:
-                        pass
-                    return self._filter_unsupported_extensions(
-                        discovered_files, patterns
-                    )
-                # Otherwise fall through to sequential (None signal)
-            except Exception as e:
-                # Preserve full error context for debugging large repo issues
-                import traceback
+        return directory, patterns, engine_args, None
 
-                error_traceback = traceback.format_exc()
-                logger.warning(
-                    f"Parallel discovery failed for {directory}, falling back to sequential:\n"
-                    f"  Error: {type(e).__name__}: {e}\n"
-                    f"  Traceback (last 3 frames):\n"
-                    f"{''.join(traceback.format_tb(e.__traceback__)[-3:])}"
-                )
-                logger.debug(f"Full traceback:\n{error_traceback}")
-                # Fall through to sequential
-
-        # Sequential discovery (fallback or explicitly requested)
+    def _build_sequential_discovery_engine(
+        self, engine_args: dict[str, Any] | None
+    ) -> _IgnoreMatcher | None:
         # Build the ignore engine only now (avoid heavy pre-build when parallel succeeds)
-        if engine_args is not None and ignore_engine_obj is None:
+        if engine_args is not None:
             try:
-                ignore_engine_obj = self._get_or_build_ignore_engine(
+                return self._get_or_build_ignore_engine(
                     root=engine_args["root"],
                     sources=engine_args["sources"],
-                    chf=engine_args["chf"],
                     cfg=engine_args["cfg"],
                     backend=engine_args.get("backend", "python"),
                     overlay=engine_args.get("workspace_nonrepo_overlay", False),
                 )
             except Exception:
-                ignore_engine_obj = None
+                pass
+        return None
 
-        logger.debug("Falling through to sequential walker")
-        discovered_files = self._walk_directory_with_excludes(
-            directory,
-            patterns,
-            exclude_patterns,
-            use_inode_ordering,
-            ignore_engine_obj,
-            engine_args,
-        )
-        logger.debug(f"Sequential walker found {len(discovered_files)} files")
+    @staticmethod
+    def _normalize_discovery_patterns(patterns: list[str]) -> list[str]:
         try:
-            setattr(self, "_profile_parallel_used", False)
+            from chunkhound.utils.file_patterns import normalize_include_patterns
+
+            return normalize_include_patterns(list(patterns)) if patterns else patterns
         except Exception:
-            pass
-        return self._filter_unsupported_extensions(sorted(discovered_files), patterns)
+            return patterns
+
+    def _filter_discovery_result(
+        self, files: DiscoveryResult, patterns: list[str], *, sort: bool = False
+    ) -> DiscoveryResult:
+        return DiscoveryResult(
+            self._filter_unsupported_extensions(
+                sorted(files) if sort else files, patterns
+            ),
+            incomplete=getattr(files, "incomplete", False),
+        )
 
     def _filter_unsupported_extensions(
         self, files: list[Path], patterns: list[str]
@@ -3012,14 +2754,17 @@ class IndexingCoordinator(BaseService):
         patterns: list[str] | None,
         exclude_patterns: list[str] | None,
         fallback_to_python: bool = True,
-    ) -> list[Path] | None:
+    ) -> DiscoveryResult | None:
         """Enumerate files using `git ls-files` per repo when available.
 
         Falls back (returns None) when Git is missing, errors occur, or no repos are found.
         Always applies ChunkHound include patterns and config/default excludes on top
         of Git results. Non-repo portions of the directory are scanned using the
-        Python walker while pruning repo subtrees.
+        Python walker while pruning repo subtrees. The returned
+        ``DiscoveryResult.incomplete`` is True when any repo listing or the
+        non-repo walk failed (the listing is then partial).
         """
+        incomplete = False
 
         try:
             # Quick probe: ensure git exists
@@ -3113,6 +2858,9 @@ class IndexingCoordinator(BaseService):
         except Exception as e:
             logger.debug(f"Repo root detection failed in git discovery: {e}")
             repo_roots = []
+            # Detection failing is not the same as "this is not a repo": the
+            # git listing may be partial, so fail closed on cleanup.
+            incomplete = True
         logger.debug(f"Git discovery repo roots: {repo_roots}")
         # Expose whether any repos were detected for caller decisions
         try:
@@ -3122,7 +2870,9 @@ class IndexingCoordinator(BaseService):
 
         # If no repos detected
         if not repo_roots:
-            return None if fallback_to_python else []
+            if fallback_to_python:
+                return None
+            return DiscoveryResult([], incomplete=incomplete)
 
         results: list[Path] = []
         # Instrumentation totals across repos
@@ -3130,6 +2880,16 @@ class IndexingCoordinator(BaseService):
         tot_rows_others = 0
         tot_pathspecs = 0
         tot_capped = False
+
+        # The caller's runtime excludes apply to the git-listed files too. One
+        # list feeds both the git listing and the non-repo walk below, so a
+        # pattern the caller passed cannot be honored on one portion of the tree
+        # and silently dropped on the other. (Git-backed discovery previously saw
+        # the config-derived excludes only; Phase 6 fix.)
+        git_excludes = list(effective_excludes)
+        for _pat in exclude_patterns_local:
+            if _pat not in git_excludes:
+                git_excludes.append(_pat)
 
         # For each repo, list files via Git, restricted to the subtree being indexed
         for rr in repo_roots:
@@ -3156,7 +2916,7 @@ class IndexingCoordinator(BaseService):
                     rr,
                     start_dir=start_for_repo,
                     include_patterns=patterns,
-                    config_excludes=effective_excludes,
+                    config_excludes=git_excludes,
                     filter_root=directory,
                 )
                 logger.debug(
@@ -3170,10 +2930,16 @@ class IndexingCoordinator(BaseService):
                 tot_pathspecs += int(stats.get("git_pathspecs", 0))
                 if bool(stats.get("git_pathspecs_capped")):
                     tot_capped = True
+                if bool(stats.get("git_ls_failed")):
+                    # `git ls-files` errored: the repo listing is partial, so
+                    # absent paths are not deletions. Fail closed on cleanup.
+                    incomplete = True
                 results.extend(repo_files)
             except Exception as e:
-                # If any repo fails, skip it (we'll still scan non-repo areas)
+                # If any repo fails, skip it (we'll still scan non-repo areas),
+                # but record the partial listing so orphan cleanup is disabled.
                 logger.debug(f"Git discovery failed for repo {rr}: {e}")
+                incomplete = True
                 continue
 
         # Scan non-repo areas by pruning repo subtrees during walk
@@ -3186,20 +2952,7 @@ class IndexingCoordinator(BaseService):
                 # Build a repo-aware engine so we can control whether the workspace (non-repo)
                 # side honors the CH root .gitignore (root-only) or ignores it entirely.
                 indexing_config = self._indexing_config_or_none()
-                try:
-                    wr_only = (
-                        bool(
-                            getattr(
-                                indexing_config,
-                                "workspace_gitignore_nonrepo",
-                                False,
-                            )
-                        )
-                        if indexing_config is not None
-                        else False
-                    )
-                except Exception:
-                    wr_only = False
+                _git_backend, wr_only = self._ignore_backend_and_overlay()
                 # Simple overlay prefixes (directory-only) parsed from root .gitignore (best-effort)
                 overlay_prefixes: list[str] = []
                 if wr_only:
@@ -3227,28 +2980,22 @@ class IndexingCoordinator(BaseService):
                         if indexing_config is not None
                         else ["config"]
                     ),
-                    chf=(
-                        getattr(indexing_config, "chignore_file", ".chignore")
-                        if indexing_config is not None
-                        else ".chignore"
-                    ),
-                    cfg=list(effective_excludes),
-                    backend=(
-                        getattr(indexing_config, "gitignore_backend", "python")
-                        if indexing_config is not None
-                        else "python"
-                    ),
+                    cfg=list(git_excludes),
+                    backend=_git_backend,
                     overlay=wr_only,
                 )
+                scan_error_sink: list[int] = []
                 non_repo_files, _ = _walk(
                     directory,
                     directory,
                     patterns,
                     exclude_patterns_local,
                     parent_gitignores,
-                    False,
                     ignore_engine=local_engine,
+                    error_sink=scan_error_sink,
                 )
+                if scan_error_sink and scan_error_sink[0] > 0:
+                    incomplete = True
 
                 # Remove any files that are inside detected repo roots to avoid duplicates
                 pruned_non_repo: list[Path] = []
@@ -3280,21 +3027,20 @@ class IndexingCoordinator(BaseService):
                                         break
                                 if skip:
                                     continue
-                            # Apply workspace overlay engine to non-repo files
-                            try:
-                                if local_engine and local_engine.matches(
-                                    fp, is_dir=False
-                                ):
-                                    continue
-                            except Exception:
-                                pass
+                            # The walk already applied ``local_engine`` (the
+                            # native matcher reached the scanner), so files it
+                            # ignores are not in ``non_repo_files``; a second
+                            # per-file check here would re-run the same matcher.
                             pruned_non_repo.append(fp)
                     except Exception:
                         pruned_non_repo.append(fp)
                 results.extend(pruned_non_repo)
-            except Exception:
-                # Ignore non-repo scan errors; we still return repo files
-                pass
+            except Exception as e:
+                # Ignore non-repo scan errors; we still return repo files. The
+                # non-repo portion is now incomplete, so record it so orphan
+                # cleanup is disabled.
+                logger.debug(f"Non-repo walk failed in git discovery: {e}")
+                incomplete = True
 
         # Dedup and return
         seen = set()
@@ -3314,7 +3060,7 @@ class IndexingCoordinator(BaseService):
                 setattr(self, "_git_pathspecs_capped", True)
         except Exception:
             pass
-        return uniq
+        return DiscoveryResult(uniq, incomplete=incomplete)
 
     # --------------------------- Repo-roots caching ---------------------------
     def _repo_roots_cache_key(
@@ -3376,23 +3122,19 @@ class IndexingCoordinator(BaseService):
         directory: Path,
         patterns: list[str],
         exclude_patterns: list[str],
-        use_inode_ordering: bool = False,
         ignore_engine_obj: _IgnoreMatcher | None = None,
         ignore_engine_args: dict[str, Any] | None = None,
-    ) -> list[Path]:
-        """Optimized directory walker using os.walk() with optional inode ordering.
+    ) -> DiscoveryResult:
+        """Walk ``directory`` for files matching the include patterns.
 
-        PERFORMANCE OPTIMIZATIONS:
-        - Uses os.walk() with scandir (3-50x faster than manual recursion)
-        - Compiled regex patterns (cached, 2-3x faster than fnmatch)
-        - Optional inode ordering (reduces disk seeks on large filesystems)
-        - Early directory pruning (skips excluded subtrees entirely)
+        Enumeration runs through ``chunkhound_native.scan_files_with_errors``
+        (via ``walk_directory_tree``); include/exclude filtering, the ignore engine and
+        the ``HEAVY_DIRS`` skip list are all applied by that one path.
 
         Args:
             directory: Root directory to walk
             patterns: File patterns to include
             exclude_patterns: Patterns to exclude (applied to both files and directories)
-            use_inode_ordering: Sort directories by inode to reduce disk seeks (default: False)
 
         Returns:
             List of file paths that match include patterns and don't match exclude patterns
@@ -3408,286 +3150,18 @@ class IndexingCoordinator(BaseService):
             parent_gitignores[directory] = []
 
         # Use shared directory traversal logic
+        scan_error_sink: list[int] = []
         files, _ = walk_directory_tree(
             directory,
             directory,
             patterns,
             exclude_patterns,
             parent_gitignores,
-            use_inode_ordering,
             ignore_engine=ignore_engine_obj,
+            error_sink=scan_error_sink,
         )
+        # The native scanner tolerates an unreadable subtree; flag it so the
+        # caller disables orphan cleanup for this run.
+        incomplete = bool(scan_error_sink and scan_error_sink[0] > 0)
+        return DiscoveryResult(files, incomplete=incomplete)
 
-        # Fallback: if repo-aware engine is present and no files were found, perform
-        # a conservative scan that filters files by engine and include patterns.
-        if not files and getattr(ignore_engine_obj, "matches", None):
-            try:
-                import os as _os
-                from pathlib import Path as _Path
-
-                from chunkhound.utils.file_patterns import compile_pattern as _cp
-                from chunkhound.utils.file_patterns import should_include_file as _inc
-
-                # Pre-compile include patterns for a minimal filter
-                pat_cache: dict[str, Any] = {}
-                _ = [_cp(p, pat_cache) for p in (patterns or [])]
-
-                collected: list[Path] = []
-                for dp, dn, fn in _os.walk(directory, topdown=True):
-                    cur = _Path(dp)
-                    # Prune dirs by engine
-                    pruned = []
-                    for d in list(dn):
-                        if ignore_engine_obj is not None and ignore_engine_obj.matches(
-                            cur / d, is_dir=True
-                        ):
-                            pruned.append(d)
-                    for d in pruned:
-                        dn.remove(d)
-                    # Files
-                    for name in fn:
-                        fp = cur / name
-                        if ignore_engine_obj is not None and ignore_engine_obj.matches(
-                            fp, is_dir=False
-                        ):
-                            continue
-                        # Include filter
-                        if _inc(fp, directory, patterns or [], pat_cache):
-                            collected.append(fp)
-                files = collected
-            except Exception:
-                pass
-
-        return files
-
-    def _build_cleanup_path_filter(
-        self,
-        include_patterns: list[str] | None,
-        exclude_patterns: list[str] | None,
-        *,
-        root_path: Path | None = None,
-    ) -> RealtimePathFilter:
-        settings = RealtimePathFilterSettings.from_config(
-            self.config,
-            include_patterns=include_patterns,
-        )
-        if settings is None:
-            settings = RealtimePathFilterSettings(
-                include_patterns=(
-                    tuple(include_patterns) if include_patterns is not None else None
-                ),
-                ignore_sources=("config",) if exclude_patterns else (),
-                config_excludes=tuple(exclude_patterns or ()),
-            )
-
-        return RealtimePathFilter(
-            config=None,
-            root_path=root_path or self._base_directory,
-            settings=settings,
-        )
-
-    def _classify_cleanup_candidate(
-        self,
-        db_relative_path: str,
-        current_file_paths: set[str],
-        path_filter: RealtimePathFilter,
-    ) -> str | None:
-        if db_relative_path in current_file_paths:
-            return None
-
-        full_path = self._base_directory / Path(db_relative_path)
-        if not full_path.exists():
-            return "missing_on_disk"
-
-        if path_filter.is_degraded:
-            # The exclusion oracle cannot be trusted; preserving the row is
-            # the only safe choice. The next healthy pass will catch up on
-            # policy-excluded deletes.
-            return "degraded_filter_skipped"
-
-        if not path_filter.should_index(full_path):
-            # should_index() can lazily build the ignore engine and flip
-            # is_degraded on the first call, so re-check before treating
-            # a False as a confirmed exclusion.
-            if path_filter.is_degraded:
-                return "degraded_filter_skipped"  # type: ignore[unreachable]
-            return "excluded_by_current_policy"
-
-        return None
-
-    def _cleanup_orphaned_files(
-        self,
-        directory: Path,
-        current_files: list[Path],
-        include_patterns: list[str] | None,
-        exclude_patterns: list[str] | None = None,
-    ) -> int:
-        """Remove database entries for files that no longer exist in the directory.
-
-        Args:
-            directory: Directory being processed
-            current_files: List of files currently in the directory
-            include_patterns: Active include patterns used during discovery
-            exclude_patterns: Optional list of exclude patterns to check against
-
-        Returns:
-            Number of orphaned files cleaned up
-        """
-        try:
-            # Create set of relative paths for fast lookup
-            base_dir = (
-                self._base_directory
-                if self._base_directory.is_absolute()
-                else self._base_directory.absolute()
-            )
-            directory = directory if directory.is_absolute() else base_dir / directory
-            current_file_paths = {
-                self._get_relative_path(file_path).as_posix()
-                for file_path in current_files
-            }
-
-            # Restrict cleanup to the indexed subtree so sibling rows survive
-            # narrower reindex runs and are left for a later broader scan.
-            relative_directory = self._get_relative_path(directory)
-            if relative_directory == Path("."):
-                query = """
-                    SELECT id, path
-                    FROM files
-                """
-                query_params: list[str] = []
-            else:
-                directory_prefix = relative_directory.as_posix()
-                escaped_prefix = escape_like_pattern(directory_prefix)
-                query = """
-                    SELECT id, path
-                    FROM files
-                    WHERE path = ? OR path LIKE ? ESCAPE '\\'
-                """
-                query_params = [directory_prefix, escaped_prefix + "/%"]
-            db_files = self._db.execute_query(query, query_params)
-
-            # Find DB entries that are now missing on disk or excluded by the
-            # same effective scope rules used by discovery/realtime admission.
-            orphaned_files: list[tuple[str, str]] = []
-            cleanup_reason_counts = {
-                "missing_on_disk": 0,
-                "excluded_by_current_policy": 0,
-                "degraded_filter_skipped": 0,
-            }
-            cleanup_filter = self._build_cleanup_path_filter(
-                include_patterns,
-                exclude_patterns,
-                root_path=directory,
-            )
-
-            for db_file in db_files:
-                file_path = db_file["path"]
-                cleanup_reason = self._classify_cleanup_candidate(
-                    file_path,
-                    current_file_paths,
-                    cleanup_filter,
-                )
-                if cleanup_reason is None:
-                    continue
-
-                if cleanup_reason == "degraded_filter_skipped":
-                    # Surface the preserved volume in the summary log but do
-                    # not enqueue the row for delete.
-                    cleanup_reason_counts["degraded_filter_skipped"] += 1
-                    continue
-
-                orphaned_files.append((file_path, cleanup_reason))
-                cleanup_reason_counts[cleanup_reason] += 1
-
-            # Remove orphaned files with progress tracking
-            orphaned_count = 0
-            if orphaned_files:
-                cleanup_task: TaskID | None = None
-                if self.progress:
-                    cleanup_task = self.progress.add_task(
-                        "  └─ Cleaning orphaned files",
-                        total=len(orphaned_files),
-                        speed="",
-                        info="",
-                    )
-
-                cleanup_reason_order = (
-                    "missing_on_disk",
-                    "excluded_by_current_policy",
-                )
-                for cleanup_reason in cleanup_reason_order:
-                    reason_paths = [
-                        file_path
-                        for file_path, file_reason in orphaned_files
-                        if file_reason == cleanup_reason
-                    ]
-                    for batch_start in range(
-                        0, len(reason_paths), self._ORPHAN_CLEANUP_BATCH_SIZE
-                    ):
-                        batch_paths = reason_paths[
-                            batch_start : batch_start + self._ORPHAN_CLEANUP_BATCH_SIZE
-                        ]
-                        if not batch_paths:
-                            continue
-
-                        try:
-                            deleted_count = self._db.delete_files_batch(batch_paths)
-                        except Exception as e:
-                            raise RuntimeError(
-                                "orphan/excluded cleanup delete failed "
-                                f"for {batch_paths[0]} "
-                                f"(reason={cleanup_reason}, "
-                                f"batch_count={len(batch_paths)}): {e}"
-                            ) from e
-
-                        if deleted_count != len(batch_paths):
-                            raise RuntimeError(
-                                "orphan/excluded cleanup delete returned false "
-                                f"for {batch_paths[0]} "
-                                f"(reason={cleanup_reason}, "
-                                f"deleted_count={deleted_count}, "
-                                f"batch_count={len(batch_paths)})"
-                            )
-
-                        orphaned_count += len(batch_paths)
-                        for file_path in batch_paths:
-                            self._cleanup_file_lock(Path(file_path))
-
-                        if cleanup_task is not None and self.progress:
-                            self.progress.advance(cleanup_task, len(batch_paths))
-
-                # Complete the cleanup progress bar
-                if cleanup_task is not None and self.progress:
-                    task = self.progress.tasks[cleanup_task]
-                    if task.total:
-                        self.progress.update(cleanup_task, completed=task.total)
-
-                logger.info(
-                    "Cleaned up "
-                    f"{orphaned_count} orphaned files from database "
-                    "("
-                    f"missing_on_disk={cleanup_reason_counts['missing_on_disk']}, "
-                    "excluded_by_current_policy="
-                    f"{cleanup_reason_counts['excluded_by_current_policy']}, "
-                    "degraded_filter_skipped="
-                    f"{cleanup_reason_counts['degraded_filter_skipped']}"
-                    ")"
-                )
-            elif cleanup_reason_counts["degraded_filter_skipped"] > 0:
-                logger.warning(
-                    "Cleanup preserved "
-                    f"{cleanup_reason_counts['degraded_filter_skipped']} rows "
-                    "because the realtime path filter is degraded "
-                    "(missing_on_disk=0, excluded_by_current_policy=0, "
-                    "degraded_filter_skipped="
-                    f"{cleanup_reason_counts['degraded_filter_skipped']})"
-                )
-
-            return orphaned_count
-
-        except Exception as e:
-            message = str(e)
-            if not message.startswith("Storage reconciliation cleanup failed:"):
-                message = f"Storage reconciliation cleanup failed: {message}"
-            logger.error(message)
-            raise RuntimeError(message) from e

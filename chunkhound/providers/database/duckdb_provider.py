@@ -40,6 +40,7 @@ from chunkhound.providers.database.duckdb.embedding_repository import (
     DuckDBEmbeddingRepository,
 )
 from chunkhound.providers.database.duckdb.file_repository import DuckDBFileRepository
+from chunkhound.utils.duckdb_paths import duckdb_compaction_paths
 from chunkhound.utils.logging_guard import log_if_not_mcp
 from chunkhound.utils.mtime import clamp_mtime
 from chunkhound.providers.database.like_utils import escape_like_pattern
@@ -355,12 +356,6 @@ class DuckDBProvider(SerialDatabaseProvider):
         return self._connection_manager.db_path
 
     @property
-    def supports_rust_pipeline(self) -> bool:
-        """The Rust pipeline (chunkhound_native.IndexingPipeline) implements
-        a DuckDB backend."""
-        return True
-
-    @property
     def supports_embedding_sql_queries(self) -> bool:
         """DuckDB supports targeted joins over chunks, files, and embeddings."""
         return True
@@ -465,8 +460,8 @@ class DuckDBProvider(SerialDatabaseProvider):
 
         if _write_indexed_root_sidecar(sidecar, current_root):
             logger.warning(
-                "DuckDB indexed-root sidecar was missing for %s; treated as legacy "
-                "DB migration and claimed current root %s. Future opens under a "
+                "DuckDB indexed-root sidecar was missing for {}; treated as legacy "
+                "DB migration and claimed current root {}. Future opens under a "
                 "different root will fail.",
                 self._connection_manager.db_path,
                 current_root,
@@ -1510,8 +1505,9 @@ class DuckDBProvider(SerialDatabaseProvider):
         self._executor.set_compaction_in_progress(True)
         _t0 = time.monotonic()
         db_path = Path(cast(str, self._connection_manager.db_path))
-        backup_path = db_path.with_suffix(db_path.suffix + ".compact_backup")
-        compacted_path = db_path.with_suffix(db_path.suffix + ".compact_new")
+        compaction_paths = duckdb_compaction_paths(db_path)
+        backup_path = compaction_paths.compact_backup
+        compacted_path = compaction_paths.compact_new
 
         original_indexes: list[dict[str, Any]] | None = None
         prepared = False
@@ -2217,17 +2213,9 @@ class DuckDBProvider(SerialDatabaseProvider):
             "get_existing_vector_indexes", table_name
         )
 
-    def drop_all_hnsw_indexes(self) -> None:
-        """Save and drop live HNSW indexes before bulk indexing."""
-        self._execute_in_db_thread_sync("drop_all_hnsw_indexes")
-
     def ensure_all_hnsw_indexes(self) -> None:
         """Restore pending HNSW descriptors and index populated, unindexed tables."""
         self._execute_in_db_thread_sync("ensure_all_hnsw_indexes")
-
-    async def drop_all_hnsw_indexes_async(self) -> None:
-        """Drop indexes on the serial DB executor without the sync timeout."""
-        await self._execute_in_db_thread("drop_all_hnsw_indexes")
 
     async def ensure_all_hnsw_indexes_async(self) -> None:
         """Rebuild indexes on the serial DB executor without the sync timeout."""
@@ -2267,18 +2255,6 @@ class DuckDBProvider(SerialDatabaseProvider):
     def _executor_hnsw_index_exists(self, conn: Any, table_name: str) -> bool:
         """Check for any live HNSW index without reading a metric."""
         return bool(hnsw_index_names(conn, table_name))
-
-    def _executor_drop_all_hnsw_indexes(self, conn: Any, state: dict[str, Any]) -> None:
-        """Journal exact descriptors and drop indexes in the same transaction."""
-        if state.get("transaction_active", False):
-            raise DuckDBTransactionConflictError(
-                "Cannot drop HNSW indexes in a transaction"
-            )
-        indexes = self._executor_get_existing_vector_indexes(conn, state)
-        dropped = self._executor_drop_hnsw_indexes_durably(conn, state, indexes)
-        if dropped:
-            conn.execute("CHECKPOINT")
-            logger.info(f"Dropped {len(dropped)} HNSW index(es) before bulk indexing")
 
     def _executor_drop_hnsw_indexes_durably(
         self, conn: Any, state: dict[str, Any], indexes: list[dict[str, Any]]
@@ -4587,22 +4563,60 @@ class DuckDBProvider(SerialDatabaseProvider):
                 )
                 return []
 
-            # Use the embedding to find similar chunks
-            similarity_metric = "cosine"  # Default for semantic search
-            threshold_condition = (
-                f"AND distance <= {threshold}" if threshold is not None else ""
-            )
-
-            # Optional path scoping condition
-            path_condition = ""
+            # Scope before scoring. Take eligible ids only from chunks embedded
+            # with the same provider and model, and apply the threshold after LIMIT
+            # to keep vectors out of join hash tables. Unscoped, starting with
+            # eligible ids would hash vectors.
+            # Sort ids and distances, never a bare embeddings scan (no VSS HNSW
+            # rewrite). Chunk ids break score ties for repeatable results.
+            distance = _guarded_cosine_sql("distance", dims)
             params: list[Any] = [target_embedding, provider, model, chunk_id]
             if normalized_path is not None:
-                path_condition = "AND CONCAT('/', f.path) LIKE ? ESCAPE '\\'"
-                params.append(self._build_path_like_pattern(normalized_path))
+                params[:0] = [
+                    self._build_path_like_pattern(normalized_path),
+                    provider,
+                    model,
+                ]
+                ranked = f"""
+                eligible AS (
+                    SELECT scoped.chunk_id
+                    FROM {table_name} scoped
+                    JOIN chunks c ON scoped.chunk_id = c.id
+                    JOIN files f ON c.file_id = f.id
+                    WHERE CONCAT('/', f.path) LIKE ? ESCAPE '\\'
+                    AND scoped.provider = ? AND scoped.model = ?
+                ),
+                candidates AS MATERIALIZED (
+                    SELECT e.chunk_id, {distance} AS distance
+                    FROM {table_name} e
+                    SEMI JOIN eligible ON e.chunk_id = eligible.chunk_id
+                    WHERE e.provider = ? AND e.model = ? AND e.chunk_id != ?
+                )"""
+            else:
+                ranked = f"""
+                scored AS (
+                    SELECT e.chunk_id, {distance} AS distance
+                    FROM {table_name} e
+                    WHERE e.provider = ? AND e.model = ? AND e.chunk_id != ?
+                ),
+                candidates AS MATERIALIZED (
+                    SELECT scored.chunk_id, scored.distance
+                    FROM scored
+                    JOIN chunks c ON scored.chunk_id = c.id
+                    JOIN files f ON c.file_id = f.id
+                )"""
 
-            # Query for similar chunks (exclude the original chunk)
-            # Cast the target embedding to match the table's embedding type
+            threshold_condition = (
+                f"WHERE page.distance <= {threshold}" if threshold is not None else ""
+            )
             query = f"""
+                WITH {ranked},
+                page AS MATERIALIZED (
+                    SELECT chunk_id, distance
+                    FROM candidates
+                    ORDER BY distance ASC NULLS LAST, chunk_id ASC
+                    LIMIT ?
+                )
                 SELECT
                     c.id as chunk_id,
                     c.symbol as name,
@@ -4613,17 +4627,12 @@ class DuckDBProvider(SerialDatabaseProvider):
                     f.path as file_path,
                     f.language,
                     c.metadata,
-                    {_guarded_cosine_sql("distance", dims)} as distance
-                FROM {table_name} e
-                JOIN chunks c ON e.chunk_id = c.id
+                    page.distance
+                FROM page
+                JOIN chunks c ON page.chunk_id = c.id
                 JOIN files f ON c.file_id = f.id
-                WHERE e.provider = ?
-                AND e.model = ?
-                AND c.id != ?
-                {path_condition}
                 {threshold_condition}
-                ORDER BY distance ASC NULLS LAST
-                LIMIT ?
+                ORDER BY page.distance ASC NULLS LAST, page.chunk_id ASC
             """
 
             params.append(limit)

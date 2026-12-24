@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from chunkhound.autodoc.architecture.coverage import CoverageIndex
@@ -316,7 +316,7 @@ def _load_site_from_existing(output_dir: Path) -> DocsiteSite | None:
         tagline = payload.get("tagline")
         scope_label = payload.get("scopeLabel")
         generated_at = (
-            payload.get("generatedAt") or datetime.now(timezone.utc).isoformat()
+            payload.get("generatedAt") or datetime.now(UTC).isoformat()
         )
         source_dir = payload.get("sourceDir") or str(output_dir)
         topic_count = payload.get("topicCount") or 0

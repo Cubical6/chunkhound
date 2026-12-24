@@ -229,7 +229,7 @@ jobs:
           set -euo pipefail
           workspace="$GITHUB_WORKSPACE"
           work="$(mktemp -d "$RUNNER_TEMP/fork-verify.XXXXXX")"
-          uv venv --python 3.12 "$work/venv"
+          uv venv --python 3.14 "$work/venv"
           cd "$work"
           python="$work/venv/bin/python"
           if [[ "$RUNNER_OS" == Linux ]]; then
@@ -248,7 +248,7 @@ jobs:
           import chunkhound_native
 
           assert version('chunkhound') == os.environ['VERSION']
-          assert hasattr(chunkhound_native, 'recover_compaction_swap')
+          assert hasattr(chunkhound_native, 'IgnoreMatcher')
           PY
           # This script uses only stdlib and the installed native extension.
           "$python" "$workspace/scripts/smoke_test_native_wheel.py"
