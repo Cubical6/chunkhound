@@ -48,6 +48,7 @@ wrote it.
 
 ## Fixed
 
+- **Fast start with a pending index rebuild** — ChunkHound starts without waiting for the DuckDB vector index to rebuild after an interrupted scan. Search remains available, and the next scan finishes the rebuild (#164).
 - **Timed-out database queries no longer delay later work** — A queued synchronous read that times out will not run. For writes, the timeout distinguishes work that never started and will not run from work that may still complete. Running calls, connection changes, transaction cleanup, and queued embedding upserts can finish after the caller times out (#170).
 - **Directory globs match the files they name** — An include such as `src/**/*.php` now also selects files directly in `src/`, and an exclude with several folders, such as `**/public/bundles/**`, now works. Excludes still look only at folders inside the project.
 - **PHP statement names and includes** — File-level PHP statements are named after their call or assignment, such as `Route::get("/users")`, instead of a line number. `require` and `include` statements are imports, and research follows their paths, also with `__DIR__` and from the project root. A bare `<?= $title ?>` in a template is no longer a chunk. Re-index to refresh stored chunks.
