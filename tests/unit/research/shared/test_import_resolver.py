@@ -56,7 +56,7 @@ class FakeProvider:
         return {"id": lookup_path}
 
     def get_chunks_by_file_id(self, file_id: str, as_model: bool = False):
-        return [{"file_path": file_id, "content": self._indexed[file_id]}]
+        return [{"file_id": file_id, "code": self._indexed[file_id]}]
 
 
 class FakeDatabaseServices:

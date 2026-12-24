@@ -49,6 +49,7 @@ from tree_sitter import Node as TSNode
 
 from chunkhound.core.types.common import Language
 from chunkhound.parsers.mappings.base import MAX_CONSTANT_VALUE_LENGTH, BaseMapping
+from chunkhound.parsers.mappings.php_psr4 import resolve_class_use
 from chunkhound.parsers.universal_engine import TOP_LEVEL_STATEMENT, UniversalConcept
 
 
@@ -860,7 +861,7 @@ class PHPMapping(BaseMapping):
     ) -> list[Path]:
         """Resolve import path for PHP.
 
-        Attempts to resolve relative require/include statements.
+        Resolve local PSR-4 class imports and relative require/include statements.
 
         Args:
             import_text: The import statement text
@@ -870,6 +871,9 @@ class PHPMapping(BaseMapping):
         Returns:
             Path to the imported file (empty list if not found)
         """
+        if import_text.lstrip()[:3].lower() == "use":
+            return resolve_class_use(import_text, base_dir, source_file)
+
         match = re.search(
             r'(?:require|include)(?:_once)?\s*\(\s*[\'"](.+?)[\'"]\s*\)', import_text
         )

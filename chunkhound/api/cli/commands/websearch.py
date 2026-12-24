@@ -7,12 +7,9 @@ import sys
 import urllib.error
 
 from chunkhound.core.config.config import Config
-from chunkhound.utils.websearch_core import (
-    WebSearchError,
-    WebSearchQueryError,
-    websearch_provider,
-    websearch_timeout,
-)
+from chunkhound.utils.websearch_backends import AllEnginesError
+from chunkhound.utils.websearch_brave import WebSearchError
+from chunkhound.utils.websearch_core import websearch_timeout
 from chunkhound.utils.websearch_pipeline import (
     EmptyWebSearchError,
     NoPagesFetchedError,
@@ -26,7 +23,7 @@ from ..utils.tree_progress import TreeProgressDisplay
 
 
 async def websearch_command(args: argparse.Namespace, config: Config) -> None:
-    """Search the web and research the results for the given query."""
+    """Fetch search-engine results for the given query."""
     # Empty-string → None coercion at the surface boundary, so every
     # downstream consumer sees the two-valued "real string or None" contract.
     previous_query = args.previous_query or None
@@ -41,12 +38,9 @@ async def websearch_command(args: argparse.Namespace, config: Config) -> None:
     def _warning_to_stderr(message: str) -> None:
         print(f"[WARN] {message}", file=sys.stderr)
 
-    def _on_query_failure(q: str, e: WebSearchQueryError) -> None:
-        detail = e.reason if isinstance(e, urllib.error.URLError) else e
-        _warning_to_stderr(
-            f"{websearch_provider()} query failed ({q!r}): {detail}; "
-            "continuing with remaining queries"
-        )
+    def _on_query_failure(q: str, error: urllib.error.URLError | RuntimeError) -> None:
+        detail = error.reason if isinstance(error, urllib.error.URLError) else error
+        _warning_to_stderr(f"Search query failed ({q!r}): {detail}")
 
     def _progress_to_stderr(message: str) -> None:
         print(f"[PROGRESS] {message}", file=sys.stderr)
@@ -68,13 +62,13 @@ async def websearch_command(args: argparse.Namespace, config: Config) -> None:
                 failure_callback=_on_query_failure,
                 timeout_s=timeout_s,
             )
-    except WebSearchError as e:
-        formatter.error(str(e))
-        sys.exit(1)
     except EmptyWebSearchError as e:
         formatter.error(str(e))
         # 10 = empty results (distinct from 1=fetch/research error, 124=timeout).
         sys.exit(10)
+    except WebSearchError as e:
+        formatter.error(str(e))
+        sys.exit(1)
     except urllib.error.URLError as e:
         formatter.error(f"Web search failed: {e.reason}")
         sys.exit(1)
@@ -82,6 +76,11 @@ async def websearch_command(args: argparse.Namespace, config: Config) -> None:
         formatter.error(str(e))
         sys.exit(124)
     except NoPagesFetchedError as e:
+        formatter.error(str(e))
+        sys.exit(1)
+    except AllEnginesError as e:
+        for warning in getattr(e, "websearch_warnings", []):
+            _warning_to_stderr(warning)
         formatter.error(str(e))
         sys.exit(1)
     except Exception as exc:

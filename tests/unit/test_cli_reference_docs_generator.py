@@ -253,6 +253,7 @@ def test_top_level_options_are_separate_from_shared_command_options(parser):
 def test_default_values_are_stated_in_help_for_the_documented_flags(parser):
     # argparse keeps the default on the action; the reference must show it too.
     page = gen.render_page(TEMPLATE, parser)
+    assert "(default: 500)" in page
     assert "(default: 4096)" in page
     assert "(default: 32 64 128 256 512)" in page
     assert "(default: text)" in page
@@ -268,6 +269,14 @@ def test_websearch_and_fetchurl_notes_link_to_their_setup_sections(parser):
     page = gen.render_page(TEMPLATE, parser)
     assert "(/docs/configuration/#web-search)" in page
     assert "(/docs/configuration/#fetch-url)" in page
+
+
+def test_autodoc_reference_shows_supported_examples(parser):
+    page = gen.render_page(TEMPLATE, parser)
+    autodoc = page.split("## `chunkhound autodoc`", 1)[1].split("\n## ", 1)[0]
+    assert "chunkhound autodoc map-output/ --out-dir docs-site/" in autodoc
+    assert "chunkhound autodoc --assets-only --out-dir docs-site/" in autodoc
+    assert "chunkhound autodoc --out-dir site/" not in autodoc
 
 
 def test_autodoc_does_not_claim_scripts_can_run_map_automatically(parser):
@@ -331,6 +340,7 @@ def test_placeholders_are_the_names_a_reader_types(parser):
     page = gen.render_page(TEMPLATE, parser)
     # Numeric values read N; other values use the flag's own words.
     assert "`--last-n N`" in page
+    assert "`--output-file OUTPUT_FILE`" in page
     assert "`--out-dir OUT_DIR`" in page
     # The internal dest name must not leak into the placeholder.
     assert "LAST_N_COMMITS" not in page
