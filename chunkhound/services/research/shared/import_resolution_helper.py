@@ -14,6 +14,8 @@ from typing import Any, cast
 from loguru import logger
 
 from chunkhound.core.utils.path_utils import get_relative_path_safe
+from chunkhound.services.research.shared.chunk_context_builder import get_chunk_text
+from chunkhound.utils.path_filter import normalize_path_filter, path_matches_filter
 
 
 async def resolve_and_fetch_imports(
@@ -40,11 +42,15 @@ async def resolve_and_fetch_imports(
         import_resolver: Import resolver service for resolving imports
         db_services: Database services for file/chunk access
         config: Research config (needs import_resolution_max_files attribute)
-        path_filter: Optional path filter for scope limiting (e.g., "src/")
+        path_filter: Optional path filter for scope limiting (e.g., "src/").
+            Follows the same matching rule as search.
         default_score: Default rerank score for import chunks (0.2-0.3)
 
     Returns:
         List of chunks from import source files, with rerank_score added
+
+    Raises:
+        ValueError: If the path filter contains a forbidden pattern.
 
     Example:
         >>> import_chunks = await resolve_and_fetch_imports(
@@ -56,6 +62,7 @@ async def resolve_and_fetch_imports(
         ...     default_score=0.3,
         ... )
     """
+    normalized_filter = normalize_path_filter(path_filter)
     if not import_resolver:
         return []
 
@@ -70,8 +77,12 @@ async def resolve_and_fetch_imports(
             file_paths.add(fp)
 
     # Resolve imports for each file
-    import_files: set[Path] = set()
+    max_files = config.import_resolution_max_files
+    import_files: set[str] = set()
     for file_path in file_paths:
+        if len(import_files) >= max_files:
+            break
+
         try:
             # Read file content
             if Path(file_path).is_absolute():
@@ -90,27 +101,23 @@ async def resolve_and_fetch_imports(
                 file_path, content_text, base_dir
             )
 
-            # Add resolved files (limit to max)
-            for resolved_path in resolved[: config.import_resolution_max_files]:
-                # Apply path filter if set
-                if path_filter:
-                    try:
-                        relative_str = get_relative_path_safe(
-                            resolved_path, base_dir
-                        ).as_posix()
-                    except ValueError as e:
-                        logger.warning(f"Skipping import {resolved_path}: {e}")
-                        continue
-                    if not relative_str.startswith(path_filter):
-                        continue
-                import_files.add(resolved_path)
+            for resolved_path in resolved:
+                try:
+                    relative_path = get_relative_path_safe(
+                        resolved_path, base_dir
+                    ).as_posix()
+                except ValueError as e:
+                    logger.warning(f"Skipping import {resolved_path}: {e}")
+                    continue
 
-                # Stop if we hit the limit
-                if len(import_files) >= config.import_resolution_max_files:
+                if normalized_filter and not path_matches_filter(
+                    relative_path, normalized_filter
+                ):
+                    continue
+
+                import_files.add(relative_path)
+                if len(import_files) >= max_files:
                     break
-
-            if len(import_files) >= config.import_resolution_max_files:
-                break
 
         except Exception as e:
             logger.warning(f"Import resolution failed for {file_path}: {e}")
@@ -118,11 +125,8 @@ async def resolve_and_fetch_imports(
 
     # Fetch chunks from import source files
     import_chunks: list[dict] = []
-    for import_file in list(import_files)[: config.import_resolution_max_files]:
+    for relative_path in import_files:
         try:
-            # Convert to relative path
-            relative_path = get_relative_path_safe(import_file, base_dir).as_posix()
-
             # Get file record
             file_record_result = db_services.provider.get_file_by_path(
                 relative_path, as_model=False
@@ -143,11 +147,14 @@ async def resolve_and_fetch_imports(
                 # Provider rows contain file_id but may omit the source path.
                 chunk = dict(cast(dict, chunk_result))
                 chunk["file_path"] = relative_path
+                chunk["content"] = get_chunk_text(chunk)
                 chunk["rerank_score"] = default_score
                 import_chunks.append(chunk)
 
         except Exception as e:
-            logger.warning(f"Failed to fetch chunks for import {import_file}: {e}")
+            logger.warning(
+                f"Failed to fetch chunks for import {base_dir / relative_path}: {e}"
+            )
             continue
 
     logger.debug(
