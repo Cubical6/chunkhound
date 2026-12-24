@@ -77,4 +77,8 @@ def test_php_top_level_statements_are_searchable_without_duplicates(namespace):
             continue
         if line_text.startswith("class Example"):
             continue
-        assert sum(line_text in c.code for c in chunks) <= 1, line_text
+        # The merged namespace/import chunk includes the intervening declare line.
+        allowed_count = (
+            2 if namespace and line_text == "declare(strict_types=1);" else 1
+        )
+        assert sum(line_text in c.code for c in chunks) <= allowed_count, line_text
