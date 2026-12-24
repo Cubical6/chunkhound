@@ -23,8 +23,47 @@ def _now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def run(evidence: Path, results: Path, pytest_arguments: list[str]) -> int:
-    """Run pytest for one attempt, recording evidence; return pytest's status."""
+def _latest_attempt(evidence: Path) -> Path | None:
+    """Locate the recorded attempt, if one exists."""
+    marker = evidence / "latest-attempt"
+    if not marker.is_file():
+        return None
+    return evidence / marker.read_text(encoding="utf-8").strip()
+
+
+def _has_junit(junit: Path) -> bool:
+    """Check that there is a nonempty test report."""
+    return junit.is_file() and junit.stat().st_size > 0
+
+
+def _completed_status(directory: Path) -> str | None:
+    """Read the exit status only when the attempt finished."""
+    exit_file = directory / "exit"
+    if not (exit_file.is_file() and (directory / "finished").is_file()):
+        return None
+    return exit_file.read_text(encoding="utf-8").strip()
+
+
+def run(
+    evidence: Path,
+    results: Path,
+    pytest_arguments: list[str],
+    *,
+    keep_completed_failure: bool = False,
+) -> int:
+    """Record an attempt and return its status, optionally reusing a failure."""
+    if keep_completed_failure:
+        latest = _latest_attempt(evidence)
+        if (
+            latest is not None
+            and _completed_status(latest) == "1"
+            and _has_junit(latest / "test-results.xml")
+        ):
+            sys.stdout.write(
+                f"Skipping pytest retry: {latest.name} failed with junit results.\n"
+            )
+            return 1
+
     evidence.mkdir(parents=True, exist_ok=True)
     attempt = 1
     while (evidence / f"attempt-{attempt}").exists():
@@ -62,29 +101,26 @@ def run(evidence: Path, results: Path, pytest_arguments: list[str]) -> int:
             sys.stdout.buffer.flush()
             log.write(line)
         status = process.wait()
-    (directory / "exit").write_text(f"{status}\n", encoding="utf-8")
-    (directory / "finished").write_text(_now() + "\n", encoding="utf-8")
     if junit.is_file():
         shutil.copyfile(junit, results)
+    (directory / "exit").write_text(f"{status}\n", encoding="utf-8")
+    (directory / "finished").write_text(_now() + "\n", encoding="utf-8")
     return status
 
 
 def require(evidence: Path) -> int:
     """Return 0 only if the latest attempt finished with a usable status."""
-    marker = evidence / "latest-attempt"
-    if not marker.is_file():
+    directory = _latest_attempt(evidence)
+    if directory is None:
         sys.stderr.write(f"No test attempt was recorded in {evidence}\n")
         return 1
-    directory = evidence / marker.read_text(encoding="utf-8").strip()
-    exit_file = directory / "exit"
-    junit = directory / "test-results.xml"
-    if not (exit_file.is_file() and (directory / "finished").is_file()):
+    status = _completed_status(directory)
+    if status is None:
         sys.stderr.write(f"{directory} did not finish\n")
         return 1
-    if not junit.is_file() or junit.stat().st_size == 0:
+    if not _has_junit(directory / "test-results.xml"):
         sys.stderr.write(f"{directory} produced no junit results\n")
         return 1
-    status = exit_file.read_text(encoding="utf-8").strip()
     if status not in COMPLETED_EXIT_STATUSES:
         sys.stderr.write(f"{directory} exited with status {status}\n")
         return 1
@@ -98,6 +134,11 @@ def main() -> int:
     run_parser = commands.add_parser("run")
     run_parser.add_argument("--evidence", required=True, type=Path)
     run_parser.add_argument("--results", required=True, type=Path)
+    run_parser.add_argument(
+        "--keep-completed-failure",
+        action="store_true",
+        help="reuse an already completed pytest failure with a nonempty junit report",
+    )
     run_parser.add_argument("pytest_arguments", nargs=argparse.REMAINDER)
     require_parser = commands.add_parser("require")
     require_parser.add_argument("--evidence", required=True, type=Path)
@@ -107,7 +148,12 @@ def main() -> int:
     arguments = args.pytest_arguments
     if arguments and arguments[0] == "--":
         arguments = arguments[1:]
-    return run(args.evidence, args.results, arguments)
+    return run(
+        args.evidence,
+        args.results,
+        arguments,
+        keep_completed_failure=args.keep_completed_failure,
+    )
 
 
 if __name__ == "__main__":
