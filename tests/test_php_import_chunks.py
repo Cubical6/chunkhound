@@ -48,7 +48,7 @@ namespace App\X {
 }
 """,
             [(2, 2), (3, 4)],
-            [r"namespace App\X", "use App\\A;\nuse App\\B;"],
+            [r"namespace App\X", "use App\\A;\n    use App\\B;"],
             [("namespace", r"App\X"), ("use", None)],
             ["return new A();", "return new B();"],
             id="braced-namespace",
