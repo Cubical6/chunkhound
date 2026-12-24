@@ -48,6 +48,7 @@ wrote it.
 
 ## Fixed
 
+- **Polling keeps existing files searchable** — Files missed by a truncated scan or a temporary access error stay indexed. Deleted and newly excluded files are still removed (#180).
 - **Imported code in research answers** — Both synthesis modes receive imported source code, not just its line markers (#182).
 - **Search path filters for research imports** — Research uses the same path matching as search, and imports outside the filter no longer count toward the file limit (#192).
 - **Fast start with a pending index rebuild** — ChunkHound starts without waiting for the DuckDB vector index to rebuild after an interrupted scan. Search remains available, and the next scan finishes the rebuild (#164).
