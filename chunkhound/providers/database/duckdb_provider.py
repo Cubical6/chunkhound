@@ -515,10 +515,10 @@ class DuckDBProvider(SerialDatabaseProvider):
             # Migrate legacy embeddings table if needed
             self._executor_migrate_legacy_embeddings_table(conn, state)
 
-            # Explicit open is a recovery boundary. In-run compaction replaces
+            # Leave pending rebuilds to the next scan. In-run compaction replaces
             # handles directly; the Rust handoff does not use Python bookends.
             if has_hnsw_rebuild_journal(conn):
-                self._rebuild_hnsw_indexes(conn, state)
+                logger.info("HNSW index rebuild pending; the next scan will finish it")
 
             logger.info("Database initialization complete in executor thread")
 
@@ -977,7 +977,8 @@ class DuckDBProvider(SerialDatabaseProvider):
         *, create_hnsw: bool = True,
     ) -> None:
         """Restore the canonical non-table DDL for one embedding table."""
-        if create_hnsw:
+        # Schema repair and legacy migration can also reach this during open.
+        if create_hnsw and not has_hnsw_rebuild_journal(conn):
             hnsw_index_name = _embedding_hnsw_index_name(dims)
             try:
                 conn.execute(f"""
@@ -1399,7 +1400,7 @@ class DuckDBProvider(SerialDatabaseProvider):
             staged_conn.execute("SET hnsw_enable_experimental_persistence = true")
             self._executor_create_indexes(staged_conn, state)
             if original_indexes or has_hnsw_rebuild_journal(staged_conn):
-                # Leave bulk-dropped indexes pending for the bookend or next connect.
+                # Leave bulk-dropped indexes pending for the bookend or next scan.
                 staged = self._executor_stage_hnsw_descriptors(
                     staged_conn, original_indexes, preserve_unrelated=True
                 )
