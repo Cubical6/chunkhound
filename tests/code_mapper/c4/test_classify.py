@@ -3,6 +3,7 @@
 import asyncio
 import json
 import random
+import re
 from typing import Any
 
 import pytest
@@ -16,7 +17,7 @@ from tests.code_mapper.c4.conftest import ScriptedLLM
 from tests.code_mapper.c4.test_lockfile import sample_lock
 
 
-def answer(**values: str) -> dict[str, Any]:
+def answer(**values: str | float | bool | None) -> dict[str, Any]:
     return {
         "classifications": [
             {"key": key, "value": value} for key, value in values.items()
@@ -157,6 +158,52 @@ async def test_three_bundled_shuffled_rounds(c4_llm_manager, scripted) -> None:
             RuntimeError("Invalid JSON in structured output: malformed reply"),
             "rejected (invalid answer schema)",
         ),
+        (
+            RuntimeError(
+                "LLM structured completion returned empty response from pi-cli"
+            ),
+            "transient error",
+        ),
+        (
+            RuntimeError(
+                "LLM structured completion returned empty response "
+                "(finish_reason=stop, provider=openai, model=m). "
+                "This may indicate a content filter, API error, or model refusal."
+            ),
+            "transient error",
+        ),
+        (
+            RuntimeError(
+                "LLM structured output returned empty response (status=completed)"
+            ),
+            "transient error",
+        ),
+        (
+            RuntimeError("Gemini structured completion returned empty response"),
+            "transient error",
+        ),
+        (
+            RuntimeError(
+                "Model did not return text content for structured output. "
+                "Stop reason: end_turn"
+            ),
+            "transient error",
+        ),
+        (
+            RuntimeError(
+                "OpenCode CLI returned no text content. "
+                "The model may have produced no output or only tool calls."
+            ),
+            "transient error",
+        ),
+        (
+            RuntimeError("OpenCode CLI returned empty output (model=p/m)"),
+            "transient error",
+        ),
+        (
+            RuntimeError("pi-cli: no assistant message in output"),
+            "transient error",
+        ),
     ],
 )
 async def test_failed_round_uses_remaining_votes(
@@ -231,13 +278,20 @@ async def test_delayed_retry_repeats_bundled_vote_operation(
         (answer(requests="yes"), "no valid candidate votes"),
         (answer(requests="invented"), "no valid candidate votes"),
         ({"unexpected": []}, "invalid answer schema"),
+        (answer(requests=None), "no valid candidate votes"),
+        (answer(requests=42), "no valid candidate votes"),
         (
-            {"classifications": [{"key": "requests", "value": None}]},
+            {"classifications": [{"key": "requests", "value": ["library"]}]},
             "invalid answer schema",
         ),
         (
-            {"classifications": [{"key": "requests", "value": 42}]},
-            "invalid answer schema",
+            {
+                "classifications": [
+                    {"key": "requests", "value": "library"},
+                    {"key": "requests", "value": True},
+                ]
+            },
+            "no valid candidate votes",
         ),
     ],
 )
@@ -261,7 +315,7 @@ async def test_invalid_rounds_retry_then_fall_back(
     assert line.count(f"rejected ({reason})") == 6
 
 
-@pytest.mark.parametrize("bad_value", ["saas", "", "yes"])
+@pytest.mark.parametrize("bad_value", ["saas", "", "yes", True, 42, 1.5, None])
 async def test_invalid_vote_retries_only_its_key(
     c4_llm_manager, scripted, bad_value
 ) -> None:
@@ -385,6 +439,12 @@ async def test_partial_votes_and_combined_missing_retry(c4_llm_manager, scripted
             RuntimeError("Invalid JSON in structured output: malformed reply"),
             "rejected (invalid answer schema)",
         ),
+        (
+            RuntimeError(
+                "LLM structured completion returned empty response from pi-cli"
+            ),
+            "transient error",
+        ),
     ],
 )
 async def test_all_failed_rounds_fallback_per_item(
@@ -412,12 +472,38 @@ async def test_all_failed_rounds_fallback_per_item(
 
 
 @pytest.mark.parametrize("delayed", [False, True])
+@pytest.mark.parametrize(
+    "error",
+    [
+        ValueError("bad config"),
+        RuntimeError("pi-cli: 401 Unauthorized"),
+        RuntimeError("pi-cli: insufficient quota"),
+        RuntimeError(
+            "OpenCode CLI command failed (exit 1): model not found (model=p/m)"
+        ),
+        RuntimeError(
+            "OpenCode CLI exhausted retry budget before plain-text fallback (model=p/m)"
+        ),
+        RuntimeError(
+            "LLM structured completion returned empty response "
+            "(finish_reason=stop, provider=openrouter, model=m, capability=rejected). "
+            "This provider/model may be unable to disable reasoning for "
+            "structured calls, so structured output cannot be relied on. "
+            "Configure a different model for structured calls "
+            "(`llm.utility_model` for utility stages, or the synthesis "
+            "model for synthesis stages)."
+        ),
+        RuntimeError("LLM structured output returned empty response (status=failed)"),
+        RuntimeError(
+            "OpenCode CLI command failed (exit 1): model not found "
+            "(command=opencode run, model=openai/returned empty response, format=json)"
+        ),
+    ],
+)
 async def test_non_transient_errors_propagate(
-    c4_llm_manager, scripted, delayed
+    c4_llm_manager, scripted, delayed, error: Exception
 ) -> None:
-    scripted.answers["classify"] = (
-        TimeoutError() if delayed else ValueError("bad config")
-    )
+    scripted.answers["classify"] = TimeoutError() if delayed else error
     llm = C4Llm(c4_llm_manager, concurrency=3, trial=False)
     queue = RetryQueue()
     if delayed:
@@ -427,11 +513,11 @@ async def test_non_transient_errors_propagate(
             lock=None,
             retries=queue,
         )
-        scripted.answers["classify"] = ValueError("bad config")
-        with pytest.raises(ValueError, match="bad config"):
+        scripted.answers["classify"] = error
+        with pytest.raises(type(error), match=re.escape(str(error))):
             await queue.drain()
     else:
-        with pytest.raises(ValueError, match="bad config"):
+        with pytest.raises(type(error), match=re.escape(str(error))):
             await classify(
                 [ClassifyItem("requests", "dependency", {})],
                 llm=llm,
