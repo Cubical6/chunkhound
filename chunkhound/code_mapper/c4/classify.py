@@ -42,7 +42,8 @@ class Classification:
 class _Vote(BaseModel):
     model_config = ConfigDict(extra="forbid")
     key: str
-    value: str
+    # Accept malformed scalars so they invalidate only the affected key.
+    value: str | float | bool | None
 
 
 class _ClassifyAnswer(BaseModel):
@@ -87,11 +88,18 @@ def _known(item: ClassifyItem, lock: ScopeLock | None) -> Classification | None:
 
 
 def _validate(answer: _ClassifyAnswer, items: Sequence[ClassifyItem]) -> dict[str, str]:
+    """Keep only unambiguous allowed votes for the requested items."""
     votes: dict[str, set[str]] = {}
+    invalid_keys: set[str] = set()
     for vote in answer.classifications:
-        votes.setdefault(vote.key, set()).add(vote.value)
+        if isinstance(vote.value, str):
+            votes.setdefault(vote.key, set()).add(vote.value)
+        else:
+            invalid_keys.add(vote.key)
     values: dict[str, str] = {}
     for item in items:
+        if item.key in invalid_keys:
+            continue
         allowed = (
             {"library", "external_system", "storage_driver"}
             if item.question == "dependency"
