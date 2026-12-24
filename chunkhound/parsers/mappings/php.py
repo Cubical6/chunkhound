@@ -644,12 +644,17 @@ class PHPMapping(BaseMapping):
             # An immediately invoked closure has no name
             return fallback
 
-        first = arguments.named_child(0)
-        literal = first.named_child(0) if first is not None else None
-        if literal is not None and literal.type in {"string", "encapsed_string"}:
-            text = self.get_node_text(literal, source).strip()[1:-1]
-            return f'{callee}("{text}")'
-        return callee
+        args = arguments.named_children
+        first_children = args[0].named_children if args else []
+        if not first_children:
+            return callee
+
+        literal = first_children[0]
+        if literal.type not in {"string", "encapsed_string"}:
+            return callee
+
+        text = " ".join(self.get_node_text(literal, source).strip()[1:-1].split())
+        return f'{callee}("{text[:MAX_CONSTANT_VALUE_LENGTH]}")'
 
     # PHP-specific helper methods for detailed metadata extraction
 
