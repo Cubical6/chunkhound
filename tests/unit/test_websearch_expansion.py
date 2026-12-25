@@ -3,9 +3,8 @@
 Covers:
 - None-llm fallback, exception fallback, empty-result fallback
 - Pad-to-3 and truncate-to-3
-- Per-variant quote-preservation filtering with pad-based recovery
-- Multi-quote partial-preservation: variants that drop any user-quoted
-  phrase are filtered; pad fallbacks refill from the raw query.
+- Per-variant repair appends missing user-quoted phrases in place
+- Multi-quote partial-preservation keeps existing phrases and adds only missing ones
 - ``previous_query`` steering: ``<previous_query>`` tag inside
   ``<CURRENT_CONTEXT>``, empty-string coercion, quoted-previous-query
   survival through the prompt.
@@ -18,8 +17,12 @@ import re
 from datetime import datetime
 from typing import Any
 
+import pytest
+
+from chunkhound.llm_manager import LLMManager
 from chunkhound.services import prompts
 from chunkhound.utils import websearch_expansion as we_mod
+from tests.fixtures.scripted_structured import ScriptedStructuredLLM
 
 
 class _FakeProvider:
@@ -47,6 +50,18 @@ class _FakeLLMManager:
 
     def get_utility_provider(self) -> _FakeProvider:
         return self._provider
+
+
+class _ScriptedLLMManager(LLMManager):
+    def __init__(self, queries: list[str]) -> None:
+        # Skip real provider setup; expansion only uses the utility provider.
+        self._utility_provider = ScriptedStructuredLLM(
+            lambda _prompt, _call: {"queries": queries}
+        )
+
+
+def _expand(query: str, queries: list[str]) -> list[str]:
+    return asyncio.run(we_mod.expand_web_queries(query, _ScriptedLLMManager(queries)))
 
 
 def _run(coro):
@@ -115,16 +130,20 @@ def test_empty_and_whitespace_queries_are_stripped_before_padding() -> None:
     assert out == ["real one", f"hello {year}", "hello best practices"]
 
 
-def test_all_variants_drop_quotes_pads_from_raw_query() -> None:
+def test_all_variants_missing_quote_are_repaired() -> None:
     llm = _FakeLLMManager(
         _FakeProvider(
             {"queries": ["React alt 2025", "React vs Vue", "React vs Angular"]}
         )
     )
     query = 'compare "React 19" vs Vue'
-    year = datetime.now().year
     out = _run(we_mod.expand_web_queries(query, llm))
-    assert out == [query, f"{query} {year}", f"{query} best practices"]
+    assert out == [
+        'React alt 2025 "React 19"',
+        'React vs Vue "React 19"',
+        'React vs Angular "React 19"',
+    ]
+    assert all(query not in variant for variant in out)
 
 
 def test_quote_preservation_success_returns_llm_queries() -> None:
@@ -148,7 +167,7 @@ def test_quote_preservation_success_returns_llm_queries() -> None:
     ]
 
 
-def test_partial_quote_preservation_filters_and_pads() -> None:
+def test_mixed_batch_repairs_in_place() -> None:
     llm = _FakeLLMManager(
         _FakeProvider(
             {"queries": ["no quote here", '"React 19" tips', '"React 19" upgrade']}
@@ -157,25 +176,24 @@ def test_partial_quote_preservation_filters_and_pads() -> None:
     query = 'compare "React 19" vs Vue'
     out = _run(we_mod.expand_web_queries(query, llm))
     assert out == [
+        'no quote here "React 19"',
         '"React 19" tips',
         '"React 19" upgrade',
-        f"{query} best practices",
     ]
 
 
-def test_single_quote_preserving_variant_pads_to_three() -> None:
+def test_single_quote_preserving_variant_stays_in_place() -> None:
     llm = _FakeLLMManager(
         _FakeProvider(
             {"queries": ["no quote", '"React 19" upgrade', "another no quote"]}
         )
     )
     query = 'compare "React 19" vs Vue'
-    year = datetime.now().year
     out = _run(we_mod.expand_web_queries(query, llm))
     assert out == [
+        'no quote "React 19"',
         '"React 19" upgrade',
-        f"{query} {year}",
-        f"{query} best practices",
+        'another no quote "React 19"',
     ]
 
 
@@ -187,10 +205,8 @@ def test_unbalanced_quote_passes_through() -> None:
     assert out == ["a", "b", "c"]
 
 
-def test_multi_quote_partial_preservation_filtered_out() -> None:
-    # Multi-quote query: variants that keep only one of the two quoted
-    # phrases are filtered out. Only the variant preserving both survives;
-    # pad fallbacks refill from the raw query (which carries both quotes).
+def test_multi_quote_query_gets_only_missing_phrase() -> None:
+    # Variants that already preserve a phrase receive only the missing one.
     llm = _FakeLLMManager(
         _FakeProvider(
             {
@@ -203,17 +219,14 @@ def test_multi_quote_partial_preservation_filtered_out() -> None:
         )
     )
     query = 'compare "foo" vs "bar"'
-    year = datetime.now().year
     out = _run(we_mod.expand_web_queries(query, llm))
     assert out == [
+        '"foo" migration guide "bar"',
         '"foo" "bar" compatibility',
-        f"{query} {year}",
-        f"{query} best practices",
+        '"bar" best practices "foo"',
     ]
 
-    # Every variant partially preserves — each keeps only one of the two
-    # quoted phrases, so none survive the filter. Slot 0 is seeded with the
-    # raw query and pad fallbacks fill slots 1-2, all carrying both quotes.
+    # Every variant preserves one phrase and receives the other.
     llm = _FakeLLMManager(
         _FakeProvider(
             {
@@ -226,7 +239,407 @@ def test_multi_quote_partial_preservation_filtered_out() -> None:
         )
     )
     out = _run(we_mod.expand_web_queries(query, llm))
-    assert out == [query, f"{query} {year}", f"{query} best practices"]
+    assert out == [
+        '"foo" migration guide "bar"',
+        '"bar" upgrade notes "foo"',
+        '"foo" tutorial "bar"',
+    ]
+
+
+def test_long_question_repairs_stay_within_search_limits() -> None:
+    query = (
+        "How can we diagnose intermittent failures in a distributed service when "
+        + (
+            "the workers process requests behind a load balancer "
+            "and need reliable logs, " * 11
+        )
+        + 'especially when they report "sent no response or progress for 300s" '
+        'and a "timeout" occurs?'
+    )
+    assert len(query) > 800
+    out = _expand(query, ["worker logs", "service failures", "request diagnosis"])
+    assert out == [
+        'worker logs "sent no response or progress for 300s" "timeout"',
+        'service failures "sent no response or progress for 300s" "timeout"',
+        'request diagnosis "sent no response or progress for 300s" "timeout"',
+    ]
+    assert all(len(variant) <= 600 and len(variant.split()) <= 75 for variant in out)
+
+
+def test_repair_survives_unmatched_quote_in_model_query() -> None:
+    queries = ['foo "bar', '"React 19', '5" screen "React 19"']
+    out = _expand('compare "React 19" vs Vue', queries)
+    assert len(out) == 3
+    for variant, prefix in zip(out, ("foo", "React", "5 ")):
+        assert any("React 19" in phrase for phrase in re.findall(r'"([^"]*)"', variant))
+        assert variant.count('"') % 2 == 0
+        assert variant.startswith(prefix)
+
+
+def test_blank_quoted_text_causes_no_repair() -> None:
+    queries = ["Vue comparison", "framework guide", "upgrade tips"]
+    for query in ('compare "" vs Vue', 'compare "  " vs Vue'):
+        assert _expand(query, queries) == queries
+    assert _expand('compare "" vs "React 19"', queries) == [
+        'Vue comparison "React 19"',
+        'framework guide "React 19"',
+        'upgrade tips "React 19"',
+    ]
+
+
+@pytest.mark.parametrize(
+    ("query", "queries", "expected"),
+    [
+        (
+            'tv "OLED" "battery life"',
+            [
+                '5" screen "battery life"',
+                'a "OLED" "battery life"',
+                'b "OLED" "battery life"',
+            ],
+            [
+                '5 screen "battery life" "OLED"',
+                'a "OLED" "battery life"',
+                'b "OLED" "battery life"',
+            ],
+        ),
+        (
+            'tips "React 19"',
+            ['monitor 27" "React 19" tips', 'a "React 19"', 'b "React 19"'],
+            ['monitor 27 "React 19" tips', 'a "React 19"', 'b "React 19"'],
+        ),
+    ],
+    ids=["missing-phrase", "all-phrases-present"],
+)
+def test_inch_mark_does_not_break_valid_phrase(
+    query: str, queries: list[str], expected: list[str]
+) -> None:
+    assert _expand(query, queries) == expected
+
+
+@pytest.mark.parametrize(
+    ("query", "queries", "first"),
+    [
+        (
+            'React "React 19" "useTransition"',
+            [
+                "React upgrade",
+                'React upgrade "React 19"',
+                'React upgrade "React 19" "useTransition"',
+            ],
+            'React upgrade "React 19" "useTransition"',
+        ),
+        ("hello", ["a", "a", "a"], "a"),
+    ],
+    ids=["duplicates-after-repair", "duplicates-without-phrases"],
+)
+def test_repaired_duplicates_become_distinct(
+    query: str, queries: list[str], first: str
+) -> None:
+    year = datetime.now().year
+    assert _expand(query, queries) == [
+        first,
+        f"{first} {year}",
+        f"{first} best practices",
+    ]
+
+
+def test_excluded_phrase_stays_excluded() -> None:
+    query = '"React" state library -"Redux"'
+    queries = ["React state library", "react store options", "React state 2026"]
+    assert _expand(query, queries) == [
+        'React state library "React" -"Redux"',
+        'react store options "React" -"Redux"',
+        'React state 2026 "React" -"Redux"',
+    ]
+
+
+def test_repair_never_requires_and_excludes_a_phrase() -> None:
+    query = '"React" state library -"Redux"'
+    queries = [
+        '"React" vs "Redux" state',
+        "React Redux comparison",
+        '-"React" alternatives',
+    ]
+    assert _expand(query, queries) == [
+        '"React" vs state -"Redux"',
+        'React comparison "React" -"Redux"',
+        'alternatives "React" -"Redux"',
+    ]
+
+
+def test_excluded_phrase_in_brackets_is_not_required() -> None:
+    query = '"React" state libraries -"Redux"'
+    queries = ['"React" state ("Redux")', 'a "React"', 'b "React"']
+    assert _expand(query, queries) == [
+        '"React" state ( ) -"Redux"',
+        'a "React" -"Redux"',
+        'b "React" -"Redux"',
+    ]
+
+
+def test_excluded_phrase_inside_required_phrase_is_not_required() -> None:
+    query = '"Redux Toolkit" guide -"Redux"'
+    queries = ['"Redux" setup', '"redux" store', '"Redux Toolkit" guide']
+    assert _expand(query, queries) == [
+        'setup "Redux Toolkit" -"Redux"',
+        'store "Redux Toolkit" -"Redux"',
+        '"Redux Toolkit" guide -"Redux"',
+    ]
+
+
+def test_cleanup_never_creates_an_exclusion() -> None:
+    query = '"React" state library -"Redux"'
+    queries = ['27"-inch "React" panel', '"Redux"-saga guide', '5"-"React" kit']
+    assert _expand(query, queries) == [
+        '27 inch "React" panel -"Redux"',
+        'saga guide "React" -"Redux"',
+        '5 "React" kit -"Redux"',
+    ]
+
+
+def test_inch_marks_in_variant_never_create_an_exclusion() -> None:
+    query = 'tips "React 19"'
+    queries = ['27"--cheap "React 19" desk', '27", 32" "React 19"', '(27") "React 19"']
+    assert _expand(query, queries) == [
+        '27 cheap "React 19" desk',
+        '27 , 32 "React 19"',
+        '(27 ) "React 19"',
+    ]
+
+
+@pytest.mark.parametrize(
+    ("query", "suffix"),
+    [
+        ('compare "JavaScript" vs "Java"', ' "JavaScript" "Java"'),
+        ('compare "Java" vs "JavaScript"', ' "Java" "JavaScript"'),
+    ],
+)
+def test_overlapping_phrases_do_not_depend_on_order(query: str, suffix: str) -> None:
+    queries = ["js guide", "lang compare", "best language"]
+    assert _expand(query, queries) == [variant + suffix for variant in queries]
+
+
+@pytest.mark.parametrize(
+    ("query", "suffix"),
+    [
+        ('27" vs 32" monitor for coding', ""),
+        ('27" monitor "Dell U2723"', ' "Dell U2723"'),
+        pytest.param('27"-inch monitor "Dell U2723"', ' "Dell U2723"', id="dash-inch"),
+        pytest.param('27", 32" monitor "Dell U2723"', ' "Dell U2723"', id="comma"),
+        pytest.param('monitor (27") "Dell U2723"', ' "Dell U2723"', id="parenthesis"),
+        pytest.param('27"--cheap "Dell U2723"', ' "Dell U2723"', id="double-dash"),
+        pytest.param(
+            '27"--cheap -"Dell U2723"', ' -"Dell U2723"', id="double-dash-exclusion"
+        ),
+        pytest.param('27"@home or 32" "Dell U2723"', ' "Dell U2723"', id="at-sign"),
+    ],
+)
+def test_inch_marks_in_question_are_not_phrases(query: str, suffix: str) -> None:
+    queries = [
+        "27-inch vs 32-inch monitor",
+        "monitor size coding",
+        "best coding monitor",
+    ]
+    assert _expand(query, queries) == [variant + suffix for variant in queries]
+
+
+@pytest.mark.parametrize(
+    "queries",
+    [
+        ["worker logs", "service failures", "request diagnosis"],
+        [
+            "worker logs",
+            'worker logs "timeout"',
+            'worker logs "timeout" "sent no response or progress for 300s"',
+        ],
+        ['worker "logs', '27" screen "timeout"', 'logs "timeout" and 5" "'],
+        ['"Redux" logs', "Redux", '-"timeout" logs'],
+        ['"Redux"', '"Redux"', '-"timeout"'],
+    ],
+    ids=["plain", "duplicates", "unclear-quotes", "contradiction", "nothing-left"],
+)
+def test_long_question_is_never_sent_whole(queries: list[str]) -> None:
+    query = (
+        "How can we diagnose intermittent failures in a distributed service when "
+        "workers stop responding but the load balancer still reports healthy nodes? "
+        "The workload includes both short requests and background jobs that can run "
+        "for several minutes. During quiet periods the problem is hard to reproduce, "
+        "but after a deployment we sometimes see it across multiple regions at once. "
+        "We already track queue depth, request duration, and the number of open "
+        "connections, yet none of those metrics alone explains the stalls. What "
+        "should we look for in worker logs and traces to separate downstream latency "
+        'from a stuck worker when we see "sent no response or progress for 300s" or '
+        'a "timeout"? We would also like advice on collecting enough evidence before '
+        "restarting the service, without increasing the amount of traffic sent to a "
+        "node that may already be overloaded. Please filter out results about the "
+        'unrelated library using -"Redux"'
+    )
+    assert len(query) > 800
+    out = _expand(query, queries)
+    assert len(out) == len(set(out)) == 3
+    for variant in out:
+        assert query not in variant
+        assert len(variant) <= 600
+        assert '"sent no response or progress for 300s"' in variant
+        assert '"timeout"' in variant
+        assert '-"Redux"' in variant
+        assert '-"timeout"' not in variant
+        assert variant.count("Redux") == 1
+
+
+@pytest.mark.parametrize(
+    ("query", "variant"),
+    [
+        (
+            '"Python" tutorials -intitle:"Python"',
+            '"Python" tutorials -intitle:"Python"',
+        ),
+        (
+            '"github.com" outage -site:"github.com"',
+            '"github.com" outage -site:"github.com"',
+        ),
+        ('"C++" templates -C', '"C++" templates -C'),
+        ('"Redux Toolkit" guide -Redux', '"Redux Toolkit" guide -Redux'),
+        (
+            '"export to pdf" library -filetype:pdf',
+            '"export to pdf" library -filetype:pdf',
+        ),
+        ('"React" state library -" Redux"', '"React" state library -" Redux"'),
+        ('"grep -r" recursive', '"grep -r" -r meaning'),
+        ('"React" "event based"', '"React"-based  events "event based"'),
+        (
+            'Vue 3"<script setup>"和"defineProps"用法',
+            'vue "<script setup>" "defineProps" guide',
+        ),
+        (
+            'Node 20"--watch" and "test runner"',
+            'node "--watch" "test runner" docs',
+        ),
+        (
+            'Node 20"--watch" and "test runner"',
+            'Node 20"--watch"  "test runner" docs',
+        ),
+    ],
+    ids=[
+        "excluded-title",
+        "excluded-site",
+        "cpp",
+        "redux-toolkit",
+        "filetype",
+        "leading-space",
+        "command-flag",
+        "spacing",
+        "code-tag",
+        "code-flag",
+        "code-after-digit",
+    ],
+)
+def test_correct_variant_comes_back_unchanged(query: str, variant: str) -> None:
+    queries = [variant, variant + " a", variant + " b"]
+    assert _expand(query, queries) == queries
+
+
+@pytest.mark.parametrize(
+    ("query", "variant", "expected"),
+    [
+        (
+            '"Python" tutorials -intitle:"Python"',
+            "python lessons",
+            ' "Python" -intitle:"Python"',
+        ),
+        (
+            '"React hooks" -intitle:"tutorial"',
+            "React hooks tutorial alternatives",
+            ' "React hooks" -intitle:"tutorial"',
+        ),
+        ('"React" docs site:"react.dev"', "react docs", ' "React" site:"react.dev"'),
+        ('systems language -"C"', "C++ vs Rust", ' -"C"'),
+        (
+            'Why does it say "unexpected token ("? Compare "syntax error".',
+            "js parse failure",
+            ' "unexpected token (" "syntax error"',
+        ),
+        (
+            'Why does it say "unexpected token ("? Compare "syntax error":',
+            "js parse failure",
+            ' "unexpected token (" "syntax error"',
+        ),
+        (
+            'React 19"并发渲染"和"Suspense"教程',
+            "React tutorial",
+            ' "并发渲染" "Suspense"',
+        ),
+        ('ES6"modules"and"classes" guide', "js guide", ' "modules" "classes"'),
+        ('size 5½", "foo bar"', "screen size", ' "foo bar"'),
+        (
+            'Vue 3"<script setup>"和"defineProps"用法',
+            "vue setup guide",
+            ' "<script setup>" "defineProps"',
+        ),
+        (
+            'Node 20"--watch" and "test runner"',
+            "node guide",
+            ' "--watch" "test runner"',
+        ),
+        ('Python 3"@dataclass"和"slots"', "python guide", ' "@dataclass" "slots"'),
+        ('PHP 8"#[Attribute]" and "enum"', "php guide", ' "#[Attribute]" "enum"'),
+    ],
+    ids=[
+        "same-text-excluded-title",
+        "missing-excluded-title",
+        "included-site",
+        "c-exclusion",
+        "period-after-quote",
+        "colon-after-quote",
+        "adjacent-chinese",
+        "adjacent-english",
+        "fraction-inch",
+        "code-tag",
+        "code-flag",
+        "code-decorator",
+        "code-attribute",
+    ],
+)
+def test_missing_terms_are_added_with_their_operator(
+    query: str, variant: str, expected: str
+) -> None:
+    queries = [variant, variant + " a", variant + " b"]
+    assert _expand(query, queries) == [q + expected for q in queries]
+
+
+def test_space_after_quote_keeps_the_exclusion() -> None:
+    query = '"React" state library -" Redux"'
+    queries = ["React Redux comparison", "react store options", '"React" state']
+    assert _expand(query, queries) == [
+        'React comparison "React" -"Redux"',
+        'react store options "React" -"Redux"',
+        '"React" state -"Redux"',
+    ]
+
+
+def test_unclear_variant_keeps_terms_and_pairs() -> None:
+    query = '"React 19" setup -"Redux"'
+    queries = [
+        '27" "React 19" desk -filetype:pdf -"Vue"',
+        '"React 19" "open',
+        '27" "React 19" 32"',
+    ]
+    assert _expand(query, queries) == [
+        '27 "React 19" desk -filetype:pdf -"Vue" -"Redux"',
+        '"React 19" open -"Redux"',
+        '27 "React 19" 32 -"Redux"',
+    ]
+
+
+def test_unpaired_quote_never_turns_a_flag_into_an_exclusion() -> None:
+    query = 'How do I paginate "git log -p" output?'
+    queries = ['"git log -p" pagination "less', 'paginate "git log -p', "git pager"]
+    assert _expand(query, queries) == [
+        '"git log -p" pagination less',
+        'paginate git log "git log -p"',
+        'git pager "git log -p"',
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -265,10 +678,9 @@ def test_empty_previous_query_treated_as_none() -> None:
 def test_quoted_previous_query_survives_in_prompt() -> None:
     """Quoted phrases in previous_query reach the LLM verbatim.
 
-    The `_preserves_quotes` filter only guards the current `query` — this
-    test locks the guarantee that at minimum the raw quoted text of
-    `previous_query` reaches the LLM. Tag delimiters (not quotes) frame the
-    value so embedded caller quotes don't collide with the delimiter.
+    Expansion repairs model queries using phrases from the current `query`,
+    not `previous_query`. Tag delimiters frame `previous_query` so its quoted
+    text reaches the LLM verbatim.
     """
     provider = _FakeProvider({"queries": ["a", "b", "c"]})
     llm = _FakeLLMManager(provider)
