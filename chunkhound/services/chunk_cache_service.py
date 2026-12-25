@@ -4,7 +4,6 @@ import json
 from collections import Counter, defaultdict, deque
 from collections.abc import Callable
 from dataclasses import dataclass
-from itertools import pairwise
 
 from chunkhound.core.models.chunk import Chunk
 from chunkhound.core.utils.embedding_utils import format_chunk_for_embedding
@@ -63,33 +62,16 @@ def _row_key(chunk: Chunk) -> tuple[object, ...]:
     )
 
 
-_POSITION_COLUMN_BITS = 32
-_MISSING_BYTE_OFFSET = (1 << _POSITION_COLUMN_BITS) - 1
-_RADIX_BITS = 8
-_RADIX_SIZE = 1 << _RADIX_BITS
-
-
-def _position_number(chunk: Chunk) -> int:
-    """Order chunks by line and byte, with missing bytes last on each line."""
-    offset = chunk.start_byte if chunk.start_byte is not None else _MISSING_BYTE_OFFSET
-    return (chunk.start_line << _POSITION_COLUMN_BITS) | offset
-
-
 def _in_file_order(chunks: list[Chunk]) -> list[Chunk]:
-    """Order rows stably in linear time using their bounded position columns."""
-    keyed = [(_position_number(chunk), chunk) for chunk in chunks]
-    if all(left[0] <= right[0] for left, right in pairwise(keyed)):
-        return chunks
-
-    # Persisted positions are nonnegative integers of fixed width. Bucket
-    # by successive digits rather than comparing arbitrary pairs of rows.
-    for shift in range(0, 2 * _POSITION_COLUMN_BITS, _RADIX_BITS):
-        buckets: list[list[tuple[int, Chunk]]] = [[] for _ in range(_RADIX_SIZE)]
-        for item in keyed:
-            digit = (item[0] >> shift) & (_RADIX_SIZE - 1)
-            buckets[digit].append(item)
-        keyed = [item for bucket in buckets for item in bucket]
-    return [chunk for _, chunk in keyed]
+    """Order chunks by line and byte, with missing bytes last on each line."""
+    return sorted(
+        chunks,
+        key=lambda chunk: (
+            chunk.start_line,
+            chunk.start_byte is None,
+            chunk.start_byte or 0,
+        ),
+    )
 
 
 def _pair_by_key(
