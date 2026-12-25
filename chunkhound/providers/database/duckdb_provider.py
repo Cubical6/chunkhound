@@ -24,11 +24,12 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 import duckdb
 from loguru import logger
 
-from chunkhound.core.exceptions import DatabaseError
+from chunkhound.core.exceptions import DatabaseError, DiskUsageLimitExceededError
 from chunkhound.core.index_format import INDEX_FORMAT_VERSION
 from chunkhound.core.models import Chunk, Embedding, File
 from chunkhound.core.types.common import ChunkType, Language
 from chunkhound.core.utils import normalize_path_for_lookup
+from chunkhound.core.utils.disk_usage import check_disk_usage_limit
 
 # Import existing components that will be used by the provider
 from chunkhound.embeddings import EmbeddingManager
@@ -3992,6 +3993,12 @@ class DuckDBProvider(SerialDatabaseProvider):
             "insert_embeddings_batch", embeddings_data, batch_size
         )
 
+    def check_disk_usage_limit(self) -> DiskUsageLimitExceededError | None:
+        """Report whether the persisted index has reached its configured limit."""
+        if self.config is None:
+            return None
+        return check_disk_usage_limit(self.db_path, self.config.max_disk_usage_mb)
+
     def _executor_insert_embeddings_batch(
         self,
         conn: Any,
@@ -4006,6 +4013,9 @@ class DuckDBProvider(SerialDatabaseProvider):
         """
         if not embeddings_data:
             return 0
+        limit_error = self.check_disk_usage_limit()
+        if limit_error is not None:
+            raise limit_error
 
         transaction_started = False
         if not state.get("transaction_active", False):
