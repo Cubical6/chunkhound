@@ -112,10 +112,7 @@ def test_process_file_defers_hnsw_rebuild_for_modified_chunk_deletes(
         assert initial_chunks
         initial_chunk_ids = [int(chunk["id"]) for chunk in initial_chunks]
         _seed_embeddings(provider, initial_chunk_ids)
-
-        initial_indexes = _get_hnsw_index_names(provider)
-        if not initial_indexes:
-            pytest.skip("DuckDB HNSW indexes are unavailable in this environment")
+        provider.ensure_all_hnsw_indexes()
         provider.create_vector_index("test", "mini", 3, metric="l2sq")
         initial_indexes = _get_hnsw_index_names(provider)
         expected_journal = [
@@ -125,6 +122,7 @@ def test_process_file_defers_hnsw_rebuild_for_modified_chunk_deletes(
                 ("idx_hnsw_3", "cosine"),
             ]
         ]
+        assert initial_indexes == [row["index_name"] for row in expected_journal]
 
         guard_labels: list[str] = []
         original_guard = provider._executor_run_hnsw_guarded_mutation
@@ -252,10 +250,9 @@ def test_reindex_with_existing_hnsw_does_not_crash_connection(
             )
         ]
         _seed_embeddings(provider, first_chunk_ids)
-
+        provider.ensure_all_hnsw_indexes()
         hnsw_indexes = _get_hnsw_index_names(provider)
-        if not hnsw_indexes:
-            pytest.skip("DuckDB HNSW indexes are unavailable in this environment")
+        assert hnsw_indexes
 
         # Modify the file so re-indexing deletes old chunks while HNSW indexes exist.
         # Before the fix this triggered the CreateDeltaIndex assertion failure.
@@ -314,6 +311,8 @@ def test_delete_chunks_batch_still_uses_hnsw_guard_outside_transaction(
         )
         chunk_ids = [int(chunk["id"]) for chunk in stored_chunks]
         _seed_embeddings(provider, chunk_ids)
+        provider.ensure_all_hnsw_indexes()
+        assert _get_hnsw_index_names(provider)
 
         guard_labels: list[str] = []
         original_guard = provider._executor_run_hnsw_guarded_mutation
@@ -419,6 +418,7 @@ def test_failed_live_save_rolls_back_index_journal_chunks_and_embeddings(
 ) -> None:
     path = tmp_path / "rollback.py"
     coordinator = _prepare_live_save(live_provider, path)
+    live_provider.ensure_all_hnsw_indexes()
     original_indexes = live_provider.get_existing_vector_indexes("embeddings_3")
     assert original_indexes
     _seed_journal(live_provider, "unrelated_index", "embeddings_4", "l2sq")
@@ -461,6 +461,7 @@ def test_live_save_drops_index_with_unreadable_metric(
 ) -> None:
     path = tmp_path / "unreadable_metric.py"
     coordinator = _prepare_live_save(live_provider, path)
+    live_provider.ensure_all_hnsw_indexes()
     (index_name,) = _get_hnsw_index_names(live_provider)
     if journal_metric is not None:
         _seed_journal(live_provider, index_name, "embeddings_3", journal_metric)
@@ -502,6 +503,7 @@ def test_live_save_drops_index_despite_conflicting_journal_row(
 ) -> None:
     path = tmp_path / "conflicting_journal.py"
     coordinator = _prepare_live_save(live_provider, path)
+    live_provider.ensure_all_hnsw_indexes()
     (index_name,) = _get_hnsw_index_names(live_provider)
     _seed_journal(live_provider, index_name, table_name, metric)
     original_journal = _journal_descriptors(live_provider)
@@ -519,6 +521,7 @@ def test_live_save_keeps_index_for_embedding_table_without_matching_rows(
 ) -> None:
     path = tmp_path / "affected.py"
     coordinator = _prepare_live_save(live_provider, path)
+    live_provider.ensure_all_hnsw_indexes()
     (index_name,) = _get_hnsw_index_names(live_provider)
     other = _save_sample(coordinator, tmp_path / "unaffected.py", 1)
     assert other["status"] == "success", other

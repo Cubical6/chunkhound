@@ -3734,7 +3734,7 @@ def test_blocked_journal_leaves_live_index_in_place_during_writes(
         assert db.delete_files_batch(["survivor.py"]) == 1
     finally:
         logger.remove(sink)
-    assert warnings.getvalue().count("Keeping HNSW index 'idx_a' in place") == 2
+    assert warnings.getvalue().count("Keeping HNSW index 'idx_a' in place") == 3
     assert _fetch_scalar(db.db_path, "SELECT COUNT(*) FROM chunks") == 0
     assert db.execute_query("SELECT * FROM chunkhound_hnsw_rebuild") == [
         {"index_name": journal_name, "table_name": journal_table, "metric": metric}
