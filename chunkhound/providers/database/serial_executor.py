@@ -14,6 +14,7 @@ from typing import Any
 
 from loguru import logger
 
+from chunkhound.providers.database.rust_run_progress import RustRunProgress
 from chunkhound.utils.logging_guard import log_if_not_mcp
 from chunkhound.utils.windows_constants import IS_WINDOWS, WINDOWS_FILE_HANDLE_DELAY
 
@@ -199,6 +200,7 @@ class SerialDatabaseExecutor:
         self._rust_hold_started_at: float | None = None
         self._rust_main_progress: tuple[float, str] | None = None
         self._rust_store_progress: tuple[float, str] | None = None
+        self._rust_run_progress: RustRunProgress | None = None
         self._execute_timeout_seconds = execute_timeout_seconds
 
     def resolve_timeout(self, operation_name: str) -> float:
@@ -247,9 +249,11 @@ class SerialDatabaseExecutor:
             self._rust_hold_started_at = time.monotonic()
             self._rust_main_progress = None
             self._rust_store_progress = None
+            self._rust_run_progress = RustRunProgress()
             self._rust_pipeline_in_progress.set()
             return
         self._rust_pipeline_in_progress.clear()
+        self._rust_run_progress = None
         self._rust_hold_started_at = None
         self._rust_main_progress = None
         self._rust_store_progress = None
@@ -258,14 +262,26 @@ class SerialDatabaseExecutor:
         """Return True when the Rust pipeline currently owns the database file."""
         return self._rust_pipeline_in_progress.is_set()
 
-    def note_rust_pipeline_progress(self, phase: str) -> None:
-        """Record that the Rust run holding the file reported progress in phase."""
+    def note_rust_pipeline_progress(
+        self, phase: str, current: int = 0, total: int = 0, chunks: int = 0
+    ) -> None:
+        """Record native progress and refresh the database hold heartbeat."""
         # Rust's store thread reports only the write-* phases, and no other
         # thread does. See test_rust_progress_phases.
         if phase.startswith("write-"):
             self._rust_store_progress = (time.monotonic(), phase)
         else:
             self._rust_main_progress = (time.monotonic(), phase)
+        progress = self._rust_run_progress
+        if progress is not None:
+            progress.note(phase, current, total, chunks)
+
+    def rust_pipeline_status(self) -> dict[str, Any] | None:
+        """Return the active native run's snapshot without querying the database."""
+        progress = self._rust_run_progress
+        if progress is None or not self.is_rust_pipeline_in_progress():
+            return None
+        return progress.snapshot()
 
     def rust_pipeline_progress(self) -> tuple[float, str | None] | None:
         """Return (seconds since the last progress, its phase) during a Rust hold.

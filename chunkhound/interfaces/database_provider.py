@@ -81,12 +81,18 @@ class DatabaseProvider(Protocol):
         the database file (see `set_rust_pipeline_in_progress`)."""
         ...
 
-    def note_rust_pipeline_progress(self, phase: str) -> None:
-        """Record that the Rust run holding the file reported progress in phase.
+    def note_rust_pipeline_progress(
+        self, phase: str, current: int = 0, total: int = 0, chunks: int = 0
+    ) -> None:
+        """Record progress from the Rust run holding the database file.
 
         Must not go through the serial executor's queue, which rejects work
         while the Rust pipeline owns the file.
         """
+        ...
+
+    def rust_pipeline_status(self) -> dict[str, Any] | None:
+        """Return the native run's status, or None outside a database hold."""
         ...
 
     def rust_pipeline_progress(self) -> tuple[float, str | None] | None:
