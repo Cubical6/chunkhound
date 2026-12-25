@@ -7,6 +7,7 @@ by Rust.
 
 import atexit
 import contextlib
+import contextvars
 import functools
 import multiprocessing
 import os
@@ -938,6 +939,50 @@ def rust_mtime_epsilon(config: Any) -> float:
     return _cfg_or(indexing_cfg, "mtime_epsilon_seconds", 0.01, float)
 
 
+async def _run_native_until_stopped[T](
+    run: Callable[[], T], cancel: Callable[[], None]
+) -> T:
+    """Stop native work on cancellation and drain it before returning ownership."""
+    import asyncio
+
+    finished = threading.Event()
+
+    def run_and_mark_finished() -> T:
+        """Record native exit independently of result delivery."""
+        try:
+            return run()
+        finally:
+            finished.set()
+
+    loop = asyncio.get_running_loop()
+    future: asyncio.Future[T] = loop.run_in_executor(
+        None, contextvars.copy_context().run, run_and_mark_finished
+    )
+    cancelled: asyncio.CancelledError | None = None
+    # The executor future is not a task that asyncio.run teardown can cancel.
+    # Poll after cancellation: another SIGINT can interrupt result delivery
+    # even after the worker has set the event and released the database.
+    while not future.done() and (cancelled is None or not finished.is_set()):
+        try:
+            await asyncio.wait({future}, timeout=0.5 if cancelled is not None else None)
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+            cancel()
+    if cancelled is None:
+        return future.result()
+
+    def retrieve_exception(done: asyncio.Future[T]) -> None:
+        """Observe the worker's exception without replacing the caller's cancel."""
+        if not done.cancelled():
+            done.exception()
+
+    if future.done():
+        retrieve_exception(future)
+    else:
+        future.add_done_callback(retrieve_exception)
+    raise cancelled
+
+
 async def run_rust_pipeline(
     files_to_process: list[tuple[Path, str | None]],
     *,
@@ -953,8 +998,9 @@ async def run_rust_pipeline(
     """Run the Rust indexing pipeline and return coordinator-compatible stats.
 
     Called from IndexingCoordinator.process_directory() Phase 3. This is the
-    only bulk-index path. Offloads the call to
-    ``asyncio.to_thread`` so the event loop stays responsive.
+    only bulk-index path. Offloads the native call to the event loop's executor.
+    Cancellation signals the native pipeline to stop and waits for it to
+    return before releasing resources and propagating the cancellation.
 
     Args:
         files_to_process: List of (path, content_hash) tuples from change detection.
@@ -981,15 +1027,11 @@ async def run_rust_pipeline(
     """
     import asyncio
 
-    from chunkhound_native import IndexingPipeline
+    from chunkhound_native import IndexingPipeline, PipelineCancellationToken
 
-    # Resolved here, on the calling task's own thread, before anything hands
-    # off to asyncio.to_thread or the Rust rayon pool -- contextvars cross
-    # asyncio Task boundaries but not OS thread boundaries, so this must be
-    # read now, then threaded through explicitly from here on (both into
-    # IndexingPipeline.run()'s own analytics_recorder/analytics_handle
-    # params for the native embed path, and into embed_batch_callback's
-    # functools.partial binding for the Python-callback fallback path).
+    # Resolve on the calling task: the executor receives a copy of the
+    # caller's context, but Rust's callback threads do not. Pass analytics
+    # explicitly to the native embed path and the Python callback fallback.
     analytics_current = ch_analytics.get_current()
 
     # ── Config mapping ──────────────────────────────────────
@@ -1134,9 +1176,10 @@ async def run_rust_pipeline(
     # itself failed" apart from surrounding Python glue-code errors.
     try:
         pipeline = IndexingPipeline(config_dict)
+        token = PipelineCancellationToken()
 
         # Run pipeline in thread pool — pipeline releases the GIL internally
-        report = await asyncio.to_thread(
+        run = functools.partial(
             pipeline.run,
             files=file_entries,
             parse_batch_callback=functools.partial(
@@ -1167,7 +1210,9 @@ async def run_rust_pipeline(
             analytics_handle=(
                 analytics_current[1] if analytics_current is not None else 0
             ),
+            cancellation_token=token,
         )
+        report = await _run_native_until_stopped(run, token.cancel)
     except Exception as e:
         raise RustPipelineError(reason=str(e), transient=bool(pool_breaks)) from e
     finally:

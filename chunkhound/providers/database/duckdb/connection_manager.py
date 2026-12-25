@@ -37,6 +37,7 @@ import duckdb
 from loguru import logger
 
 from chunkhound.core.exceptions import DatabaseError
+from chunkhound.utils import work_lock
 from chunkhound.utils.duckdb_paths import (
     DuckDBCompactionPaths,
     duckdb_compaction_paths,
@@ -234,7 +235,7 @@ class DuckDBConnectionManager:
         return self.connection is not None
 
     def connect(self) -> None:
-        """Establish database connection and initialize schema with WAL validation."""
+        """Open a connection and recover writable database files as needed."""
         logger.info(f"Connecting to DuckDB database: {self.db_path}")
 
         # Ensure parent directory exists for file-based databases. Skipped in
@@ -251,17 +252,19 @@ class DuckDBConnectionManager:
             # Gate recovery on read-only mode — a read-only observer must never
             # mutate compaction artifacts or attempt WAL replay.
             if not self._read_only:
-                self._recover_interrupted_compaction()
-                self._preemptive_wal_cleanup()
+                with work_lock.hold():
+                    self._recover_interrupted_compaction()
+                    self._preemptive_wal_cleanup()
+                    self._connect_with_wal_validation()
             else:
                 logger.debug(
                     "Read-only mode — skipping compaction recovery and WAL cleanup"
                 )
-            self._connect_with_wal_validation()
+                self._connect_with_wal_validation()
 
             logger.info("DuckDB connection established")
 
-            # Load required extensions
+            # Extension installation can stall on the network; keep it killable.
             self._load_extensions()
 
             # Note: Schema and index creation is now handled by DuckDBProvider's executor

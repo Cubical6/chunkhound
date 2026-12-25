@@ -59,7 +59,8 @@ def fake_native_pipeline(monkeypatch: pytest.MonkeyPatch) -> _FakeNativePipeline
         return instance
 
     fake_module = types.SimpleNamespace(
-        IndexingPipeline=MagicMock(side_effect=_init_side_effect)
+        IndexingPipeline=MagicMock(side_effect=_init_side_effect),
+        PipelineCancellationToken=MagicMock(),
     )
     monkeypatch.setitem(sys.modules, "chunkhound_native", fake_module)
     return _FakeNativePipeline(instance=instance, captured_config=captured_config)
@@ -520,7 +521,9 @@ async def test_run_rust_pipeline_closes_its_own_embed_resources_after_run(
         incremental: object,
         analytics_recorder: object = None,
         analytics_handle: object = 0,
+        cancellation_token: object,
     ) -> SimpleNamespace:
+        """Exercise the embedding callback without running the native pipeline."""
         assert embed_batch_callback is not None
         captured_caches.append(embed_batch_callback.keywords["cache"])
         embed_batch_callback(["hello"])

@@ -19,8 +19,7 @@ from chunkhound.utils.windows_constants import IS_WINDOWS, WINDOWS_FILE_HANDLE_D
 
 
 class DatabaseTemporarilyUnavailableError(RuntimeError):
-    """Base for errors raised when the DB is fast-failed because some other
-    owner (compaction, Rust pipeline) currently controls it."""
+    """Report work refused while the database is busy or shutting down."""
 
 
 class DatabaseCompactionInProgressError(DatabaseTemporarilyUnavailableError):
@@ -179,6 +178,8 @@ class SerialDatabaseExecutor:
         # Shared visibility for callers outside the executor thread so they
         # fail fast instead of queueing behind a long compaction.
         self._compaction_in_progress = threading.Event()
+        self._compaction_lock = threading.Lock()
+        self._compactions_refused = False
         # Same idea, for the window where the Rust pipeline owns write
         # access to the DB file (Python's connection is closed).
         self._rust_pipeline_in_progress = threading.Event()
@@ -214,12 +215,27 @@ class SerialDatabaseExecutor:
             return COMPACTION_OPERATION_TIMEOUT_SECONDS
         return 30.0
 
+    def refuse_new_compactions(self) -> None:
+        """Permanently stop admitting compactions without interrupting active work."""
+        with self._compaction_lock:
+            self._compactions_refused = True
+
     def set_compaction_in_progress(self, active: bool) -> None:
-        """Publish compaction state to callers before they enqueue work."""
-        if active:
-            self._compaction_in_progress.set()
-            return
-        self._compaction_in_progress.clear()
+        """Publish compaction state to callers before they enqueue work.
+
+        Raises:
+            DatabaseTemporarilyUnavailableError: When starting a compaction
+                after admission has closed.
+        """
+        with self._compaction_lock:
+            if active:
+                if self._compactions_refused:
+                    raise DatabaseTemporarilyUnavailableError(
+                        "Database compaction refused during shutdown"
+                    )
+                self._compaction_in_progress.set()
+            else:
+                self._compaction_in_progress.clear()
 
     def is_compaction_in_progress(self) -> bool:
         """Return True when compaction is currently active."""

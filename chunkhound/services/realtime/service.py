@@ -237,6 +237,7 @@ class RealtimeIndexingService(RealtimeStartupMixin, RealtimePipelineMixin):
         ) = None
         self._watchdog_bootstrap_abort = threading.Event()
         self._resync_dispatch_task: asyncio.Task | None = None
+        self._resyncs_refused = False
         self._active_start_task: asyncio.Task | None = None
         self._start_generation = 0
         self._using_polling = False

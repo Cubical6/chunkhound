@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
+import sys
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
+from pathlib import Path
+
+from chunkhound.utils import work_lock
 
 # Seconds budget for the SIGKILL polling phase, separate from the
 # user-requested graceful timeout, preventing starvation when Phase 1
@@ -34,7 +40,31 @@ def process_create_time(pid: int) -> float | None:
         return None
 
 
-def stop_pid(pid: int, timeout: float = 10.0) -> bool:
+class DaemonStopRefusedError(RuntimeError):
+    """Report that forcing this daemon to stop could damage the database."""
+
+    def __init__(self, pid: int) -> None:
+        """Identify the process that was not safe to force-stop."""
+        self.pid = pid
+        super().__init__(
+            f"ChunkHound daemon (pid={pid}) may still be working on the database. "
+            "Retry later, or stop that process by hand if it never finishes."
+        )
+
+
+@contextmanager
+def guard_force_stop(pid: int, path: Path) -> Iterator[None]:
+    """Refuse a hard kill unless new protected work can be kept out."""
+    try:
+        with work_lock.exclusive(path):
+            yield
+    except work_lock.WorkLockUnavailableError as error:
+        raise DaemonStopRefusedError(pid) from error
+
+
+def stop_pid(
+    pid: int, timeout: float = 10.0, work_lock_path: Path | None = None
+) -> bool:
     """Stop pid and wait for graceful termination plus force-kill fallback.
 
     ``timeout`` is the graceful-stop budget before escalation. If SIGTERM does
@@ -45,10 +75,18 @@ def stop_pid(pid: int, timeout: float = 10.0) -> bool:
       graceful: Process.terminate() (SIGTERM on POSIX, TerminateProcess on Windows)
       forceful: Process.kill()     (SIGKILL on POSIX, TerminateProcess on Windows)
     """
-    import psutil
-
     if not pid_alive(pid):
         return True
+    if sys.platform == "win32" and work_lock_path is not None:
+        with guard_force_stop(pid, work_lock_path):
+            return _stop_pid(pid, timeout, None)
+    return _stop_pid(pid, timeout, work_lock_path)
+
+
+def _stop_pid(pid: int, timeout: float, work_lock_path: Path | None) -> bool:
+    """Try graceful termination and escalate if the process does not exit."""
+    import psutil
+
     deadline = time.monotonic() + timeout
 
     # Phase 1: graceful terminate
@@ -70,6 +108,20 @@ def stop_pid(pid: int, timeout: float = 10.0) -> bool:
     # Phase 2: force kill — separate deadline so the OS process-state
     # update (running → zombie) is not starved by Phase 1 having
     # consumed the entire user-requested timeout.
+    guard = (
+        guard_force_stop(pid, work_lock_path)
+        if work_lock_path is not None
+        else nullcontext()
+    )
+    # A kill request can return before the process stops executing database work.
+    with guard:
+        return _kill_pid(pid)
+
+
+def _kill_pid(pid: int) -> bool:
+    """Request a hard stop and wait for the OS to report the process dead."""
+    import psutil
+
     try:
         psutil.Process(pid).kill()
     except psutil.NoSuchProcess:

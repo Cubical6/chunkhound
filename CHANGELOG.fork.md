@@ -48,6 +48,9 @@ wrote it.
 
 ## Fixed
 
+- **No forced daemon stop during database work** — Startup and indexing leave a daemon running while it is changing the database and tell you to retry later; an idle, stuck daemon can still be stopped (#33).
+- **Safe daemon shutdown during indexing** — The daemon keeps its database lock and registry entry until compaction or native indexing finishes, even when an idle or slow client stays connected (#33).
+- **Safe scan cancellation** — Stopping a directory scan now stops the indexing engine before Python reopens the database (#33, #191).
 - **Polling keeps existing files searchable** — Files missed by a truncated scan or a temporary access error stay indexed. Deleted and newly excluded files are still removed (#180).
 - **Imported code in research answers** — Both synthesis modes receive imported source code, not just its line markers (#182).
 - **Search path filters for research imports** — Research uses the same path matching as search, and imports outside the filter no longer count toward the file limit (#192).
