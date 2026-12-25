@@ -732,36 +732,6 @@ async def _simulate_index(args: argparse.Namespace, config: Config) -> None:
             base_dir, processed_patterns, exclude_patterns
         )
 
-    # Defensive: ensure simulate exactly mirrors real-flow ignore decisions.
-    # If no git repos are present and gitignore source is active, build a
-    # workspace-root engine that collects .gitignore rules from the tree
-    # (root + nested) and apply it once. This mirrors the sequential walker’s
-    # behavior for non-repo overlays and fixes edge cases where discovery took
-    # a path without the engine wired.
-    try:
-        sources = config.indexing.resolve_ignore_sources()
-        if "gitignore" in (sources or []):
-            from chunkhound.utils.ignore_engine import (
-                build_repo_aware_ignore_engine as _build_root_engine,
-            )
-            from chunkhound.utils.ignore_engine import (
-                detect_repo_roots as _detect_roots,
-            )
-
-            roots = _detect_roots(
-                base_dir, config.indexing.get_effective_config_excludes()
-            )
-            if not roots:
-                eng = _build_root_engine(
-                    root=base_dir,
-                    sources=["gitignore"],
-                    config_exclude=config.indexing.get_effective_config_excludes(),
-                )
-                files = [p for p in files if not eng.matches(p, is_dir=False)]
-    except Exception:
-        # Soft-fail; simulate is best-effort
-        pass
-
     # Respect config_file_size_threshold_kb for structured config languages to
     # mirror real indexing
     try:
