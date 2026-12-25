@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import re
 from datetime import datetime
-from textwrap import shorten
 
 from loguru import logger
 
@@ -17,107 +16,58 @@ from chunkhound.services import prompts
 _WEB_EXPANSION_TOKENS = 800
 _NUM_WEB_QUERIES = 3
 
-_EXCLUDE = r"(?<![^\s(\[{])-"
-# Inch marks come first, but a closed code snippet after a digit is a phrase.
-# Its closing quote must follow a letter or closing bracket; otherwise the quote
-# may open the next phrase. Consuming trailing hyphens avoids creating exclusions.
+# Group 2 is None for an inch mark (27"). A quote after a digit still opens a term
+# when it encloses code: Vue 3"<script setup>". An inch mark takes the hyphens after
+# it along, so clearing 27"-inch does not leave the exclusion -inch.
 _QUOTE_RE = re.compile(
     r'(?<=[\d¼½¾])"(?!\w|(?:--|</?|#\[?|[@$.])[A-Za-z][^"]*'
     r'(?<=[A-Za-z>)\]}])")-*|'
-    rf'((?:{_EXCLUDE})?(?:(?<![A-Za-z])[A-Za-z]+:)?)"([^"]*)"-*|'
-    r'"-*'
+    r'((?:(?<![^\s(\[{])-)?(?:(?<![A-Za-z])[A-Za-z]+:)?)"([^"]*)"'
 )
 
 
-def _terms(text: str) -> list[tuple[str, str]]:
-    return list(
-        dict.fromkeys(
-            (operator, term)
-            for operator, quoted in _QUOTE_RE.findall(text)
-            if (term := quoted.strip())
-        )
-    )
+def _quoted_terms(text: str) -> list[tuple[str, str]]:
+    """Return the operator (``-``, ``site:``) and text of each quoted term."""
+    return [
+        (operator, term)
+        for operator, quoted in _QUOTE_RE.findall(text)
+        if (term := quoted.strip())
+    ]
 
 
-def _repair_quotes(variant: str, query: str, terms: list[tuple[str, str]]) -> str:
-    required = {text for operator, text in terms if not operator}
-    excluded = {text for operator, text in terms if operator == "-"}
-    excluded_folded = {text.casefold() for text in excluded}
-    original = variant
-
-    if any(match[2] is None for match in _QUOTE_RE.finditer(variant)):
-        literals = "|".join(
-            rf'{re.escape(operator)}"\s*{re.escape(text)}\s*"'
-            for operator, text in terms
-        )
-        pieces = re.split(rf"(?<![\d¼½¾])({literals})", variant)
-        for index in range(0, len(pieces), 2):
-            pieces[index] = _QUOTE_RE.sub(
-                lambda match: " " if match[2] is None else match[0], pieces[index]
+def _restore_terms(variant: str, terms: list[tuple[str, str]]) -> str:
+    """Return the model query with every quoted term of the question in it."""
+    cleaned = _QUOTE_RE.sub(lambda m: " " if m[2] is None else m[0], variant)
+    if cleaned.count('"') % 2:
+        # Pairs are read left to right, so only the last quote is open. Words with a
+        # hyphen after it may be quoted flags; without the quote they would exclude.
+        head, _, tail = cleaned.rpartition('"')
+        cleaned = f"{head.rstrip('-')} {re.sub(r'(?<!\S)-\S*', ' ', tail)}"
+    for operator, term in terms:
+        if operator in ("", "-"):
+            # Requiring and excluding the same text would return no results.
+            opposite = "" if operator else "-"
+            text = re.escape(term)
+            cleaned = re.sub(
+                rf'(?<![^\s(\[{{]){opposite}(?:"\s*{text}\s*"-*|{text}(?!\S))',
+                " ",
+                cleaned,
+                flags=re.IGNORECASE,
             )
-        variant = "".join(pieces)
+    if cleaned != variant:
+        cleaned = " ".join(cleaned.split())
 
-    loose_terms = excluded | {f"-{text}" for text in required}
-    loose = "|".join(
-        re.escape(text) for text in sorted(loose_terms, key=len, reverse=True)
-    )
-    contradictions = rf"{_QUOTE_RE.pattern}|(?<!\S)({loose or '(?!)'})(?!\S)"
-
-    def remove_contradiction(match: re.Match[str]) -> str:
-        if match[3] is not None:
-            return " "
-        if match[2] is not None:
-            operator, text = match[1], match[2].strip()
-            if operator == "-" and text in required:
-                return " "
-            if (
-                not operator
-                and text.casefold() in excluded_folded
-                and text not in required
-            ):
-                return " "
-        return match[0]
-
-    variant = re.sub(contradictions, remove_contradiction, variant)
-    if not re.search(r"\w", variant):
-        excerpt = shorten(_QUOTE_RE.sub(" ", query), width=100, placeholder="")
-        variant = re.sub(contradictions, remove_contradiction, excerpt)
-    if variant != original:
-        variant = re.sub(
-            rf"{_QUOTE_RE.pattern}|(\s+)",
-            lambda match: " " if match[3] is not None else match[0],
-            variant,
-        ).strip()
-
-    # Check presence before appending, so overlapping terms stay independent.
-    kept = _terms(variant)
-    parts = [variant] if variant else []
-    for operator, text in terms:
-        if operator:
-            present = (operator, text) in kept
-        else:
-            present = any(text in value for op, value in kept if not op.startswith("-"))
-        if not present:
-            parts.append(f'{operator}"{text}"')
-    return " ".join(parts)
-
-
-def _distinct_queries(queries: list[str], current_year: int) -> list[str]:
-    occupied = set(queries)
-    seen: set[str] = set()
-    distinct: list[str] = []
-    for query in queries:
-        if query in seen:
-            # With three slots, at most one suffix is taken when a duplicate appears.
-            query = next(
-                query + suffix
-                for suffix in (f" {current_year}", " best practices")
-                if query + suffix not in occupied
-            )
-            occupied.add(query)
-        seen.add(query)
-        distinct.append(query)
-    return distinct
+    kept = _quoted_terms(cleaned)
+    missing = [
+        f'{operator}"{term}"'
+        for operator, term in terms
+        # A longer required phrase ("React 19.1" for "React 19") also counts.
+        if not any(
+            op == operator and (term == text or (not operator and term in text))
+            for op, text in kept
+        )
+    ]
+    return " ".join([cleaned, *missing]).strip()
 
 
 # JSON schema example values in the "Return JSON of the form:" line, not
@@ -204,13 +154,13 @@ async def expand_web_queries(
     """Generate exactly 3 DuckDuckGo-optimized queries from the raw input.
 
     Contract:
-    - Success: exactly 3 distinct queries. LLM-produced when possible; padded
-      from the raw ``query`` when the LLM returns fewer than 3. Duplicates
-      are made distinct by suffixing the duplicate itself.
-    - When the question contains quoted terms, keep complete pairs unless
-      directly contradicted and clean loose quotes and inch marks from model
-      variants. Append only missing terms in question order with their
-      original operators.
+    - Success: exactly 3 distinct queries — the shape the LLM prompt asks for
+      (primary + temporal + best-practices). LLM-produced when possible;
+      padded from the raw ``query`` (year-tagged, then best-practices) when
+      the LLM returns fewer than 3. Duplicates are made distinct with suffixes.
+    - When the question contains quoted terms, keep every model query.
+      Remove terms that contradict the question and unclear quotes, and
+      append missing quoted terms in question order with their operators.
     - When ``previous_query`` is set, the expansion prompt steers the LLM
       toward *new* dimensions relative to the prior topic. Empty string is
       coerced to ``None`` — no chaining, baseline prompt path.
@@ -272,20 +222,13 @@ async def expand_web_queries(
         return [query]
 
     queries = [q.strip() for q in raw_queries if isinstance(q, str) and q.strip()]
-    if queries:
-        queries = queries[:_NUM_WEB_QUERIES]
-        terms = _terms(query)
-        required = {text for operator, text in terms if not operator}
-        terms = [(op, text) for op, text in terms if op != "-" or text not in required]
-        if terms:
-            repaired = [_repair_quotes(q, query, terms) for q in queries]
-            repaired_count = sum(q != r for q, r in zip(queries, repaired))
-            if repaired_count:
-                logger.debug(f"Repaired {repaired_count} expansion variant(s)")
-            queries = repaired
-    else:
-        # The raw fallback isn't a model variant and must not be repaired.
+    if not queries:
         queries = [query]
+    else:
+        queries = queries[:_NUM_WEB_QUERIES]
+        terms = list(dict.fromkeys(_quoted_terms(query)))
+        if terms:
+            queries = [_restore_terms(q, terms) for q in queries]
 
     # Pad to exactly 3 using the raw query when the model returned fewer.
     while len(queries) < _NUM_WEB_QUERIES:
@@ -294,6 +237,13 @@ async def expand_web_queries(
         else:
             queries.append(f"{query} best practices")
 
-    queries = _distinct_queries(queries, current_year)
-    logger.debug(f"Websearch expanded into {len(queries)} queries: {queries}")
-    return queries
+    # Keep three searches: the search layer drops equal queries.
+    distinct: list[str] = []
+    for q in queries:
+        candidates = (q, f"{q} {current_year}", f"{q} best practices")
+        distinct.append(
+            next(candidate for candidate in candidates if candidate not in distinct)
+        )
+
+    logger.debug(f"Websearch expanded into {len(distinct)} queries: {distinct}")
+    return distinct
