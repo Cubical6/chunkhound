@@ -93,6 +93,18 @@ the user's approval.
 - After a pull request is merged, delete its branch on both sides and remove
   its worktree.
 
+## Known limits
+
+Every known limit in a pull request ends with one of these:
+
+- `tracked in #N`: an open fork issue covers it.
+- `no issue: <reason>`: a deliberate choice, a test gap or no visible effect.
+
+A limit with visibly wrong behaviour always needs an issue. Search the open
+issues first. If none covers it, show the issue draft together with the pull
+request draft, so the user approves both at once. A limit found later, in a
+review or a sync, follows the same rule.
+
 ## Nothing goes to upstream
 
 - Do not create issues, pull requests, comments, reviews or reactions on
