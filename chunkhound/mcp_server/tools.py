@@ -599,19 +599,23 @@ async def _resolve_commit_range(
     commit_hash: str | None,
     last_n_commits: int | None,
     services: DatabaseServices,
+    *,
+    needs_diff: bool = True,
 ) -> str | None:
-    """Resolve mutually-exclusive commit inputs to a single git revision range."""
+    """Validate commit selectors and resolve a revision range only if needed."""
     if sum(x is not None for x in [commit_range, commit_hash, last_n_commits]) > 1:
         raise ValueError(
             "Provide at most one of: commit_range, commit_hash, last_n_commits."
         )
+    if commit_hash is not None and not commit_hash.strip():
+        raise ValueError("commit_hash must not be empty.")
+    if last_n_commits is not None and last_n_commits <= 0:
+        raise ValueError("last_n_commits must be a positive integer.")
+    if not needs_diff:
+        return None
     if commit_hash is not None:
-        if not commit_hash.strip():
-            raise ValueError("commit_hash must not be empty.")
         return f"{commit_hash}^..{commit_hash}"
     if last_n_commits is not None:
-        if last_n_commits <= 0:
-            raise ValueError("last_n_commits must be a positive integer.")
         # Local import, like the other git_diff uses below, to avoid a circular
         # dependency with this module.
         from chunkhound.core.git_diff import resolve_last_n_commits_range
@@ -776,7 +780,11 @@ async def search_impl(
     offset = max(0, offset)
 
     effective_commit_range = await _resolve_commit_range(
-        commit_range, commit_hash, last_n_commits, services
+        commit_range,
+        commit_hash,
+        last_n_commits,
+        services,
+        needs_diff=type == "semantic" and vector_source != "db",
     )
 
     # The diff search path has no strategies, so it cannot honor one.
@@ -929,7 +937,11 @@ async def deep_research_impl(
     validate_research_prerequisites(embedding_manager, llm_manager)
 
     effective_commit_range = await _resolve_commit_range(
-        commit_range, commit_hash, last_n_commits, services
+        commit_range,
+        commit_hash,
+        last_n_commits,
+        services,
+        needs_diff=vector_source != "db",
     )
 
     scope_warning = await asyncio.to_thread(
