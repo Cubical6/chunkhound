@@ -19,7 +19,7 @@ import os
 from collections.abc import Callable
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, cast
@@ -1364,6 +1364,12 @@ class IndexingCoordinator(BaseService):
             # Pre-check the disk usage limit before the Rust pipeline starts.
             _pre_disk_error = self._check_disk_usage_limit()
             if _pre_disk_error:
+                with suppress(Exception):
+                    record_compaction = getattr(
+                        self._db, "record_compaction_outcome", None
+                    )
+                    if callable(record_compaction):
+                        record_compaction("skipped", "rust", reason=_pre_disk_error)
                 return {
                     "status": "disk_limit_exceeded",
                     "current_size_mb": _pre_disk_error.current_size_mb,
@@ -1727,7 +1733,8 @@ class IndexingCoordinator(BaseService):
         except NotImplementedError:
             return {"status": "skipped", "reason": "No compaction support"}
         except Exception as e:
-            log_if_not_mcp("error", f"Database compaction failed: {e}")
+            if not callable(getattr(self._db, "record_compaction_outcome", None)):
+                log_if_not_mcp("error", f"Database compaction failed: {e}")
             return {"status": "error", "error": str(e)}
 
         reduction_pct = (
@@ -1765,7 +1772,8 @@ class IndexingCoordinator(BaseService):
         except NotImplementedError:
             return {"status": "skipped", "compacted": False, "reason": "unsupported"}
         except Exception as e:
-            log_if_not_mcp("error", f"Database compact_if_needed failed: {e}")
+            if not callable(getattr(self._db, "record_compaction_outcome", None)):
+                log_if_not_mcp("error", f"Database compact_if_needed failed: {e}")
             return {"status": "error", "compacted": False, "error": str(e)}
 
     async def remove_file(self, file_path: str) -> int:
