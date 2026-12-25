@@ -58,6 +58,7 @@ async def _exercise_live_saves(root: Path) -> None:
         await _save_and_embed(
             coordinator, provider, path, functions, embedding_table, 0
         )
+        provider.ensure_all_hnsw_indexes()
         original_indexes = provider.get_existing_vector_indexes(embedding_table)
         assert original_indexes, "The initial save must create a real HNSW index"
 
