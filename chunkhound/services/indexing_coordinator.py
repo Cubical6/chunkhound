@@ -67,6 +67,7 @@ from chunkhound.utils.parent_watch import exit_when_parent_dies
 
 from .base_service import BaseService
 from .chunk_cache_service import ChunkCacheService
+from .empty_discovery import warn_on_empty_discovery
 from .parsed_file_result import ParsedFileResult
 from .progress_utils import _update_speed_field
 from .rust_incremental_precheck import RustRunPlan, plan_rust_run
@@ -1283,6 +1284,13 @@ class IndexingCoordinator(BaseService):
                 do_cleanup = False
             # else: the Rust pipeline owns orphan cleanup via its own diff
 
+            base_directory = self._db_base_directory(self._base_directory)
+            cleanup_scope = cleanup_scope_for(directory, base_directory)
+            if not files and not files.incomplete:
+                do_cleanup = await warn_on_empty_discovery(
+                    self._db, directory, base_directory, cleanup_scope, do_cleanup
+                )
+
             logger.debug(
                 f"Directory consistency: {len(files)} files discovered; "
                 f"orphan cleanup {'enabled' if do_cleanup else 'disabled'}"
@@ -1307,8 +1315,6 @@ class IndexingCoordinator(BaseService):
             # the Rust run has anything to write, BEFORE the database is handed
             # to Rust -- the handoff refuses every reader until Rust returns.
             # See chunkhound/services/rust_incremental_precheck.py.
-            base_directory = self._db_base_directory(self._base_directory)
-            cleanup_scope = cleanup_scope_for(directory, base_directory)
             rust_plan: RustRunPlan | None = None
             rust_do_cleanup = do_cleanup
             if not force_reindex:
