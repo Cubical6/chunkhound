@@ -74,7 +74,8 @@ async def test_overdue_embed_runs_after_deletes_and_before_changes(
     newer.mkdir()
     sent = _record_provider_calls(services, monkeypatch)
     # The wall clock steps back while the embed waits its full interval.
-    now = time.monotonic()
+    # Whole seconds: with a fraction, now + 60 - now can round to just below 60.
+    now = float(int(time.monotonic()))
     clock = SimpleNamespace(monotonic=lambda: now, time=time.time)
     monkeypatch.setattr(pipeline, "time", clock)
     service.request_embedding_coverage_refresh(reconciled=True)

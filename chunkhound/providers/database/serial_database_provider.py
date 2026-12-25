@@ -190,9 +190,15 @@ class SerialDatabaseProvider(ABC):
         """Return True when the Rust pipeline currently owns the database file."""
         return self._executor.is_rust_pipeline_in_progress()
 
-    def note_rust_pipeline_progress(self, phase: str) -> None:
-        """Record that the Rust run holding the file reported progress in phase."""
-        self._executor.note_rust_pipeline_progress(phase)
+    def note_rust_pipeline_progress(
+        self, phase: str, current: int = 0, total: int = 0, chunks: int = 0
+    ) -> None:
+        """Record progress from the Rust pipeline without submitting DB work."""
+        self._executor.note_rust_pipeline_progress(phase, current, total, chunks)
+
+    def rust_pipeline_status(self) -> dict[str, Any] | None:
+        """Return the active native run's snapshot without querying the database."""
+        return self._executor.rust_pipeline_status()
 
     def rust_pipeline_progress(self) -> tuple[float, str | None] | None:
         """Return (seconds since any stage's progress, its phase) in a Rust hold."""
