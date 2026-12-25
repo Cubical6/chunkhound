@@ -2641,13 +2641,9 @@ class TestAutoCompactionMaintenance:
 
         assert compact_calls == ["compact"]
 
-    def test_mcp_mode_suppresses_compaction_logs(
+    def test_mcp_mode_logs_completed_compaction(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Compaction log messages must be suppressed in MCP mode.
-
-        MCP uses stdout for JSON-RPC — leaked log output breaks protocol.
-        """
         monkeypatch.setenv("CHUNKHOUND_MCP_MODE", "1")
         buf = io.StringIO()
         sink_id = logger.add(buf, level="INFO")
@@ -2664,9 +2660,7 @@ class TestAutoCompactionMaintenance:
             logger.remove(sink_id)
 
         out = buf.getvalue()
-        assert "Compaction complete:" not in out, (
-            "MCP mode must suppress compaction log messages"
-        )
+        assert "Compaction complete:" in out
         assert "Fragmentation ratio" not in out, (
             "MCP mode must suppress fragmentation log messages"
         )
@@ -2695,10 +2689,9 @@ class TestAutoCompactionMaintenance:
             "CHUNKHOUND_MCP_MODE=0 must not suppress compaction logs"
         )
 
-    def test_mcp_mode_suppresses_compaction_failure_logs(
+    def test_mcp_mode_logs_compaction_failure(
         self, file_backed_db: DuckDBProvider, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """MCP mode must suppress compaction failure logs too."""
         monkeypatch.setenv("CHUNKHOUND_MCP_MODE", "1")
         buf = io.StringIO()
         sink_id = logger.add(buf, level="WARNING")
@@ -2715,13 +2708,12 @@ class TestAutoCompactionMaintenance:
             logger.remove(sink_id)
 
         out = buf.getvalue()
-        assert "Compaction failed" not in out
-        assert "simulated copy failure" not in out
+        assert "ERROR" in out
+        assert "Compaction failed (python): simulated copy failure" in out
 
-    def test_mcp_mode_suppresses_restore_failure_logs(
+    def test_mcp_mode_logs_backup_path_when_compaction_restore_fails(
         self, file_backed_db: DuckDBProvider, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """MCP mode must suppress restore-failure logs after compaction errors."""
         monkeypatch.setenv("CHUNKHOUND_MCP_MODE", "1")
         buf = io.StringIO()
         sink_id = logger.add(buf, level="WARNING")
@@ -2742,9 +2734,13 @@ class TestAutoCompactionMaintenance:
             logger.remove(sink_id)
 
         out = buf.getvalue()
-        assert "Compaction failed" not in out
-        assert "restore failed" not in out
-        assert "simulated restore failure" not in out
+        assert "Compaction failed (python): simulated copy failure" in out
+        assert "Compaction failed AND restore failed: simulated restore failure" in out
+        assert f"Backup at: {file_backed_db.db_path}.compact_backup" in out
+        last_failure = file_backed_db.compaction_status()["last_failure"]
+        assert last_failure is not None
+        assert last_failure["reason"] == "simulated copy failure"
+        assert last_failure["size_after"] is None
 
     def test_mcp_mode_surfaces_dropped_tables_on_stderr(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
