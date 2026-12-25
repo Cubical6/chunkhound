@@ -49,6 +49,7 @@ wrote it.
 
 ## Fixed
 
+- **Map names an HTTP 403** — When a provider answers HTTP 403, the C4 step reports and failed topic sections of `chunkhound map` say `refused (HTTP 403)` instead of "transient error" or an error without the status. The map keeps running, now also with Gemini, where a 403 stopped it (#229).
 - **Decision log path guard** — ChunkHound disables the log with one warning and no fallback if the log, its rotation file, or its lock file is the database, even through a hard link. Paths without `.jsonl` no longer work. The check runs at startup; replacing files or directories afterward can redirect the log (#89).
 - **Stopping during a file update keeps the old index entry** — When ChunkHound stops while it is storing a file, it now undoes that write and keeps the file's earlier chunks and embeddings. Before, the new chunks were stored without embeddings, and semantic search missed them until a later pass embedded them (#46).
 - **Edits keep the embeddings of unchanged code** — When a live update moves code without changing its text, ChunkHound now keeps its embedding and updates the line numbers, symbol and metadata. Before, one line added at the top of a file removed the embeddings of all code below it, and semantic search missed that code until it was embedded again. A directory scan still removes the embeddings of a changed file before it embeds the file again (#172).

@@ -755,6 +755,41 @@ async def test_temporary_error_after_a_split_is_reported_as_temporary(
     assert fallbacks == 0 and not outcome.fallback
 
 
+@pytest.mark.parametrize("persistent", [False, True])
+async def test_refusal_after_a_split_is_reported_and_step_continues(
+    fixture_repo, limited_manager, scripted, persistent
+):
+    write_sections(fixture_repo / "docs/arch.md")
+    state = {"calls": 0}
+
+    class RefusalError(Exception):
+        status_code = 403
+
+    def handler(prompt):
+        state["calls"] += 1
+        if state["calls"] == 1:
+            raise invalid_json_error()
+        if state["calls"] == 2 or persistent:
+            raise RuntimeError(
+                "LLM structured completion failed: Forbidden"
+            ) from RefusalError("Forbidden")
+        return component_answer(prompt)
+
+    scripted.answers["documented"] = handler
+    outcome, llm, fallbacks = await run_documented(
+        fixture_repo, limited_manager, ["docs/arch.md"]
+    )
+
+    report = next(line for line in llm.report_lines() if "C4 documented" in line)
+    assert "#2 refused (HTTP 403)" in report
+    assert state["calls"] > 2
+    if persistent:
+        assert "refused (HTTP 403), fallback" in report
+        assert fallbacks > 0 and outcome.fallback
+    else:
+        assert fallbacks == 0 and not outcome.fallback
+
+
 def schema_failure_quoting_document(prompt):
     """The real text of a CLI provider's schema failure, which quotes the answer."""
     try:
