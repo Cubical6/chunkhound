@@ -424,11 +424,13 @@ class SerialDatabaseProvider(ABC):
     async def store_file_result_async(
         self,
         file: File,
-        plan_chunks: Callable[[int, list[Chunk]], tuple[list[int], list[Chunk]]],
-    ) -> tuple[int, bool, list[Chunk]]:
+        plan_chunks: Callable[
+            [int, list[Chunk]], tuple[list[int], list[Chunk], list[Chunk]]
+        ],
+    ) -> tuple[int, bool, list[Chunk], list[Chunk]]:
         """Store one parsed file and its chunks in ONE executor submission."""
         return cast(
-            tuple[int, bool, list[Chunk]],
+            tuple[int, bool, list[Chunk], list[Chunk]],
             await self._execute_in_db_thread("store_file_result", file, plan_chunks),
         )
 
@@ -437,8 +439,10 @@ class SerialDatabaseProvider(ABC):
         conn: Any,
         state: dict[str, Any],
         file: File,
-        plan_chunks: Callable[[int, list[Chunk]], tuple[list[int], list[Chunk]]],
-    ) -> tuple[int, bool, list[Chunk]]:
+        plan_chunks: Callable[
+            [int, list[Chunk]], tuple[list[int], list[Chunk], list[Chunk]]
+        ],
+    ) -> tuple[int, bool, list[Chunk], list[Chunk]]:
         """Upsert a file and apply its chunk changes inside one transaction.
 
         One submission, so no transaction is ever open between executor ops: a
@@ -472,9 +476,11 @@ class SerialDatabaseProvider(ABC):
             else:
                 file_id = self._executor_insert_file(conn, state, file)
                 existing_chunks = []
-            delete_ids, to_insert = plan_chunks(file_id, existing_chunks)
+            delete_ids, to_update, to_insert = plan_chunks(file_id, existing_chunks)
             if delete_ids and hasattr(self, "_executor_delete_chunks_batch"):
                 self._executor_delete_chunks_batch(conn, state, delete_ids)
+            if to_update:
+                self._executor_update_chunks_batch(conn, state, to_update)
             inserted_ids = (
                 self._executor_insert_chunks_batch(conn, state, to_insert)
                 if to_insert
@@ -495,7 +501,13 @@ class SerialDatabaseProvider(ABC):
                         f"Rollback failed after storing {file.path}", exc_info=True
                     )
             raise
-        return file_id, bool(existing), inserted
+        return file_id, bool(existing), inserted, to_update
+
+    def _executor_update_chunks_batch(
+        self, conn: Any, state: dict[str, Any], chunks: list[Chunk]
+    ) -> None:
+        """Require providers to implement in-place writes before moving chunks."""
+        raise NotImplementedError("In-place chunk updates are not supported")
 
     async def get_file_by_path_async(
         self, path: str, as_model: bool = False
