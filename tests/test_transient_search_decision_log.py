@@ -66,6 +66,7 @@ async def test_commit_search_records_once_per_query_without_changing_results(
     )
     for record in records:
         assert record["event"] == "single_hop_search"
+        assert record["tool"] == "search"
         assert record["vector_source"] == "diff"
         assert record["strategy_reason"] == "diff"
         assert record["page_size"] == 3
