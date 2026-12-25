@@ -281,6 +281,7 @@ def test_neighbour_top_n_has_no_payload_or_hnsw_scan(
     db = indexed.db
     beta = indexed.ids["beta"]
     db.insert_embeddings_batch([_embedding(cid, _SOURCE) for cid in beta])
+    db.ensure_all_hnsw_indexes()
     assert db.execute_query(
         "SELECT index_name FROM pragma_hnsw_index_info() WHERE index_name = ?",
         [f"idx_hnsw_{_DIMS}"],
@@ -486,7 +487,7 @@ def test_scoped_neighbours_do_not_hash_vectors_from_mixed_models(
         [_embedding(cid, vec) for cid, vec in vectors.items()]
     )
     # The TOP_N plan test separately covers a live HNSW index.
-    plan_db.execute_query(f"DROP INDEX idx_hnsw_{_DIMS}")
+    plan_db.execute_query(f"DROP INDEX IF EXISTS idx_hnsw_{_DIMS}")
     table = f"embeddings_{_DIMS}"
     foreign_models = [f"model_{i}" for i in range(1, 12)]
     plan_db.execute_query(

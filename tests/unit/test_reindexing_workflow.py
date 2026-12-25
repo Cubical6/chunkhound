@@ -124,6 +124,7 @@ def test_large_batch_insert_preserves_custom_hnsw_index_identity(tmp_path: Path)
     )
     assert inserted == len(embeddings_data)
 
+    provider.ensure_all_hnsw_indexes()
     remaining_indexes = provider.execute_query(
         """
         SELECT index_name
