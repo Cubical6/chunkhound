@@ -496,7 +496,9 @@ class TestCompactDatabase:
                 db.compact_database()
         assert injecting["failed"]
 
-        def fail_plan(file_id: int, chunks: list[Chunk]) -> tuple[list[int], list[Chunk]]:
+        def fail_plan(
+            file_id: int, chunks: list[Chunk]
+        ) -> tuple[list[int], list[Chunk], list[Chunk]]:
             raise RuntimeError("plan failed")
 
         with pytest.raises(RuntimeError, match="plan failed"):
@@ -540,7 +542,7 @@ class TestCompactDatabase:
 
         def fail_plan(
             file_id: int, chunks: list[Chunk]
-        ) -> tuple[list[int], list[Chunk]]:
+        ) -> tuple[list[int], list[Chunk], list[Chunk]]:
             raise RuntimeError("plan failed")
 
         with pytest.raises(RuntimeError, match="plan failed"):
