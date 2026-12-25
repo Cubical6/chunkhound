@@ -1,7 +1,10 @@
 import asyncio
 from pathlib import Path
 from typing import Any
+from unittest.mock import create_autospec
 
+import httpx
+import openai
 import pytest
 
 from chunkhound.code_mapper import service as code_mapper_service
@@ -620,6 +623,50 @@ async def test_run_code_mapper_pipeline_retries_retryable_llm_error_once(
     assert result.poi_sections == []
     assert len(result.failed_poi_sections) == 1
     assert "LLM completion failed: rate limit" in result.failed_poi_sections[0][2]
+
+
+@pytest.mark.asyncio
+async def test_run_code_mapper_pipeline_stops_on_rejected_api_key(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    async def fake_overview(**_: Any) -> tuple[str, list[CodeMapperPOI]]:
+        return "overview", [CodeMapperPOI(mode="architectural", text="Observability")]
+
+    attempts = 0
+    response = httpx.Response(
+        401, request=httpx.Request("POST", "https://example.test/completions")
+    )
+
+    async def fake_deep_research(**_: Any) -> dict[str, Any]:
+        nonlocal attempts
+        attempts += 1
+        error = openai.AuthenticationError("", response=response, body=None)
+        raise RuntimeError(f"LLM completion failed: {error}") from error
+
+    monkeypatch.setattr(
+        code_mapper_service, "run_code_mapper_overview_hyde", fake_overview
+    )
+    monkeypatch.setattr(code_mapper_service, "run_deep_research", fake_deep_research)
+    monkeypatch.setattr(
+        code_mapper_service, "compute_db_scope_stats", lambda *_: (0, 0, set())
+    )
+
+    with pytest.raises(code_mapper_service.ApiKeyRejectedError, match="API key"):
+        await code_mapper_service.run_code_mapper_pipeline(
+            services=create_autospec(DatabaseServices, instance=True),
+            embedding_manager=EmbeddingManager(),
+            llm_manager=create_autospec(LLMManager, instance=True),
+            target_dir=tmp_path,
+            scope_path=tmp_path,
+            scope_label="scope",
+            path_filter=None,
+            comprehensiveness="low",
+            max_points=5,
+            out_dir=None,
+            poi_jobs=1,
+        )
+
+    assert attempts == 1
 
 
 @pytest.mark.asyncio
