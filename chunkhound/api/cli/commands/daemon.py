@@ -7,6 +7,8 @@ from datetime import datetime
 from pathlib import Path
 
 from chunkhound.core.config.config import Config
+from chunkhound.daemon.discovery import DaemonDiscovery
+from chunkhound.utils import work_lock
 
 
 def _startup_breadcrumb(message: str) -> None:
@@ -82,6 +84,7 @@ async def daemon_command(args: argparse.Namespace, config: Config) -> None:
             project_dir=project_dir,
         )
 
+    work_lock.configure(DaemonDiscovery(project_dir).get_work_lock_path())
     _startup_breadcrumb("phase completed: daemon_command")
     _startup_breadcrumb("phase started: daemon_run")
     await daemon.run()

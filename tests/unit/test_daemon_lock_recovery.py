@@ -520,7 +520,9 @@ class TestStopDaemon:
             result = discovery.stop_daemon(timeout=3.0)
 
         assert result is True
-        stop_pid.assert_called_once_with(12345, timeout=3.0)
+        stop_pid.assert_called_once_with(
+            12345, timeout=3.0, work_lock_path=discovery.get_work_lock_path()
+        )
         assert discovery.read_lock() is None
 
     def test_matching_process_identity_removes_registry_entry(self, tmp_path: Path):

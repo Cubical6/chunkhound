@@ -18,7 +18,7 @@ from chunkhound.core.config.config import Config
 from chunkhound.core.constants import EMBEDDING_MODEL_UPGRADES
 from chunkhound.core.embedding_model_drift import ModelDrift, format_drift_warning
 from chunkhound.core.utils.path_utils import get_relative_path_safe
-from chunkhound.daemon.process import pid_alive
+from chunkhound.daemon.process import DaemonStopRefusedError, pid_alive
 from chunkhound.registry import (
     configure_registry,
     create_indexing_coordinator,
@@ -192,7 +192,12 @@ async def _handle_daemon_lock_conflict(
         return False
 
     formatter.info(f"Stopping daemon (pid={pid})…")
-    if not await asyncio.to_thread(discovery.stop_daemon, timeout=10.0):
+    try:
+        stopped = await asyncio.to_thread(discovery.stop_daemon, timeout=10.0)
+    except DaemonStopRefusedError as error:
+        formatter.error(str(error))
+        return False
+    if not stopped:
         formatter.error(
             f"Daemon (pid={pid}) did not stop after a 10 s graceful timeout "
             "plus force-kill fallback. Aborting."

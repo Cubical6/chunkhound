@@ -101,6 +101,10 @@ class DatabaseProvider(Protocol):
         """
         ...
 
+    def refuse_new_compactions(self) -> None:
+        """Prevent new compactions without interrupting an active one."""
+        ...
+
     def is_compaction_in_progress(self) -> bool:
         """Return True while a compaction holds the database file."""
         ...
