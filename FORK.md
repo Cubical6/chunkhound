@@ -65,6 +65,14 @@ the user's approval.
 - Locally, before every commit: the smoke suite, plus the tests of what you
   changed (`make rust-test` when Rust code or the native extension changed).
   Do not run the full suite locally as a gate; CI does that.
+- Before you open or update a pull request that changes how PHP is parsed
+  (`chunkhound/parsers/`), run `uv run python scripts/fork_php_corpus.py`. It
+  parses WordPress and Drupal at a pinned commit with the parser of the merge
+  base and with your working tree, and lists every file that newly fails and
+  every symbol or import target that disappears or appears. Fix each newly
+  failing file, and explain the lost names in the pull request under "Tests".
+  It does not find a gap that was already there, nor the effect of a new
+  `tree-sitter-php` version: both sides use the installed one.
 - The ruleset `main: PR only` requires one check, `pr-checks`. That job fails
   unless every job of the pull request run succeeded, so a pull request with
   red CI cannot be merged. A new job that runs on pull requests must be added
