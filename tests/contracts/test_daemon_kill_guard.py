@@ -20,7 +20,6 @@ import duckdb
 import psutil
 import pytest
 
-import chunkhound_native as native
 from chunkhound.api.cli.commands import run as index_command
 from chunkhound.core.config.config import Config
 from chunkhound.core.exceptions import RustPipelineError
@@ -1027,6 +1026,8 @@ async def test_native_error_releases_guard_before_reconnect(
     indexed_db: DuckDBProvider,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import chunkhound_native as native
+
     gate = _Gate()
     connect = indexed_db.connect
     set_ownership = indexed_db.set_rust_pipeline_in_progress
@@ -1068,6 +1069,8 @@ async def test_failed_rust_release_does_not_unlock_compaction(
     indexed_db: DuckDBProvider,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import chunkhound_native as native
+
     gate = _Gate()
     _pause_copy(indexed_db, monkeypatch, gate)
     native_start = Mock(

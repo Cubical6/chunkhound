@@ -15,7 +15,6 @@ from typing import Any
 import duckdb
 import pytest
 
-import chunkhound_native as native
 from chunkhound.core.config.config import Config
 from chunkhound.core.models import File
 from chunkhound.core.types import FilePath, Language, Timestamp
@@ -268,6 +267,8 @@ async def test_shutdown_keeps_publication_until_python_compaction_finishes(
 async def test_shutdown_drains_cancelled_rust_resync_without_starting_another_scan(
     serving_daemon: _ServingDaemon, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import chunkhound_native as native
+
     serving = serving_daemon
     expected = {"a.py": "def a():\n    return 1\n", "b.py": "def b():\n    return 2\n"}
     for path, code in expected.items():
