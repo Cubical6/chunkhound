@@ -3352,7 +3352,10 @@ class DuckDBProvider(SerialDatabaseProvider):
         content_hash: str | None,
         skip_reason: str,
     ) -> None:
-        """Upsert a file record with skip_reason to prevent re-scanning on next run."""
+        """Record a skip so the next run does not scan the file again.
+
+        Remove indexed content unless a matching hash confirms it is unchanged.
+        """
         self._execute_in_db_thread_sync(
             "record_skipped_file",
             path,
@@ -3378,30 +3381,52 @@ class DuckDBProvider(SerialDatabaseProvider):
         content_hash: str | None,
         skip_reason: str,
     ) -> None:
-        """Executor method for record_skipped_file - runs in DB thread."""
-        conn.execute(
-            """
-            INSERT INTO files
-                (path, name, extension, size, modified_time, content_hash, language, skip_reason)
-            VALUES (?, ?, ?, ?, to_timestamp(?), ?, ?, ?)
-            ON CONFLICT (path) DO UPDATE SET
-                size = EXCLUDED.size,
-                modified_time = EXCLUDED.modified_time,
-                content_hash = EXCLUDED.content_hash,
-                skip_reason = EXCLUDED.skip_reason,
-                updated_at = now()  -- CURRENT_TIMESTAMP parses as a column name in ON CONFLICT SET; use now() instead
-            """,
-            [
-                path,
-                name,
-                extension,
-                size,
-                clamp_mtime(mtime),
-                content_hash,
-                language,
-                skip_reason,
-            ],
-        )
+        """Record a skip and remove potentially stale indexed content atomically."""
+        owns_transaction = not state.get("transaction_active", False)
+        if owns_transaction:
+            self._executor_begin_transaction(conn, state)
+        try:
+            row = conn.execute(
+                "SELECT id, content_hash FROM files WHERE path = ?", [path]
+            ).fetchone()
+            # With matching hashes, the chunks still match the file and a later
+            # scan would not re-index it.
+            if row is not None and (not content_hash or content_hash != row[1]):
+                self._executor_delete_file_chunks(conn, state, row[0])
+            conn.execute(
+                """
+                INSERT INTO files
+                    (path, name, extension, size, modified_time, content_hash, language, skip_reason)
+                VALUES (?, ?, ?, ?, to_timestamp(?), ?, ?, ?)
+                ON CONFLICT (path) DO UPDATE SET
+                    size = EXCLUDED.size,
+                    modified_time = EXCLUDED.modified_time,
+                    content_hash = EXCLUDED.content_hash,
+                    skip_reason = EXCLUDED.skip_reason,
+                    updated_at = now()  -- CURRENT_TIMESTAMP parses as a column name in ON CONFLICT SET; use now() instead
+                """,
+                [
+                    path,
+                    name,
+                    extension,
+                    size,
+                    clamp_mtime(mtime),
+                    content_hash,
+                    language,
+                    skip_reason,
+                ],
+            )
+            if owns_transaction:
+                self._executor_commit_transaction(conn, state, force_checkpoint=False)
+        except BaseException:
+            if owns_transaction:
+                try:
+                    self._executor_rollback_transaction(conn, state)
+                except Exception:
+                    logger.opt(exception=True).warning(
+                        f"Rollback failed after recording skip for {path}"
+                    )
+            raise
 
     def delete_file_completely(self, file_path: str) -> bool:
         """Delete a file and all its chunks/embeddings completely - delegate to file repository."""

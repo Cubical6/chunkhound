@@ -48,6 +48,7 @@ wrote it.
 
 ## Fixed
 
+- **Skipped files no longer show stale search results** — When live indexing skips a file, for example because a config file grew past the size limit, its old content no longer appears in search.
 - **Search errors are no longer empty results** — CLI and MCP search explain when a regex is invalid and report database failures during regex or semantic search instead of saying there were no matches.
 - **Empty scan keeps indexed files** — Indexing now warns when it finds no files. If at least one indexed file in the scanned directory still exists or cannot be checked, for example after a wrong exclude, the index keeps its entries there instead of deleting them all; a directory whose indexed files are really gone is still cleaned up. If you exclude everything on purpose, the old entries therefore stay searchable until you delete the index database and index again, or a later scan finds at least one file (#116).
 - **Live saves no longer hang** — Repeated saves of a file no longer hang live updates. A save that replaces embeddings drops the vector index, and a later directory scan rebuilds it when safe, so adding embeddings after most were deleted no longer crashes the process. Searches may wait during the rebuild (#204).
