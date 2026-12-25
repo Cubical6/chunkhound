@@ -679,6 +679,13 @@ def walk_subtree_worker(
             not treat that as "this subtree has no files" (see inline comment
             at the `except RuntimeError` clause below).
     """
+    # The native scanner's name pruning starts below its scan root.
+    if (
+        subtree_path != root_directory
+        and subtree_path.name in _heavy_dirs_to_skip(patterns)
+    ):
+        return [], []
+
     errors = []
 
     try:
