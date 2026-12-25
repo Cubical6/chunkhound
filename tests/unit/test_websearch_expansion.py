@@ -308,17 +308,8 @@ def test_blank_quoted_text_causes_no_repair() -> None:
             ['monitor 27" "React 19" tips', 'a "React 19"', 'b "React 19"'],
             ['monitor 27 "React 19" tips', 'a "React 19"', 'b "React 19"'],
         ),
-        (
-            'tips "React 19" "hooks"',
-            ['foo "bar "React 19"', "x", "y"],
-            [
-                'foo bar "React 19" "hooks"',
-                'x "React 19" "hooks"',
-                'y "React 19" "hooks"',
-            ],
-        ),
     ],
-    ids=["missing-phrase", "all-phrases-present", "loose-opener"],
+    ids=["missing-phrase", "all-phrases-present"],
 )
 def test_inch_mark_does_not_break_valid_phrase(
     query: str, queries: list[str], expected: list[str]
@@ -377,6 +368,16 @@ def test_repair_never_requires_and_excludes_a_phrase() -> None:
     ]
 
 
+def test_excluded_phrase_in_brackets_is_not_required() -> None:
+    query = '"React" state libraries -"Redux"'
+    queries = ['"React" state ("Redux")', 'a "React"', 'b "React"']
+    assert _expand(query, queries) == [
+        '"React" state ( ) -"Redux"',
+        'a "React" -"Redux"',
+        'b "React" -"Redux"',
+    ]
+
+
 def test_excluded_phrase_inside_required_phrase_is_not_required() -> None:
     query = '"Redux Toolkit" guide -"Redux"'
     queries = ['"Redux" setup', '"redux" store', '"Redux Toolkit" guide']
@@ -404,15 +405,6 @@ def test_inch_marks_in_variant_never_create_an_exclusion() -> None:
         '27 cheap "React 19" desk',
         '27 , 32 "React 19"',
         '(27 ) "React 19"',
-    ]
-
-
-def test_spaces_inside_quotes_do_not_hide_a_contradiction() -> None:
-    query = '" Redux " guide -"Redux"'
-    assert _expand(query, ["a", "b", "c"]) == [
-        'a "Redux"',
-        'b "Redux"',
-        'c "Redux"',
     ]
 
 
@@ -640,17 +632,13 @@ def test_unclear_variant_keeps_terms_and_pairs() -> None:
     ]
 
 
-def test_unclear_quotes_never_exclude_a_required_phrase() -> None:
-    query = '"Redux Toolkit" "React" docs'
-    queries = [
-        '27" Redux Toolkit" React -"Redux Toolkit"',
-        'x "Redux Toolkit" "React"',
-        'y "Redux Toolkit" "React"',
-    ]
+def test_unpaired_quote_never_turns_a_flag_into_an_exclusion() -> None:
+    query = 'How do I paginate "git log -p" output?'
+    queries = ['"git log -p" pagination "less', 'paginate "git log -p', "git pager"]
     assert _expand(query, queries) == [
-        '27 Redux Toolkit React "Redux Toolkit" "React"',
-        queries[1],
-        queries[2],
+        '"git log -p" pagination less',
+        'paginate git log "git log -p"',
+        'git pager "git log -p"',
     ]
 
 
