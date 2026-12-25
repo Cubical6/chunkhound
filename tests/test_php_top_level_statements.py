@@ -125,3 +125,44 @@ async def test_includes_resolve_to_project_files(tmp_path, include):
     )
 
     assert resolved == [target]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("absolute", [False, True], ids=["relative", "absolute"])
+async def test_includes_outside_the_project_are_not_resolved(tmp_path, absolute):
+    project = tmp_path / "project"
+    project.mkdir()
+    outside = tmp_path / "secret.php"
+    outside.write_text("<?php\n")
+    path = outside.as_posix() if absolute else "../secret.php"
+
+    resolver = ImportResolverService(get_parser_factory())
+    resolved = await resolver.resolve_imports(
+        "index.php", f"<?php\nrequire '{path}';\n", project
+    )
+
+    assert resolved == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("symlink", [False, True], ids=["direct", "symlink"])
+async def test_parent_includes_inside_the_project_resolve(tmp_path, symlink):
+    project = tmp_path / "project"
+    target = project / "lib" / "db.php"
+    target.parent.mkdir(parents=True)
+    target.write_text("<?php\n")
+    (project / "sub").mkdir()
+    if symlink:
+        link = tmp_path / "link"
+        try:
+            link.symlink_to(project, target_is_directory=True)
+        except OSError:
+            pytest.skip("symlinks unavailable")
+        project = link
+
+    resolver = ImportResolverService(get_parser_factory())
+    resolved = await resolver.resolve_imports(
+        "sub/a.php", "<?php\nrequire '../lib/db.php';\n", project
+    )
+
+    assert resolved == [target.resolve()]
