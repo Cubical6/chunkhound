@@ -68,11 +68,18 @@ class RealtimePathFilter:
         self._ignore_engine_degraded = False
         self._ignore_engine_degraded_warned = False
         self._include_patterns: list[str] | None = None
+        self._heavy_dirs: set[str] = set()
         self._extension_filter: tuple[frozenset[str], frozenset[str]] | None = None
         self._include_degraded = False
         self._include_degraded_warned = False
         self._pattern_cache: dict[str, Any] = {}
         self._settings = settings or RealtimePathFilterSettings.from_config(config)
+        self._check_parent_ignores = self._settings is not None and (
+            self._settings.gitignore_backend in ("libgit2", "rust-libgit2")
+            or any(
+                pattern.startswith("!") for pattern in self._settings.config_excludes
+            )
+        )
         self._root = self._resolve_root(config=config, root_path=root_path)
         # The root as given (normalized, links not resolved) and as the ignore
         # engine sees it (resolved); see _engine_path.
@@ -205,32 +212,40 @@ class RealtimePathFilter:
         return target == self._engine_path(file_path) or self._admits(target, settings)
 
     def _admits(self, file_path: Path, settings: RealtimePathFilterSettings) -> bool:
-        """The policy for ``file_path`` where it sits: ignore rules, then includes."""
+        """Admit an included file only if the scanner could reach it."""
         # A match rejects the file, and so does a policy that cannot be evaluated.
         if self._ignore_rule_matches(file_path, is_dir=False) is not False:
             return False
+        return self._matches_includes(file_path, settings) and self._parents_admit(
+            file_path
+        )
 
+    def _matches_includes(
+        self, file_path: Path, settings: RealtimePathFilterSettings
+    ) -> bool:
+        """Apply the include patterns and the extension policy."""
         if self._include_degraded:
             return False
 
         try:
             if self._include_patterns is None:
                 from chunkhound.utils.file_patterns import (
+                    _heavy_dirs_to_skip,
                     normalize_include_patterns,
                     prepare_extension_filter,
                 )
 
-                if settings.include_patterns is None:
-                    return self._language_fallback(file_path)
-
-                includes = list(settings.include_patterns)
+                includes = list(settings.include_patterns or ())
                 self._include_patterns = normalize_include_patterns(includes)
+                self._heavy_dirs = set(_heavy_dirs_to_skip(self._include_patterns))
                 # Prepared once here because should_index() runs per filesystem
                 # event — re-summarizing patterns per call would be wasteful.
                 self._extension_filter = prepare_extension_filter(
                     self._include_patterns
                 )
 
+            if settings.include_patterns is None:
+                return self._language_fallback(file_path)
             if not self._include_patterns:
                 return False
 
@@ -256,6 +271,26 @@ class RealtimePathFilter:
             self._include_degraded = True
             self._warn_include_degraded_once(error)
             return False
+
+    def _parents_admit(self, file_path: Path) -> bool:
+        """Check every directory that discovery would descend through."""
+        try:
+            relative = self._engine_path(file_path).relative_to(self._engine_root)
+        except ValueError:
+            return True
+
+        # A config negation can mask an ignored ancestor in the file check.
+        # Libgit2 mode also misses ignored ancestors above the nearest repo.
+        for parent in relative.parents:
+            if not parent.parts:
+                break
+            if parent.name in self._heavy_dirs:
+                return False
+            if self._check_parent_ignores and self._ignore_rule_matches(
+                self._engine_root / parent, is_dir=True
+            ) is not False:
+                return False
+        return True
 
     def _warn_ignore_engine_degraded_once(self, error: Exception) -> None:
         if self._ignore_engine_degraded_warned:
