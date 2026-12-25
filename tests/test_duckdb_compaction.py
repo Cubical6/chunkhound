@@ -173,6 +173,15 @@ def _seed_embedding_dims_3(
     return file_id, chunk_id
 
 
+def _seed_additional_vectors(db: DuckDBProvider, chunk_id: int, count: int) -> None:
+    """Add surviving vectors for tests that require an immediate rebuild."""
+    db.execute_query(
+        "INSERT INTO embeddings_3 (chunk_id, provider, model, embedding) "
+        "SELECT ?, 'test', 'extra-' || n, [0.1, 0.2, 0.3] FROM range(?) r(n)",
+        [chunk_id, count],
+    )
+
+
 def _seed_embedding_dims_3_without_indexes(
     provider: DuckDBProvider, file_path: str = "dims3_copy.py"
 ) -> None:
@@ -3534,6 +3543,12 @@ def test_non_cosine_hnsw_metric_survives_index_rebuild(
         assert before[0]["metric"] == "l2sq"
 
         db._execute_in_db_thread_sync("delete_chunks_batch", [original_chunk_id])
+        assert not db.get_existing_vector_indexes()
+        assert db.execute_query("SELECT * FROM chunkhound_hnsw_rebuild") == [
+            {"index_name": "idx_hnsw_3", "table_name": "embeddings_3", "metric": "l2sq"}
+        ]
+        _seed_additional_vectors(db, second_chunk_id, 31)
+        db.ensure_all_hnsw_indexes()
 
         after = [i for i in db.get_existing_vector_indexes() if i["index_name"] == "idx_hnsw_3"]
         assert len(after) == 1
@@ -3604,7 +3619,7 @@ def test_pending_metric_wins_over_live_replacement(
     db.connect()
     try:
         _, deleted_chunk = _seed_embedding_dims_3(db)
-        _seed_embedding_dims_3(db, "survivor.py")
+        _, survivor = _seed_embedding_dims_3(db, "survivor.py")
         if "idx_hnsw_3" not in _fetch_index_names(path):
             pytest.skip("DuckDB HNSW indexes are unavailable in this environment")
         db.execute_query("DROP INDEX idx_hnsw_3")
@@ -3617,6 +3632,16 @@ def test_pending_metric_wins_over_live_replacement(
         if recovery == "delete":
             db.delete_chunks_batch([deleted_chunk])
             assert _fetch_scalar(path, "SELECT COUNT(*) FROM embeddings_3") == 1
+            assert not db.get_existing_vector_indexes()
+            assert db.execute_query("SELECT * FROM chunkhound_hnsw_rebuild") == [
+                {
+                    "index_name": "IDX_HNSW_3",
+                    "table_name": "EMBEDDINGS_3",
+                    "metric": " IP ",
+                }
+            ]
+            _seed_additional_vectors(db, survivor, 31)
+            db.ensure_all_hnsw_indexes()
             assert "chunkhound_hnsw_rebuild" not in _fetch_table_names(path)
         else:
             if recovery == "compact":
@@ -3838,6 +3863,7 @@ def test_search_and_delete_leave_pending_hnsw_rebuild_for_scan(
             {"chunk_id": survivor}
         ]
 
+        _seed_additional_vectors(reopened, survivor, 31)
         reopened.ensure_all_hnsw_indexes()
         indexes = reopened.get_existing_vector_indexes()
         assert [(i["index_name"], i["metric"]) for i in indexes] == [("custom_ip", "ip")]
@@ -3981,6 +4007,8 @@ def test_file_delete_rollback_restores_rows_without_metric_pragma(
 ) -> None:
     db = file_backed_db
     _, chunk_id = _seed_embedding_dims_3(db)
+    _, survivor = _seed_embedding_dims_3(db, "survivor.py")
+    _seed_additional_vectors(db, survivor, 31)
     if "idx_hnsw_3" not in _fetch_index_names(db.db_path):
         pytest.skip("DuckDB HNSW indexes are unavailable in this environment")
     db.execute_query("DROP INDEX idx_hnsw_3")
@@ -4009,7 +4037,7 @@ def test_file_delete_rollback_restores_rows_without_metric_pragma(
 
     assert db.get_file_by_path("dims3.py") is not None
     assert db.execute_query("SELECT id FROM chunks WHERE id = ?", [chunk_id])
-    assert _fetch_scalar(db.db_path, "SELECT COUNT(*) FROM embeddings_3") == 1
+    assert _fetch_scalar(db.db_path, "SELECT COUNT(*) FROM embeddings_3") == 33
     assert db.get_existing_vector_indexes() == original_indexes
     # A later delete can journal the same index again after successful rollback.
     assert db.delete_files_batch(["dims3.py"]) == 1
@@ -4024,7 +4052,8 @@ def test_interrupted_delete_rebuild_recovers_exact_index_on_scan_replay(
     db.connect()
     try:
         _, chunk_id = _seed_embedding_dims_3(db)
-        _seed_embedding_dims_3(db, "survivor.py")
+        _, survivor = _seed_embedding_dims_3(db, "survivor.py")
+        _seed_additional_vectors(db, survivor, 31)
         if "idx_hnsw_3" not in _fetch_index_names(db_path):
             pytest.skip("DuckDB HNSW indexes are unavailable in this environment")
         db.execute_query("DROP INDEX idx_hnsw_3")
@@ -4055,7 +4084,7 @@ def test_interrupted_delete_rebuild_recovers_exact_index_on_scan_replay(
         assert reopened.get_existing_vector_indexes() == []
         reopened.ensure_all_hnsw_indexes()
         assert reopened.get_existing_vector_indexes() == original_indexes
-        expected = 2 if operation == "delete_files" else 1
+        expected = 33 if operation == "delete_files" else 32
         assert _fetch_scalar(db_path, "SELECT COUNT(*) FROM embeddings_3") == expected
     finally:
         reopened.disconnect()
@@ -4110,7 +4139,11 @@ def test_unreadable_non_cosine_metric_never_silently_changes_on_rebuild(
     db.connect()
     try:
         _, chunk_id = _seed_embedding_dims_3(db)
-        _seed_embedding_dims_3(db, "survivor.py")
+        _, survivor = _seed_embedding_dims_3(db, "survivor.py")
+        can_rebuild = custom_name and pragma_failure != "unsupported"
+        extra_vectors = 31 if can_rebuild and operation != "compact" else 0
+        if extra_vectors:
+            _seed_additional_vectors(db, survivor, extra_vectors)
         if "idx_hnsw_3" not in _fetch_index_names(db.db_path):
             pytest.skip("DuckDB HNSW indexes are unavailable in this environment")
         db.execute_query("DROP INDEX idx_hnsw_3", [])
@@ -4125,7 +4158,6 @@ def test_unreadable_non_cosine_metric_never_silently_changes_on_rebuild(
             [],
         )
 
-        can_rebuild = custom_name and pragma_failure != "unsupported"
         with monkeypatch.context() as patch:
             _fake_metric_pragma(db, patch, pragma_failure)
             if operation == "delete_chunks":
@@ -4153,7 +4185,7 @@ def test_unreadable_non_cosine_metric_never_silently_changes_on_rebuild(
         expected = 2 if operation == "compact" else 1
         assert _fetch_scalar(db.db_path, "SELECT COUNT(*) FROM chunks") == expected
         embedding_count = _fetch_scalar(db.db_path, "SELECT COUNT(*) FROM embeddings_3")
-        assert embedding_count == expected
+        assert embedding_count == expected + extra_vectors
     finally:
         db.disconnect()
 
