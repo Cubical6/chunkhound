@@ -54,12 +54,52 @@ def _debug_failure(action: str) -> None:
         pass
 
 
+def _rotation_path(path: Path) -> Path:
+    """Return the location of the previous log generation."""
+    return path.with_name(path.name + ".1")
+
+
+def _lock_path(path: Path) -> Path:
+    """Return the location of the sidecar used to coordinate writers."""
+    return path.with_name(path.name + ".lock")
+
+
+def _same_location(path: Path, other: Path) -> bool:
+    """Check resolved paths and detect hard links between existing files."""
+    return path == other or (path.exists() and other.exists() and path.samefile(other))
+
+
+def _database_conflict(config: Any, path: Path) -> str | None:
+    """Name the log file or sidecar that would touch the configured database."""
+    database = getattr(config, "database", None)
+    if database is None or database.path is None or str(database.path) == ":memory:":
+        return None
+
+    # A missing configured directory could become a legacy database file if
+    # logging creates a file at that location first.
+    database_paths = {
+        database.path.resolve(),
+        # Only resolve the location; get_db_path also validates LanceDB leftovers.
+        database._resolve_db_path(create_dirs=False).resolve(),
+    }
+    for role, candidate in (
+        ("log file", path),
+        ("rotation file", _rotation_path(path)),
+        ("lock file", _lock_path(path)),
+    ):
+        resolved = candidate.resolve()
+        if any(_same_location(resolved, db_path) for db_path in database_paths):
+            return role
+    return None
+
+
 def configure(config: Any, target_dir: Path) -> None:
     """Replace settings and reset lock contention; missing settings disable logging.
 
-    Paths must resolve inside the project's resolved .chunkhound directory.
-    Relative paths start at the project root. Configuration never creates
-    directories or opens the log; a refused path leaves logging disabled.
+    Relative paths start at the project root. The resolved log must stay inside
+    the project's log directory, use the JSON Lines suffix, and keep the database
+    separate from the log and its sidecars. Configuration never creates files
+    or directories; a refused path leaves logging disabled.
     """
     global _path, _max_size_bytes, _lock_timed_out
     with _lock:
@@ -81,6 +121,16 @@ def configure(config: Any, target_dir: Path) -> None:
                 logger.warning(
                     "Decision log disabled: path must be inside the project's "
                     "resolved .chunkhound directory (outside paths are refused)"
+                )
+                return
+            if path.suffix != ".jsonl":
+                logger.warning(
+                    "Decision log disabled: resolved path must end in .jsonl"
+                )
+                return
+            if conflict := _database_conflict(config, path):
+                logger.warning(
+                    "Decision log disabled: {} conflicts with the database", conflict
                 )
                 return
             _max_size_bytes = settings.max_size_mb * 1024 * 1024
@@ -275,9 +325,9 @@ def record(event: str, payload: Mapping[str, Any]) -> None:
             }
             line = json.dumps(_json_safe(data), default=str, allow_nan=False) + "\n"
             _mkdir_private(path.parent)
-            with _file_lock(path.with_name(path.name + ".lock")):
+            with _file_lock(_lock_path(path)):
                 if path.exists() and path.stat().st_size > _max_size_bytes:
-                    path.replace(path.with_name(path.name + ".1"))
+                    path.replace(_rotation_path(path))
                 flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
                 flags |= getattr(os, "O_NOFOLLOW", 0)
                 fd = os.open(path, flags, 0o600)

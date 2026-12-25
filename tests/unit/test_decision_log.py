@@ -19,6 +19,7 @@ from pydantic import ValidationError
 
 from chunkhound.core import decision_log
 from chunkhound.core.config.config import Config
+from chunkhound.core.config.database_config import DatabaseConfig
 from chunkhound.core.config.decision_log_config import DecisionLogConfig
 from chunkhound.version import __version__
 
@@ -548,6 +549,185 @@ def test_symlink_escape_disables_log_without_touching_target(tmp_path, symlink_k
     assert not (log_dir / "decisions.jsonl").exists()
 
 
+def _assert_log_path_refused(
+    config: SimpleNamespace,
+    project: Path,
+    reason: str,
+) -> None:
+    """Check that refusal clears an active log without creating files."""
+    enable(project)
+    files_before = set(project.rglob("*"))
+    messages: list[str] = []
+    handler = logger.add(lambda message: messages.append(str(message)), level="WARNING")
+    try:
+        decision_log.configure(config, project)
+        decision_log.record("first", {})
+        decision_log.record("second", {})
+    finally:
+        logger.remove(handler)
+    assert not decision_log.is_enabled()
+    assert len(messages) == 1
+    assert f"Decision log disabled: {reason}" in messages[0]
+    assert set(project.rglob("*")) == files_before
+
+
+@pytest.mark.parametrize(
+    ("database_file", "log_file", "hard_link", "reason"),
+    [
+        pytest.param(
+            "db/chunks.db",
+            "db/chunks.db",
+            None,
+            "resolved path must end in .jsonl",
+            id="default-database",
+        ),
+        pytest.param(
+            "db/chunks.db",
+            "d.jsonl",
+            "d.jsonl",
+            "log file conflicts with the database",
+            id="hard-linked-log",
+        ),
+        pytest.param(
+            "index.jsonl",
+            "index.jsonl",
+            None,
+            "log file conflicts with the database",
+            id="jsonl-database",
+        ),
+        pytest.param(
+            "d.jsonl.1",
+            "d.jsonl",
+            None,
+            "rotation file conflicts with the database",
+            id="rotation-file",
+        ),
+        pytest.param(
+            "db/chunks.db",
+            "d.jsonl",
+            "d.jsonl.1",
+            "rotation file conflicts with the database",
+            id="hard-linked-rotation",
+        ),
+        pytest.param(
+            "d.jsonl.lock",
+            "d.jsonl",
+            None,
+            "lock file conflicts with the database",
+            id="lock-file",
+        ),
+    ],
+)
+def test_log_path_conflicts_leave_database_untouched(
+    tmp_path: Path,
+    database_file: str,
+    log_file: str,
+    hard_link: str | None,
+    reason: str,
+) -> None:
+    log_dir = tmp_path / ".chunkhound"
+    db_path = log_dir / database_file
+    db_path.parent.mkdir(parents=True)
+    original = b"x" * (1024 * 1024 + 1)
+    db_path.write_bytes(original)
+    if hard_link is not None:
+        try:
+            (log_dir / hard_link).hardlink_to(db_path)
+        except (OSError, NotImplementedError):
+            pytest.skip("hard links unavailable")
+    path = log_dir / log_file
+    if path.with_name(path.name + ".1").exists():
+        path.write_bytes(b"y" * len(original))
+
+    config = SimpleNamespace(
+        database=DatabaseConfig(
+            path=db_path.parent if database_file == "db/chunks.db" else db_path
+        ),
+        decision_log=DecisionLogConfig(enabled=True, path=path, max_size_mb=1),
+    )
+    _assert_log_path_refused(config, tmp_path, reason)
+    assert db_path.read_bytes() == original
+
+
+def test_database_conflict_warns_once_despite_stale_lancedb(tmp_path: Path) -> None:
+    log_dir = tmp_path / ".chunkhound"
+    (log_dir / "lancedb.lancedb").mkdir(parents=True)
+    db_path = log_dir / "index.jsonl"
+    original = b"database content"
+    db_path.write_bytes(original)
+    config = SimpleNamespace(
+        database=DatabaseConfig(path=db_path),
+        decision_log=DecisionLogConfig(enabled=True, path=db_path),
+    )
+    _assert_log_path_refused(config, tmp_path, "log file conflicts with the database")
+    assert db_path.read_bytes() == original
+
+
+def test_default_log_writes_despite_leftover_lancedb(tmp_path: Path) -> None:
+    log_dir = tmp_path / ".chunkhound"
+    db_dir = log_dir / "db"
+    (db_dir / "lancedb.lancedb").mkdir(parents=True)
+    config = SimpleNamespace(
+        database=DatabaseConfig(path=db_dir),
+        decision_log=DecisionLogConfig(enabled=True),
+    )
+    decision_log.configure(config, tmp_path)
+    assert decision_log.is_enabled()
+    decision_log.record("search", {})
+    assert json.loads((log_dir / "decisions.jsonl").read_text())["event"] == "search"
+    assert not (db_dir / "chunks.db").exists()
+
+
+def test_log_cannot_create_file_at_uninitialized_database_path(tmp_path: Path) -> None:
+    path = tmp_path / ".chunkhound" / "x.jsonl"
+    config = SimpleNamespace(
+        database=DatabaseConfig(path=path),
+        decision_log=DecisionLogConfig(enabled=True, path=path),
+    )
+    _assert_log_path_refused(config, tmp_path, "log file conflicts with the database")
+
+
+@pytest.mark.parametrize("via_symlink", [False, True])
+def test_log_refuses_resolved_filename_without_jsonl(
+    tmp_path: Path, via_symlink: bool
+) -> None:
+    log_dir = tmp_path / ".chunkhound"
+    path = log_dir / "daemon.log"
+    if via_symlink:
+        log_dir.mkdir()
+        link = log_dir / "alias.jsonl"
+        try:
+            link.symlink_to(path)
+        except (OSError, NotImplementedError):
+            pytest.skip("symlinks unavailable")
+        path = link
+    config = SimpleNamespace(
+        database=DatabaseConfig(path=log_dir / "db"),
+        decision_log=DecisionLogConfig(enabled=True, path=path),
+    )
+    _assert_log_path_refused(config, tmp_path, "resolved path must end in .jsonl")
+
+
+@pytest.mark.parametrize("log_file", [None, ".chunkhound/db/custom.jsonl"])
+def test_log_can_share_database_directory(tmp_path: Path, log_file: str | None) -> None:
+    db_path = tmp_path / ".chunkhound" / "db" / "chunks.db"
+    db_path.parent.mkdir(parents=True)
+    original = b"database content"
+    db_path.write_bytes(original)
+    config = SimpleNamespace(
+        database=DatabaseConfig(path=db_path.parent),
+        decision_log=DecisionLogConfig(
+            enabled=True, path=Path(log_file) if log_file is not None else None
+        ),
+    )
+    decision_log.configure(config, tmp_path)
+    assert decision_log.is_enabled()
+    decision_log.record("search", {})
+    path = tmp_path / (log_file or ".chunkhound/decisions.jsonl")
+    assert json.loads(path.read_text())["event"] == "search"
+    assert db_path.read_bytes() == original
+
+
 def test_log_directory_itself_is_resolved_for_containment(tmp_path):
     storage = tmp_path / "storage"
     storage.mkdir()
@@ -557,10 +737,22 @@ def test_log_directory_itself_is_resolved_for_containment(tmp_path):
         (project / ".chunkhound").symlink_to(storage, target_is_directory=True)
     except (OSError, NotImplementedError):
         pytest.skip("symlinks unavailable")
-    enable(project, path=".chunkhound/logs/../custom.jsonl")
+    db_dir = project / ".chunkhound" / "db"
+    db_dir.mkdir()
+    db_path = db_dir / "chunks.db"
+    original = b"database content"
+    db_path.write_bytes(original)
+    config = SimpleNamespace(
+        database=DatabaseConfig(path=db_dir),
+        decision_log=DecisionLogConfig(
+            enabled=True, path=Path(".chunkhound/logs/../custom.jsonl")
+        ),
+    )
+    decision_log.configure(config, project)
     assert decision_log.is_enabled()
     decision_log.record("search", {})
     assert json.loads((storage / "custom.jsonl").read_text())["event"] == "search"
+    assert db_path.read_bytes() == original
 
 
 def test_environment_enables_log_through_config(tmp_path, monkeypatch):
