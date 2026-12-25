@@ -5,7 +5,11 @@ import json
 import multiprocessing
 import os
 import stat
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone
+from multiprocessing.synchronize import Event
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -53,7 +57,9 @@ def test_records_are_jsonl_with_common_fields_and_raw_payload(tmp_path):
     decision_log.record(
         "search", {"query": "waarom?\nvolgende regel", "path": Path("example")}
     )
-    decision_log.record("search", {"schema_version": 999, "event": "spoofed"})
+    decision_log.record(
+        "search", {"schema_version": 999, "event": "spoofed", "tool": "spoofed"}
+    )
     records = [json.loads(line) for line in path.read_text().splitlines()]
     assert len(records) == 2
     assert records[0]["query"] == "waarom?\nvolgende regel"
@@ -61,6 +67,7 @@ def test_records_are_jsonl_with_common_fields_and_raw_payload(tmp_path):
     for item in records:
         assert item["schema_version"] == 1
         assert item["event"] == "search"
+        assert item["tool"] == "search"
         assert item["trace_id"]
         assert item["parent_trace_id"] is None
         assert item["chunkhound_version"] == __version__
@@ -85,6 +92,7 @@ def test_nested_traces_link_and_restore_even_after_exception(tmp_path):
     assert nested["parent_trace_id"] == outer
     assert outside["trace_id"] not in (outer, inner)
     assert outside["parent_trace_id"] is None
+    assert all(item["tool"] == "search" for item in (first, nested, restored, outside))
 
 
 def test_concurrent_tasks_inherit_parent_without_leaking_traces(tmp_path):
@@ -96,17 +104,20 @@ def test_concurrent_tasks_inherit_parent_without_leaking_traces(tmp_path):
             decision_log.record("child", {})
 
     async def run():
-        with decision_log.trace() as parent:
+        with decision_log.trace(tool="websearch") as parent:
             await asyncio.gather(child(), child())
-            decision_log.record("parent", {})
-            return parent
+            decision_log.record("parent", {"tool": "spoofed"})
+        decision_log.record("outside", {})
+        return parent
 
     parent = asyncio.run(run())
-    first, second, last = map(json.loads, path.read_text().splitlines())
+    first, second, last, outside = map(json.loads, path.read_text().splitlines())
     assert first["parent_trace_id"] == second["parent_trace_id"] == parent
     assert first["trace_id"] != second["trace_id"]
     assert last["trace_id"] == parent
     assert last["parent_trace_id"] is None
+    assert first["tool"] == second["tool"] == last["tool"] == "websearch"
+    assert outside["tool"] == "search"
 
 
 def test_unwritable_path_does_not_fail_or_print(tmp_path, capsys):
@@ -158,6 +169,70 @@ def test_custom_log_inside_chunkhound_rotates_one_generation(tmp_path, absolute)
     ]
 
 
+def _hold_sidecar(lock_path: Path, acquired: Event, release: Event) -> None:
+    """Hold the sidecar until the parent signals release."""
+    with decision_log._file_lock(lock_path):
+        acquired.set()
+        if not release.wait(30):
+            raise TimeoutError("sidecar holder was not released")
+
+
+@contextmanager
+def _stalled_sidecar(path: Path) -> Iterator[None]:
+    """Keep another process in the critical section for the caller's checks."""
+    context = multiprocessing.get_context("spawn")
+    acquired, release = context.Event(), context.Event()
+    process = context.Process(
+        target=_hold_sidecar,
+        args=(path.with_name(path.name + ".lock"), acquired, release),
+    )
+    process.start()
+    try:
+        assert acquired.wait(30), "holder did not acquire the sidecar lock"
+        yield
+    finally:
+        release.set()
+        process.join(30)
+        if process.is_alive():
+            process.terminate()
+            process.join(1)
+    assert process.exitcode == 0
+
+
+def test_stalled_sidecar_drops_records_and_restores_brief_wait_after_recovery(
+    tmp_path: Path,
+) -> None:
+    path = enable(tmp_path)
+    path.parent.mkdir()
+    messages: list[str] = []
+    handler = logger.add(lambda message: messages.append(str(message)), level="DEBUG")
+    try:
+        with _stalled_sidecar(path):
+            started = time.monotonic()
+            for _ in range(50):
+                decision_log.record("dropped", {})
+            assert time.monotonic() - started < 2.5
+            assert not path.exists()
+    finally:
+        logger.remove(handler)
+    assert sum("Decision log write failed" in message for message in messages) == 50
+
+    decision_log.record("after", {})
+    (after,) = map(json.loads, path.read_text().splitlines())
+    assert after["event"] == "after"
+
+    with _stalled_sidecar(path):
+        started = time.monotonic()
+        decision_log.record("dropped again", {})
+        assert time.monotonic() - started >= 0.08
+
+        enable(tmp_path)
+        started = time.monotonic()
+        decision_log.record("dropped after reconfigure", {})
+        assert time.monotonic() - started >= 0.08
+    assert list(map(json.loads, path.read_text().splitlines())) == [after]
+
+
 def _write_process_records(project, role, rotating, release, started, finished):
     """Pause A at the filesystem rename boundary while B attempts to append."""
     path = enable(project)
@@ -172,6 +247,7 @@ def _write_process_records(project, role, rotating, release, started, finished):
 
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(decision_log, "_max_size_bytes", 16 * 1024)
+        patch.setattr(decision_log, "_LOCK_TIMEOUT_S", 30)
         if role == "A":
             patch.setattr(Path, "replace", pause_rotation)
         started.set()

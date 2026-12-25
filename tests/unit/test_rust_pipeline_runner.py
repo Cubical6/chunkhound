@@ -51,9 +51,15 @@ class FakeDatabaseProvider:
         self.rust_pipeline_active = active
         self.executor.set_rust_pipeline_in_progress(active)
 
-    def note_rust_pipeline_progress(self, phase: str) -> None:
-        """Delegate to the real executor, as the serial provider does."""
-        self.executor.note_rust_pipeline_progress(phase)
+    def note_rust_pipeline_progress(
+        self, phase: str, current: int = 0, total: int = 0, chunks: int = 0
+    ) -> None:
+        """Delegate progress to the real executor."""
+        self.executor.note_rust_pipeline_progress(phase, current, total, chunks)
+
+    def rust_pipeline_status(self) -> dict[str, Any] | None:
+        """Return the active native run's snapshot."""
+        return self.executor.rust_pipeline_status()
 
     def connect(self) -> None:
         self.connect_calls += 1
@@ -272,12 +278,27 @@ async def test_rust_run_progress_is_noted_without_progress_display(
     db = FakeDatabaseProvider(connected=True)
     noted: dict[str, tuple[float, str | None] | None] = {}
 
-    async def fake_run_rust_pipeline(
-        *args: object, **kwargs: Any
-    ) -> dict[str, object]:
+    async def fake_run_rust_pipeline(*args: object, **kwargs: Any) -> dict[str, object]:
         noted["before"] = db.executor.rust_pipeline_progress()
+        assert db.rust_pipeline_status() == {
+            "phase": None,
+            "last_progress_at": None,
+            "phases": {},
+        }
         kwargs["progress_callback"]("write-data", 1, 2, 10)
         noted["after"] = db.executor.rust_pipeline_progress()
+        status = db.rust_pipeline_status()
+        assert status is not None
+        assert status["phase"] == "write-data"
+        assert status["phases"] == {
+            "write-data": {
+                "completed": 1,
+                "total": 2,
+                "unit": "batches",
+                "total_is_estimate": False,
+                "chunks_committed": 10,
+            },
+        }
         return {}
 
     monkeypatch.setattr(runner_module, "run_rust_pipeline", fake_run_rust_pipeline)
@@ -291,6 +312,7 @@ async def test_rust_run_progress_is_noted_without_progress_display(
     idle_seconds, phase = after
     assert idle_seconds < 5
     assert phase == "write-data"
+    assert db.rust_pipeline_status() is None
 
 
 @pytest.mark.asyncio
@@ -299,7 +321,7 @@ async def test_progress_bridge_receives_phases_when_heartbeat_fails(monkeypatch)
     phases = ["parse", "write-data", "done"]
     displayed = []
 
-    def fail_heartbeat(phase):
+    def fail_heartbeat(phase: str, current: int, total: int, chunks: int) -> None:
         raise RuntimeError("heartbeat failed")
 
     async def fake_pipeline(*args, progress_callback, **kwargs):

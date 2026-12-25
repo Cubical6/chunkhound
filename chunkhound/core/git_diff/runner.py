@@ -175,20 +175,41 @@ async def _merge_base_octopus(cwd: Path | str, commits: list[str]) -> str | None
     return base if returncode == 0 and base else None
 
 
+def _first_parent_outside_window(rows: list[list[str]]) -> str | None:
+    """Find the first mainline commit outside the window, if reachable."""
+    first_parents = {row[0]: row[1] if len(row) > 1 else None for row in rows}
+    commit: str | None = rows[0][0]
+    while commit is not None and commit in first_parents:
+        commit = first_parents[commit]
+    return commit
+
+
+async def _count_commits(cwd: Path | str, revision: str) -> int | None:
+    """Count reachable commits for diagnostics without requiring success."""
+    try:
+        returncode, stdout, _ = await _run_git_capture(
+            cwd, "rev-list", "--count", revision
+        )
+    except TimeoutError:
+        return None
+    return int(stdout) if returncode == 0 else None
+
+
 async def resolve_last_n_commits_range(n: int, cwd: Path | str) -> str:
-    """Resolve ``last_n_commits=n`` to a revision range covering the last N commits.
+    """Resolve a revision range from a topological window of recent commits.
 
-    ``HEAD~N`` walks first parents only, so with merge commits it covers more
-    than N commits and, past the first-parent depth, does not exist at all.
-    Instead take the first N commits git reports in topological order and diff
-    HEAD against the commit just below that window.
+    ``HEAD~N`` follows only first parents, so it can cover more than N commits
+    after a merge and fails when N exceeds the first-parent depth.
 
-    The diff is a single two-endpoint (tree) diff, so it is exactly the N
-    commits whenever the window has one boundary commit. When merged branches
-    leave several, the closest common ancestor of them is used, and the range
-    can then include extra commits, from the merged branches or the
-    mainline. A request larger than the reachable history is clamped to the
-    full history, with a warning.
+    With one boundary commit, use it as the diff base. With several, use the
+    first commit outside the window on the tip's first-parent chain, falling
+    back to the boundaries' common ancestor or the empty tree if needed.
+    With no boundary, use the empty tree for full history or the oldest
+    visible edge for shallow history.
+
+    Warn if the range picks up extra commits from merged branches below the
+    window, or if a shallow edge in the window makes the changes uncertain.
+    A request larger than the reachable history is clamped with a warning.
     """
     rows = await _rev_list_parents(cwd, n)
     if not rows:
@@ -204,25 +225,37 @@ async def resolve_last_n_commits_range(n: int, cwd: Path | str) -> str:
         )
     window = {row[0] for row in rows}
     boundary = sorted({p for _, *parents in rows for p in parents if p not in window})
-    if not boundary:
-        # The window reaches the root commit, which has no `^`: diff the
-        # repository's empty tree against HEAD so the root commit is included.
-        # In a shallow clone the "root" is only the edge of the fetched
-        # history; its own changes are unknown, so diff from it instead.
-        if await _is_shallow_repository(cwd):
-            oldest = next(row[0] for row in reversed(rows) if len(row) == 1)
-            logger.warning(
-                "last_n_commits={} reaches the edge of a shallow clone; "
-                "using the history that is available",
-                n,
-            )
+    oldest = next((row[0] for row in reversed(rows) if len(row) == 1), None)
+    if oldest is not None and await _is_shallow_repository(cwd):
+        logger.warning(
+            "last_n_commits={} reaches the edge of a shallow clone; "
+            "changes from commits missing in the clone can be included or absent",
+            n,
+        )
+        if not boundary:
+            # The shallow "root" is only the fetched edge. Its own changes
+            # are unknown, so diff from it instead.
             return f"{oldest}..HEAD"
+    if not boundary:
+        # The root has no parent, so diff against the empty tree to include it.
         return f"{await _empty_tree_oid(cwd)}..HEAD"
     if len(boundary) == 1:
         return f"{boundary[0]}..HEAD"
-    base = await _merge_base_octopus(cwd, boundary)
+    base = _first_parent_outside_window(rows)
     if base is None:
-        return f"{await _empty_tree_oid(cwd)}..HEAD"
+        base = await _merge_base_octopus(cwd, boundary)
+    count_revision = f"{base}..HEAD" if base is not None else "HEAD"
+    if base is None:
+        base = await _empty_tree_oid(cwd)
+    count = await _count_commits(cwd, count_revision)
+    if count is not None and count > n:
+        logger.warning(
+            "last_n_commits={} covers {} commits from base {}; merged branches "
+            "add commits beyond the requested window",
+            n,
+            count,
+            base,
+        )
     return f"{base}..HEAD"
 
 

@@ -6,12 +6,16 @@ import random
 import re
 from typing import Any
 
+import httpx
+import openai
 import pytest
 from pydantic import BaseModel
 
 from chunkhound.code_mapper.c4.classify import ClassifyItem, classify, tally
 from chunkhound.code_mapper.c4.llm import C4Llm, RetryQueue, TransientStepError
+from chunkhound.code_mapper.c4.merge import TitleRequest, title_relations
 from chunkhound.code_mapper.c4.model import LockedClassification
+from chunkhound.code_mapper.service import ApiKeyRejectedError
 from chunkhound.llm_manager import LLMManager
 from tests.code_mapper.c4.conftest import ScriptedLLM
 from tests.code_mapper.c4.test_lockfile import sample_lock
@@ -27,6 +31,18 @@ def answer(**values: str | float | bool | None) -> dict[str, Any]:
 
 def items_from_prompt(prompt: str) -> list[dict[str, Any]]:
     return json.loads(prompt.split("\nItems:\n", 1)[1])
+
+
+def _wrapped_status_error(status: int, message: str = "") -> RuntimeError:
+    """Model the provider wrapper around a status reported by the SDK."""
+    response = httpx.Response(
+        status, request=httpx.Request("POST", "https://example.test/completions")
+    )
+    error_type = openai.AuthenticationError if status == 401 else openai.APIStatusError
+    sdk_error = error_type(message, response=response, body=None)
+    error = RuntimeError(f"LLM structured completion failed: {sdk_error}")
+    error.__cause__ = sdk_error
+    return error
 
 
 @pytest.mark.parametrize(
@@ -445,6 +461,9 @@ async def test_partial_votes_and_combined_missing_retry(c4_llm_manager, scripted
             ),
             "transient error",
         ),
+        pytest.param(_wrapped_status_error(403), "transient error", id="http-403"),
+        pytest.param(_wrapped_status_error(429), "transient error", id="http-429"),
+        pytest.param(_wrapped_status_error(503), "transient error", id="http-503"),
     ],
 )
 async def test_all_failed_rounds_fallback_per_item(
@@ -469,6 +488,57 @@ async def test_all_failed_rounds_fallback_per_item(
     assert llm.calls == 6
     line = next(line for line in llm.report_lines() if line.startswith("C4 classify:"))
     assert line.count(outcome) == 6
+
+
+@pytest.mark.parametrize("delayed", [False, True], ids=["initial", "delayed"])
+@pytest.mark.parametrize("message", ["", "Invalid API key"], ids=["empty", "key"])
+async def test_classify_rejected_api_key_aborts_without_fallback(
+    c4_llm_manager: LLMManager, scripted: ScriptedLLM, delayed: bool, message: str
+) -> None:
+    error = _wrapped_status_error(401, message)
+    scripted.answers["classify"] = TimeoutError() if delayed else error
+    llm = C4Llm(c4_llm_manager, concurrency=3, trial=False)
+    queue = RetryQueue()
+    items = [ClassifyItem("requests", "dependency", {})]
+    if delayed:
+        result = await classify(items, llm=llm, lock=None, retries=queue)
+        scripted.answers["classify"] = error
+        with pytest.raises(ApiKeyRejectedError, match="API key") as rejected:
+            await queue.drain()
+        assert not result
+    else:
+        with pytest.raises(ApiKeyRejectedError, match="API key") as rejected:
+            await classify(items, llm=llm, lock=None, retries=queue)
+    assert rejected.value.__cause__ is error
+    assert await queue.drain() == 0
+
+
+async def test_titles_propagate_rejected_api_key_without_fallback(
+    c4_llm_manager: LLMManager, scripted: ScriptedLLM
+) -> None:
+    error = _wrapped_status_error(401)
+    scripted.answers["titles"] = error
+    llm = C4Llm(c4_llm_manager, concurrency=1, trial=False)
+    queue = RetryQueue()
+    with pytest.raises(ApiKeyRejectedError, match="API key") as rejected:
+        await title_relations(
+            container="shop",
+            pending={
+                "fingerprint": TitleRequest(
+                    from_name="Orders",
+                    from_description="Handles orders.",
+                    to_name="Storage",
+                    to_description="Keeps data.",
+                    kinds={"import": 1},
+                    targets=("db/store.py",),
+                )
+            },
+            llm=llm,
+            retries=queue,
+        )
+    assert rejected.value.__cause__ is error
+    assert await queue.drain() == 0
+    assert llm.calls == 1
 
 
 @pytest.mark.parametrize("delayed", [False, True])
