@@ -16,28 +16,58 @@ from chunkhound.services import prompts
 _WEB_EXPANSION_TOKENS = 800
 _NUM_WEB_QUERIES = 3
 
-_QUOTE_RE = re.compile(r'"([^"]*)"')
+# Group 2 is None for an inch mark (27"). A quote after a digit still opens a term
+# when it encloses code: Vue 3"<script setup>". An inch mark takes the hyphens after
+# it along, so clearing 27"-inch does not leave the exclusion -inch.
+_QUOTE_RE = re.compile(
+    r'(?<=[\d¼½¾])"(?!\w|(?:--|</?|#\[?|[@$.])[A-Za-z][^"]*'
+    r'(?<=[A-Za-z>)\]}])")-*|'
+    r'((?:(?<![^\s(\[{])-)?(?:(?<![A-Za-z])[A-Za-z]+:)?)"([^"]*)"'
+)
 
 
-def _extract_quoted_phrases(q: str) -> list[str]:
-    """Inner contents of double-quoted substrings (excluding the quotes)."""
-    return _QUOTE_RE.findall(q)
+def _quoted_terms(text: str) -> list[tuple[str, str]]:
+    """Return the operator (``-``, ``site:``) and text of each quoted term."""
+    return [
+        (operator, term)
+        for operator, quoted in _QUOTE_RE.findall(text)
+        if (term := quoted.strip())
+    ]
 
 
-def _preserves_quotes(variant: str, user_quotes: list[str]) -> bool:
-    """Whether ``variant`` keeps every phrase in ``user_quotes`` inside its own quotes.
+def _restore_terms(variant: str, terms: list[tuple[str, str]]) -> str:
+    """Return the model query with every quoted term of the question in it."""
+    cleaned = _QUOTE_RE.sub(lambda m: " " if m[2] is None else m[0], variant)
+    if cleaned.count('"') % 2:
+        # Pairs are read left to right, so only the last quote is open. Words with a
+        # hyphen after it may be quoted flags; without the quote they would exclude.
+        head, _, tail = cleaned.rpartition('"')
+        cleaned = f"{head.rstrip('-')} {re.sub(r'(?<!\S)-\S*', ' ', tail)}"
+    for operator, term in terms:
+        if operator in ("", "-"):
+            # Requiring and excluding the same text would return no results.
+            opposite = "" if operator else "-"
+            text = re.escape(term)
+            cleaned = re.sub(
+                rf'(?<![^\s(\[{{]){opposite}(?:"\s*{text}\s*"-*|{text}(?!\S))',
+                " ",
+                cleaned,
+                flags=re.IGNORECASE,
+            )
+    if cleaned != variant:
+        cleaned = " ".join(cleaned.split())
 
-    Per-variant predicate — the caller filters bad variants individually
-    instead of discarding the whole batch. Partial preservation fails: a
-    variant that drops any quoted phrase from a multi-quote query is
-    rejected so padding can supply a quote-preserving replacement.
-    """
-    variant_quotes = _extract_quoted_phrases(variant)
-    if not variant_quotes:
-        return False
-    # Substring, not equality: a variant that quotes a tighter phrase (e.g.
-    # "React 19.1" for the user's "React 19") still preserves the intent.
-    return all(any(uq in vq for vq in variant_quotes) for uq in user_quotes)
+    kept = _quoted_terms(cleaned)
+    missing = [
+        f'{operator}"{term}"'
+        for operator, term in terms
+        # A longer required phrase ("React 19.1" for "React 19") also counts.
+        if not any(
+            op == operator and (term == text or (not operator and term in text))
+            for op, text in kept
+        )
+    ]
+    return " ".join([cleaned, *missing]).strip()
 
 
 # JSON schema example values in the "Return JSON of the form:" line, not
@@ -124,14 +154,13 @@ async def expand_web_queries(
     """Generate exactly 3 DuckDuckGo-optimized queries from the raw input.
 
     Contract:
-    - Success: exactly 3 queries — the shape the LLM prompt asks for
+    - Success: exactly 3 distinct queries — the shape the LLM prompt asks for
       (primary + temporal + best-practices). LLM-produced when possible;
       padded from the raw ``query`` (year-tagged, then best-practices) when
-      the LLM returns fewer than 3.
-    - Individual variants that drop the query's quoted phrases are filtered
-      out and the remainder is padded back up to 3 with the same
-      quote-preserving fallbacks. When every variant drops quotes, the raw
-      ``query`` seeds slot 0 and the pad fills slots 1-2 the same way.
+      the LLM returns fewer than 3. Duplicates are made distinct with suffixes.
+    - When the question contains quoted terms, keep every model query.
+      Remove terms that contradict the question and unclear quotes, and
+      append missing quoted terms in question order with their operators.
     - When ``previous_query`` is set, the expansion prompt steers the LLM
       toward *new* dimensions relative to the prior topic. Empty string is
       coerced to ``None`` — no chaining, baseline prompt path.
@@ -195,36 +224,26 @@ async def expand_web_queries(
     queries = [q.strip() for q in raw_queries if isinstance(q, str) and q.strip()]
     if not queries:
         queries = [query]
-    queries = queries[:_NUM_WEB_QUERIES]
+    else:
+        queries = queries[:_NUM_WEB_QUERIES]
+        terms = list(dict.fromkeys(_quoted_terms(query)))
+        if terms:
+            queries = [_restore_terms(q, terms) for q in queries]
 
-    # Filter variants that dropped quoted phrases.
-    # Runs before padding so the pad fallbacks — which interpolate the raw
-    # ``query`` and thus preserve its quotes — naturally fill any gaps.
-    user_quotes = _extract_quoted_phrases(query)
-    if user_quotes:
-        kept = [q for q in queries if _preserves_quotes(q, user_quotes)]
-        if not kept:
-            logger.warning(
-                "Websearch query expansion dropped quoted phrases in all "
-                "variants; padding from raw query"
-            )
-            queries = [query]
-        else:
-            if len(kept) < len(queries):
-                logger.debug(
-                    f"Filtered {len(queries) - len(kept)} expansion variant(s) "
-                    "that lost quoted phrases"
-                )
-            queries = kept
-
-    # Pad to exactly 3. Pads interpolate the raw ``query``, which is what
-    # lets the quote-preservation filter above rely on padding to fill
-    # dropped variants without losing quoted phrases.
+    # Pad to exactly 3 using the raw query when the model returned fewer.
     while len(queries) < _NUM_WEB_QUERIES:
         if len(queries) == 1:
             queries.append(f"{query} {current_year}")
         else:
             queries.append(f"{query} best practices")
 
-    logger.debug(f"Websearch expanded into {len(queries)} queries: {queries}")
-    return queries
+    # Keep three searches: the search layer drops equal queries.
+    distinct: list[str] = []
+    for q in queries:
+        candidates = (q, f"{q} {current_year}", f"{q} best practices")
+        distinct.append(
+            next(candidate for candidate in candidates if candidate not in distinct)
+        )
+
+    logger.debug(f"Websearch expanded into {len(distinct)} queries: {distinct}")
+    return distinct
