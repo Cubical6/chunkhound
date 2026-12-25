@@ -927,14 +927,20 @@ async def test_both_mode_pagination_stops_at_overfetch_pool() -> None:
 
     assert len(first) == len(last) == 10
     assert first_page["has_more"] is True
-    assert first_page["total"] == 50
+    assert first_page["total"] == last_page["total"] == 50
+    assert "corpus_total" not in first_page
+    assert "corpus_total" not in last_page
     assert last_page["has_more"] is False
     assert last_page["next_offset"] is None
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("page_size", [3, 7, 10])
-async def test_both_mode_next_offset_is_always_accepted(page_size) -> None:
+@pytest.mark.parametrize(
+    ("page_size", "offset", "total"), [(3, 0, 48), (7, 0, 49), (7, 1, 50), (10, 0, 50)]
+)
+async def test_both_mode_next_offset_is_always_accepted(
+    page_size: int, offset: int | None, total: int
+) -> None:
     """Following ``next_offset`` must never lead to a rejected request."""
     chunks = [
         make_chunk(f"symbol-{i}", start_line=i + 1, code=f"chunk {i}")
@@ -948,15 +954,20 @@ async def test_both_mode_next_offset_is_always_accepted(page_size) -> None:
         VectorCache(max_entries=0),
     )
 
-    offset: int | None = 0
     while offset is not None:
-        _, page = await service.search_semantic(
+        results, page = await service.search_semantic(
             "query", page_size=page_size, offset=offset
         )
-        [(_, many_page)] = await service.search_semantic_many(
+        [(many_results, many_page)] = await service.search_semantic_many(
             ["query"], page_size=page_size, offset=offset
         )
-        assert many_page["next_offset"] == page["next_offset"]
+        assert len(results) == len(many_results) == page_size
+        assert many_page == page
+        assert page["total"] == total
+        assert "corpus_total" not in page
+        assert page["next_offset"] == (
+            offset + page_size if offset + page_size < total else None
+        )
         offset = page["next_offset"]
 
 
@@ -1772,6 +1783,35 @@ async def test_total_rounds_the_window_down_to_whole_pages() -> None:
 
 
 @pytest.mark.asyncio
+async def test_total_is_stable_across_unaligned_pages() -> None:
+    service = _overflowing_service()
+
+    _, penultimate = await service.search_semantic("query", page_size=30, offset=1_940)
+    results, final = await service.search_semantic("query", page_size=30, offset=1_970)
+
+    assert len(results) == 30
+    assert penultimate["total"] == final["total"] == 2_000
+    assert penultimate["next_offset"] == 1_970
+    assert final["has_more"] is False
+    assert final["next_offset"] is None
+
+
+@pytest.mark.asyncio
+async def test_both_mode_regex_omits_corpus_total() -> None:
+    service = TransientSearchService(
+        make_original(),
+        stream_chunks([make_chunk("diff", code="target")]),
+        "both",
+        embedding_manager(),
+    )
+
+    results, pagination = await service.search_regex_async("target")
+
+    assert len(results) == pagination["total"] == 1
+    assert "corpus_total" not in pagination
+
+
+@pytest.mark.asyncio
 async def test_transient_regex_shares_the_servable_total_contract() -> None:
     chunks = [
         make_chunk(f"symbol-{i}", start_line=i + 1, code="target") for i in range(5_000)
@@ -1793,10 +1833,9 @@ async def test_transient_regex_shares_the_servable_total_contract() -> None:
 
 @pytest.mark.asyncio
 async def test_hybrid_both_keeps_its_snapshot_bounded_total() -> None:
-    """Both mode is already window-bounded; the contract must not shrink it."""
     chunks = [
         make_chunk(f"diff-{index}", file_path=f"diff-{index}.py", code="target")
-        for index in range(500)
+        for index in range(530)
     ]
     service = TransientSearchService(
         make_original(),
@@ -1806,10 +1845,14 @@ async def test_hybrid_both_keeps_its_snapshot_bounded_total() -> None:
         VectorCache(max_entries=0),
     )
 
-    _, pagination = await service.search_hybrid("query", page_size=300)
+    results, pagination = await service.search_hybrid(
+        "query", regex_pattern="target", page_size=30, offset=490
+    )
 
+    assert len(results) == 10
     assert pagination["total"] == 500
-    # A transient hybrid ranks a bounded snapshot, so it reports no corpus count.
+    assert pagination["has_more"] is False
+    assert pagination["next_offset"] is None
     assert "corpus_total" not in pagination
 
 
