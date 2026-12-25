@@ -9,6 +9,7 @@ from loguru import logger
 
 from chunkhound.core.git_diff import (
     resolve_last_n_commits_range,
+    runner,
     stream_git_diff_fragments,
 )
 
@@ -129,28 +130,69 @@ async def test_last_n_reaches_commits_past_first_parent_depth(merge_repo: Path):
     assert _files(diff) == {"c2.py", "f1.py", "f2.py", "m3.py"}
 
 
-async def test_window_with_two_boundary_commits_uses_their_common_ancestor(
-    merge_repo: Path,
-):
-    # The first three commits in topological order leave two boundary commits
-    # (f1 on the feature branch, c2 on main). The range then runs from their
-    # common ancestor and covers every commit above it.
-    commit_range = await resolve_last_n_commits_range(3, merge_repo)
+async def test_last_one_merge_diff_warns_about_extra_commits(merge_repo: Path):
+    base = _git(merge_repo, "rev-parse", "HEAD^1")
+    messages: list[str] = []
+    sink = logger.add(lambda message: messages.append(str(message)), level="WARNING")
+    try:
+        commit_range = await resolve_last_n_commits_range(1, merge_repo)
+    finally:
+        logger.remove(sink)
 
-    assert commit_range == f"{_git(merge_repo, 'rev-parse', 'main~2')}..HEAD"
-    assert _files(await _diff_text(commit_range, merge_repo)) == {
-        "f1.py",
-        "f2.py",
-        "m3.py",
-    }
+    assert commit_range == f"{base}..HEAD"
+    assert _files(await _diff_text(commit_range, merge_repo)) == {"f1.py", "f2.py"}
+    [warning] = messages
+    assert "last_n_commits=1" in warning
+    assert "3 commits" in warning
+    assert base in warning
+    assert "merged branches" in warning
+
+
+async def test_commit_count_timeout_preserves_merge_range_without_warning(
+    merge_repo: Path, monkeypatch: pytest.MonkeyPatch
+):
+    base = _git(merge_repo, "rev-parse", "HEAD^1")
+    run_git = runner._run_git_capture
+
+    async def run_git_with_count_timeout(
+        cwd: Path | str, *args: str
+    ) -> tuple[int, bytes, bytes]:
+        if args[:2] == ("rev-list", "--count"):
+            raise TimeoutError
+        return await run_git(cwd, *args)
+
+    monkeypatch.setattr(runner, "_run_git_capture", run_git_with_count_timeout)
+    messages: list[str] = []
+    sink = logger.add(lambda message: messages.append(str(message)), level="WARNING")
+    try:
+        commit_range = await resolve_last_n_commits_range(1, merge_repo)
+    finally:
+        logger.remove(sink)
+
+    assert commit_range == f"{base}..HEAD"
+    assert not any("merged branches" in message for message in messages)
+
+
+async def test_window_with_two_boundary_commits_uses_first_parent(merge_repo: Path):
+    # Topological order is M, f2, f1, m3, c2, c1. The window leaves m3 and c2
+    # as boundaries, but only m3 is on the tip's first-parent edge.
+    messages: list[str] = []
+    sink = logger.add(lambda message: messages.append(str(message)), level="WARNING")
+    try:
+        commit_range = await resolve_last_n_commits_range(3, merge_repo)
+    finally:
+        logger.remove(sink)
+
+    assert commit_range == f"{_git(merge_repo, 'rev-parse', 'HEAD^1')}..HEAD"
+    assert _files(await _diff_text(commit_range, merge_repo)) == {"f1.py", "f2.py"}
+    assert not messages
 
 
 async def test_window_ignores_commit_dates_when_they_disagree_with_the_graph(
     tmp_path: Path,
 ):
-    # The feature branch is dated after the merge (clock skew). The window is
-    # chosen by topology, so every commit of it is covered and nothing older
-    # than the branch point leaks in.
+    # The feature branch is dated after the merge, but topology still orders
+    # the commits M, f2, f1, m1, b, a, with m1 outside the window.
     _init(tmp_path)
     _commit(tmp_path, "a.py", 1)
     _commit(tmp_path, "b.py", 2)
@@ -171,13 +213,47 @@ async def test_window_ignores_commit_dates_when_they_disagree_with_the_graph(
 
     commit_range = await resolve_last_n_commits_range(3, tmp_path)
 
-    # Window {M, m1, f2} has two boundary commits (b and f1); the range runs
-    # from their common ancestor b, so f1 comes along with the window.
-    assert _files(await _diff_text(commit_range, tmp_path)) == {
-        "f1.py",
-        "f2.py",
-        "m1.py",
-    }
+    assert _files(await _diff_text(commit_range, tmp_path)) == {"f1.py", "f2.py"}
+
+
+async def test_last_one_merge_of_unrelated_histories_omits_mainline(tmp_path: Path):
+    _init(tmp_path)
+    _commit(tmp_path, "main.py", 1)
+    _git(tmp_path, "checkout", "--orphan", "feature")
+    _git(tmp_path, "rm", "-f", "main.py")
+    _commit(tmp_path, "feature.py", 2)
+    _git(tmp_path, "checkout", "main")
+    _git(tmp_path, "merge", "--allow-unrelated-histories", "-m", "merge", "feature")
+
+    commit_range = await resolve_last_n_commits_range(1, tmp_path)
+
+    assert _files(await _diff_text(commit_range, tmp_path)) == {"feature.py"}
+
+
+@pytest.mark.parametrize("n", [1, 2])
+async def test_shallow_merge_window_uses_mainline_base_and_warns_at_edge(
+    merge_repo: Path, tmp_path: Path, n: int
+):
+    clone = tmp_path / "shallow"
+    _git(tmp_path, "clone", "-q", "--depth", "2", merge_repo.as_uri(), str(clone))
+    messages: list[str] = []
+    sink = logger.add(lambda message: messages.append(str(message)), level="WARNING")
+    try:
+        commit_range = await resolve_last_n_commits_range(n, clone)
+    finally:
+        logger.remove(sink)
+
+    assert _files(await _diff_text(commit_range, clone)) == {"f1.py", "f2.py"}
+    # The second row is the shallow feature tip, while the mainline tip is
+    # still outside the window.
+    shallow_warnings = [message for message in messages if "shallow" in message]
+    if n == 1:
+        assert not shallow_warnings
+    else:
+        [warning] = shallow_warnings
+        assert "last_n_commits=2" in warning
+        assert "changes from commits missing in the clone" in warning
+        assert "included or absent" in warning
 
 
 async def test_shallow_clone_boundary_is_not_treated_as_the_root_commit(
