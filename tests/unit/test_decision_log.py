@@ -57,7 +57,9 @@ def test_records_are_jsonl_with_common_fields_and_raw_payload(tmp_path):
     decision_log.record(
         "search", {"query": "waarom?\nvolgende regel", "path": Path("example")}
     )
-    decision_log.record("search", {"schema_version": 999, "event": "spoofed"})
+    decision_log.record(
+        "search", {"schema_version": 999, "event": "spoofed", "tool": "spoofed"}
+    )
     records = [json.loads(line) for line in path.read_text().splitlines()]
     assert len(records) == 2
     assert records[0]["query"] == "waarom?\nvolgende regel"
@@ -65,6 +67,7 @@ def test_records_are_jsonl_with_common_fields_and_raw_payload(tmp_path):
     for item in records:
         assert item["schema_version"] == 1
         assert item["event"] == "search"
+        assert item["tool"] == "search"
         assert item["trace_id"]
         assert item["parent_trace_id"] is None
         assert item["chunkhound_version"] == __version__
@@ -89,6 +92,7 @@ def test_nested_traces_link_and_restore_even_after_exception(tmp_path):
     assert nested["parent_trace_id"] == outer
     assert outside["trace_id"] not in (outer, inner)
     assert outside["parent_trace_id"] is None
+    assert all(item["tool"] == "search" for item in (first, nested, restored, outside))
 
 
 def test_concurrent_tasks_inherit_parent_without_leaking_traces(tmp_path):
@@ -100,17 +104,20 @@ def test_concurrent_tasks_inherit_parent_without_leaking_traces(tmp_path):
             decision_log.record("child", {})
 
     async def run():
-        with decision_log.trace() as parent:
+        with decision_log.trace(tool="websearch") as parent:
             await asyncio.gather(child(), child())
-            decision_log.record("parent", {})
-            return parent
+            decision_log.record("parent", {"tool": "spoofed"})
+        decision_log.record("outside", {})
+        return parent
 
     parent = asyncio.run(run())
-    first, second, last = map(json.loads, path.read_text().splitlines())
+    first, second, last, outside = map(json.loads, path.read_text().splitlines())
     assert first["parent_trace_id"] == second["parent_trace_id"] == parent
     assert first["trace_id"] != second["trace_id"]
     assert last["trace_id"] == parent
     assert last["parent_trace_id"] is None
+    assert first["tool"] == second["tool"] == last["tool"] == "websearch"
+    assert outside["tool"] == "search"
 
 
 def test_unwritable_path_does_not_fail_or_print(tmp_path, capsys):

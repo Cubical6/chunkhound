@@ -48,6 +48,7 @@ wrote it.
 
 ## Fixed
 
+- **Decision log origin** — Every decision log record has a `tool` field (`search`, `code_research` or `websearch`), so web research, code research and commit searches can be told apart. Existing fields and `schema_version` are unchanged (#91).
 - **Decision log lock wait** — A process that stalls while holding the decision log lock no longer freezes the MCP server or a search: ChunkHound waits at most about 0.1 seconds, then skips records until the lock is free again (#90).
 - **Websearch quoted phrases** — Expanded searches keep model-generated queries and append missing quoted phrases instead of replacing them with the full question (#95).
 - **Unmatched paths with both vector sources** — Semantic `search` and `code_research` with `vector_source="both"` and no commit input now return the "matches no indexed file" error for a `path` that matches nothing, as with `db`, instead of an empty result or a research run. With a commit input nothing changes (#123).

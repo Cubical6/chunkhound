@@ -899,7 +899,10 @@ The file holds one JSON object per line. Every record has these fields:
 | `event` | Record type, see below |
 | `trace_id` | ID of the operation that wrote the record |
 | `parent_trace_id` | `trace_id` of the enclosing research run, or `null` |
+| `tool` | What the record belongs to: `code_research` or `websearch` for everything inside a research run, `search` for a search outside one. Records written before this field existed lack it |
 | `chunkhound_version` | ChunkHound version |
+
+`code_research` covers the MCP tool, `chunkhound research` and `chunkhound map`; `websearch` covers research over web pages.
 
 Each semantic search has its own `trace_id`. A search that runs inside a research run has the run's `trace_id` as its `parent_trace_id`, so you can group all searches of one run.
 
@@ -930,9 +933,9 @@ Each semantic search has its own `trace_id`. A search that runs inside a researc
 | `min_relevance` | The lowest score in the top-N fell below the floor | `multi_hop_min_relevance` |
 | `rerank_error` | The reranker failed; the search returns what it had | |
 
-**`single_hop_search`**: one record per semantic search without expansion. Fields: `query`, `page_size`, `has_path_filter`, `provider`, `model`, `strategy_reason` (`no_reranker` or `forced`), `n_returned`, `elapsed_s`. Commit-scoped semantic searches (CLI `--commit-range`, `--commit-hash`, `--last-n`, or MCP commit arguments) also emit this record, with `vector_source: "diff"` and `strategy_reason: "diff"`.
+**`single_hop_search`**: one record per semantic search without expansion. Fields: `query`, `page_size`, `has_path_filter`, `provider`, `model`, `strategy_reason` (`no_reranker` or `forced`), `n_returned`, `elapsed_s`. Searches over commits or web pages instead of the index also emit this record, with `vector_source: "diff"` and `strategy_reason: "diff"`. Use `tool` to tell them apart: `search` is a commit-scoped search (CLI `--commit-range`, `--commit-hash`, `--last-n`, or MCP commit arguments), `code_research` is research over commits, and `websearch` is research over web pages.
 
-**`research_run`**: one record per `code_research` call or `chunkhound research` run, also when the run fails.
+**`research_run`**: one record per research run, also when the run fails. `tool` tells code research (`code_research`) from web research (`websearch`).
 
 | Field | Description |
 |---|---|
