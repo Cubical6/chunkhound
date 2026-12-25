@@ -621,33 +621,51 @@ class IndexingCoordinator(BaseService):
             embeddings_generated = 0
             embedding_error = None
             if not skip_embeddings and self._embedding_provider:
-                if stats["chunks_needing_embeddings"]:
-                    # Generate embeddings
-                    # NOTE: Transaction management is handled internally by the database provider
-                    # to avoid transaction context issues during concurrent operations
+                pending = [
+                    (chunk.id, chunk.to_dict())
+                    for chunk in stats["chunks_needing_embeddings"]
+                ]
+                updated = {chunk.id: chunk for chunk in stats["updated_chunks"]}
+                if updated:
                     try:
-                        embeddings_generated = await self._generate_embeddings_batch(
-                            [
-                                (chunk.id, chunk.to_dict())
-                                for chunk in stats["chunks_needing_embeddings"]
-                            ]
+                        existing_ids = await asyncio.to_thread(
+                            self._db.get_existing_embeddings,
+                            list(updated),
+                            self._embedding_provider.name,
+                            self._embedding_provider.model,
                         )
-
-                        # Verify embeddings were actually generated
-                        expected_embeddings = len(stats["chunks_needing_embeddings"])
-                        if embeddings_generated < expected_embeddings:
-                            embedding_error = (
-                                f"Only generated {embeddings_generated}/{expected_embeddings} embeddings. "
-                                f"Some chunks may have empty content."
-                            )
-                            logger.warning(f"[IndexCoord] {embedding_error}")
                     except Exception as e:
                         embedding_error = str(e)
                         logger.error(
+                            f"Failed to check existing embeddings for {file_path}: {e}"
+                        )
+                    else:
+                        pending.extend(
+                            (chunk_id, chunk.to_dict())
+                            for chunk_id, chunk in updated.items()
+                            if chunk_id not in existing_ids
+                        )
+                if pending:
+                    try:
+                        embeddings_generated = await self._generate_embeddings_batch(
+                            pending
+                        )
+                    except Exception as e:
+                        embedding_error = embedding_error or str(e)
+                        logger.error(
                             f"Failed to generate embeddings for {file_path}: {e}"
                         )
-                        # Don't fail the entire operation if embeddings fail
-                        # File chunks are already committed and searchable via regex
+                        # File chunks are already committed and searchable via regex.
+                    else:
+                        expected_embeddings = len(pending)
+                        if embeddings_generated < expected_embeddings:
+                            message = (
+                                f"Only generated {embeddings_generated}/"
+                                f"{expected_embeddings} embeddings. "
+                                "Some chunks may have empty content."
+                            )
+                            embedding_error = embedding_error or message
+                            logger.warning(f"[IndexCoord] {message}")
 
             return_dict = {
                 "status": "success" if not stats["errors"] else "error",
@@ -970,6 +988,7 @@ class IndexingCoordinator(BaseService):
             "total_chunks": 0,
             "errors": [],
             "chunks_needing_embeddings": [],
+            "updated_chunks": [],
         }
 
         # Check disk usage limit before storing data
@@ -1063,17 +1082,19 @@ class IndexingCoordinator(BaseService):
                     language=result.language,
                     content_hash=getattr(result, "content_hash", None),
                 )
-                file_id, _, inserted = await self._db.store_file_result_async(
+                file_id, _, inserted, updated = await self._db.store_file_result_async(
                     file_model, partial(self._plan_chunk_changes, result.chunks)
                 )
 
                 # Track file_id for single-file case
                 file_ids.append(file_id)
                 logger.debug(
-                    f"Batch inserted {len(inserted)} chunks for file_id {file_id}"
+                    f"Batch inserted {len(inserted)} and updated {len(updated)} "
+                    f"chunks for file_id {file_id}"
                 )
                 stats["chunks_needing_embeddings"].extend(inserted)
-                stats["total_chunks"] += len(inserted)
+                stats["updated_chunks"].extend(updated)
+                stats["total_chunks"] += len(inserted) + len(updated)
                 # Count this file as processed successfully (stored or updated)
                 stats["total_files"] += 1
 
@@ -1680,27 +1701,26 @@ class IndexingCoordinator(BaseService):
         chunk_dicts: list[dict[str, Any]],
         file_id: int,
         existing_chunks: list[Chunk],
-    ) -> tuple[list[int], list[Chunk]]:
-        """Return (chunk ids to delete, chunks to insert) for one file.
+    ) -> tuple[list[int], list[Chunk], list[Chunk]]:
+        """Plan which chunks to delete, update in place, or insert.
 
         Pure Python: it runs on the database thread inside the provider's
-        store_file_result operation. Unchanged chunks keep their embeddings.
+        store_file_result operation. Preserve legacy in-place matches before
+        splitting chunks that still need to be matched or inserted.
         """
         new_chunks = [
             Chunk.from_dict({**chunk_data, "file_id": file_id})
             for chunk_data in chunk_dicts
         ]
         if not existing_chunks:
-            return [], self._validate_chunk_sizes(new_chunks)
-        chunk_diff = self._chunk_cache.diff_chunks(new_chunks, existing_chunks)
-        delete_ids = [
-            int(chunk.id)
-            for chunk in chunk_diff.deleted + chunk_diff.modified
-            if chunk.id is not None
-        ]
-        return delete_ids, self._validate_chunk_sizes(
-            chunk_diff.added + chunk_diff.modified
+            return [], [], self._validate_chunk_sizes(new_chunks)
+        chunk_diff = self._chunk_cache.diff_chunks(
+            new_chunks, existing_chunks, self._validate_chunk_sizes
         )
+        delete_ids = [
+            int(chunk.id) for chunk in chunk_diff.deleted if chunk.id is not None
+        ]
+        return delete_ids, chunk_diff.moved, chunk_diff.added
 
     async def get_stats(self) -> dict[str, Any]:
         """Get database statistics.
