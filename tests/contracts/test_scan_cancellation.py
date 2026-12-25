@@ -16,7 +16,6 @@ from typing import Any
 
 import pytest
 
-import chunkhound_native as native
 from chunkhound import pipeline_bridge
 from chunkhound.providers.database.duckdb_provider import DuckDBProvider
 from chunkhound.services.rust_pipeline_runner import (
@@ -71,6 +70,9 @@ def _watch_ownership(
     on_native_return: Callable[[], None] | None = None,
 ) -> threading.Event:
     """Guard resource release and optionally observe native exit on the worker."""
+    # Another test in this process can replace the module.
+    import chunkhound_native as native
+
     finished = threading.Event()
     constructor = native.IndexingPipeline
     connect = db.connect
