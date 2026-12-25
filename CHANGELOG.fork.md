@@ -48,6 +48,8 @@ wrote it.
 
 ## Fixed
 
+- **Rejected API key stops the map** — When a provider answers HTTP 401, the C4 steps and topic research of `chunkhound map` stop with an error that names the API key, instead of retrying and continuing with default values. Rate limits, timeouts and server errors are still retried (#175).
+- **Lost overrides named in the map lock error** — When `.chunkhound/map.lock.json` has another lock version, `chunkhound map` now says whether it is older, newer or has no valid version, and warns that deleting the file loses the manual work under `overrides` (#174).
 - **Decision log origin** — Every decision log record has a `tool` field (`search`, `code_research` or `websearch`), so web research, code research and commit searches can be told apart. Existing fields and `schema_version` are unchanged (#91).
 - **Decision log lock wait** — A process that stalls while holding the decision log lock no longer freezes the MCP server or a search: ChunkHound waits at most about 0.1 seconds, then skips records until the lock is free again (#90).
 - **Rolling release stays on the newest build** — Rerunning an older `Fork rolling release` run no longer moves `fork-latest`, its notes and its archives back to that older commit; the run skips publishing and shows a warning (#122).
