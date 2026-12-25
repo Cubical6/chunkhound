@@ -213,7 +213,10 @@ class PluggableResearchService(ProgressEmitterMixin):
         try:
             if not decision_log.is_enabled():
                 return await self._deep_research_impl(query, previous_query)
-            with decision_log.trace(), llm_usage_scope() as usage_scope:
+            with (
+                decision_log.trace(tool=self._tool_name),
+                llm_usage_scope() as usage_scope,
+            ):
                 started = monotonic()
                 payload: dict[str, Any] = {
                     "query": query,
