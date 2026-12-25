@@ -5,12 +5,14 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from chunkhound.core import decision_log
 from chunkhound.core.config.decision_log_config import DecisionLogConfig
+from chunkhound.core.config.research_config import ResearchConfig
+from chunkhound.embeddings import LocalEmbeddingResult
 from chunkhound.interfaces.llm_provider import LLMProvider, LLMResponse
 from chunkhound.llm_manager import LLMManager
 from chunkhound.services.research.factory import ResearchServiceFactory
@@ -21,6 +23,7 @@ from chunkhound.services.research.v1.pluggable_research_service import (
     PluggableResearchService,
 )
 from chunkhound.services.research.v1.question_generator import QuestionGenerator
+from chunkhound.services.web_research_service import research_web_pages
 from tests.fixtures.fake_providers import FakeLLMProvider
 from tests.unit.research.test_source_provenance import _research_service
 
@@ -98,6 +101,7 @@ async def test_research_log_preserves_results(
     runs = [record for record in records(tmp_path) if record["event"] == "research_run"]
     assert len(runs) == 1
     run = runs[0]
+    assert run["tool"] == "code_research"
     assert run["algorithm"] == "v1"
     assert run["synthesis_mode"] == mode
     assert run["num_clusters"] == (1 if mode == "single_pass" else 2)
@@ -127,6 +131,58 @@ async def test_research_log_preserves_results(
         "research_run",
     ]
     assert all(record["trace_id"] == run["trace_id"] for record in logged)
+    assert all(record["tool"] == "code_research" for record in logged)
+
+
+@pytest.mark.asyncio
+async def test_web_research_attributes_run_and_semantic_search_to_websearch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    url = "https://example.invalid/decision-log-source"
+
+    async def embed(texts: list[str]) -> LocalEmbeddingResult:
+        return LocalEmbeddingResult(
+            embeddings=[[1.0, 0.0] for _ in texts],
+            model="test-model",
+            provider="test",
+            dims=2,
+            embedding_space_identity="decision-log-test-space",
+        )
+
+    async def search_page(
+        self: PluggableResearchService,
+        query: str,
+        previous_query: str | None,
+        decision_payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Use the real transient search without running the synthesis pipeline."""
+        results, _ = await self._db_services.search_service.search_semantic(query)
+        assert results and results[0]["file_path"] == url
+        return {"answer": "found the page"}
+
+    monkeypatch.setattr(PluggableResearchService, "_deep_research_impl", search_page)
+    enable_log(tmp_path)
+    await research_web_pages(
+        "How are decisions logged?",
+        [(url, ".md", "# Decision log\n\nRecords are stored in a local file.")],
+        SimpleNamespace(research=ResearchConfig(algorithm="v1")),
+        MagicMock(
+            embed_texts=AsyncMock(side_effect=embed),
+            embed_query_texts=AsyncMock(side_effect=embed),
+            get_provider=MagicMock(
+                return_value=SimpleNamespace(name="test", model="test-model")
+            ),
+        ),
+        MagicMock(),
+    )
+
+    search, run = records(tmp_path)
+    assert search["event"] == "single_hop_search"
+    assert search["tool"] == "websearch"
+    assert search["vector_source"] == "diff"
+    assert run["event"] == "research_run"
+    assert run["tool"] == "websearch"
+    assert search["parent_trace_id"] == run["trace_id"]
 
 
 @pytest.mark.asyncio
@@ -360,6 +416,7 @@ async def test_decisions_share_run_trace_and_preserve_selections(
         "event",
         "trace_id",
         "parent_trace_id",
+        "tool",
         "chunkhound_version",
     }
     for followup, gap_record, (kept, selected) in zip(
