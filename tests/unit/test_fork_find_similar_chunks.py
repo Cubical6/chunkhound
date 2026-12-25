@@ -44,6 +44,7 @@ def indexed(tmp_path: Path) -> Iterator[_Index]:
         ids: dict[str, list[int]] = {}
         payloads: dict[int, dict[str, Any]] = {}
         for scope in ("alpha", "beta"):
+            content_hash = f"{scope}-hash"
             symbols = [f"{scope}_{i}" for i in range(12)]
             codes = [
                 f"def {symbol}():\n    return {i}" for i, symbol in enumerate(symbols)
@@ -54,6 +55,7 @@ def indexed(tmp_path: Path) -> Iterator[_Index]:
                     mtime=Timestamp(0.0),
                     language=Language.PYTHON,
                     size_bytes=len("\n\n".join(codes).encode("utf-8")),
+                    content_hash=content_hash,
                 )
             )
             db.insert_chunks_batch(
@@ -85,6 +87,7 @@ def indexed(tmp_path: Path) -> Iterator[_Index]:
             for row in rows:
                 cid = int(row["chunk_id"])
                 row["metadata"] = json.loads(row["metadata"])
+                row["content_hash"] = content_hash
                 payloads[cid] = row
                 ids[scope].append(cid)
             assert len(ids[scope]) == 12

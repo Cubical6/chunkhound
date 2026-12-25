@@ -862,6 +862,8 @@ async def search_impl(
 
     # Convert file paths to native platform format
     native_results = _convert_paths_to_native(results)
+    for result in native_results:
+        result.pop("content_hash", None)
 
     response: dict[str, Any] = {"results": native_results, "pagination": pagination}
     if scope_warning:
