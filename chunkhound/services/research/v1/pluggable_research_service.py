@@ -32,6 +32,10 @@ from chunkhound.interfaces.llm_provider import (
 from chunkhound.llm_manager import LLMManager
 from chunkhound.services import prompts
 from chunkhound.services.clustering_service import ClusterGroup
+from chunkhound.services.research.shared.changed_sources import (
+    apply_changed_sources_note,
+    current_changed_sources,
+)
 from chunkhound.services.research.shared.chunk_dedup import get_chunk_id
 from chunkhound.services.research.shared.chunk_range import (
     expand_to_natural_boundaries,
@@ -210,9 +214,12 @@ class PluggableResearchService(ProgressEmitterMixin):
             Dictionary with answer and metadata
         """
         token = current_empty_failures.set({})
+        changed_sources_token = current_changed_sources.set({})
         try:
             if not decision_log.is_enabled():
-                return await self._deep_research_impl(query, previous_query)
+                return apply_changed_sources_note(
+                    await self._deep_research_impl(query, previous_query)
+                )
             with (
                 decision_log.trace(tool=self._tool_name),
                 llm_usage_scope() as usage_scope,
@@ -236,6 +243,7 @@ class PluggableResearchService(ProgressEmitterMixin):
                     result = await self._deep_research_impl(
                         query, previous_query, payload
                     )
+                    result = apply_changed_sources_note(result)
                     payload["answer_chars"] = len(result.get("answer", ""))
                     metadata = result.get("metadata", {})
                     for key in ("depth_reached", "nodes_explored", "chunks_analyzed"):
@@ -250,6 +258,7 @@ class PluggableResearchService(ProgressEmitterMixin):
                     payload["elapsed_s"] = monotonic() - started
                     decision_log.record("research_run", payload)
         finally:
+            current_changed_sources.reset(changed_sources_token)
             current_empty_failures.reset(token)
 
     def _decision_log_usage(self, scope: LLMUsageScope) -> dict[str, dict[str, int]]:
