@@ -2,8 +2,10 @@
 
 import asyncio
 import threading
+from collections.abc import AsyncIterator
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -52,9 +54,17 @@ async def indexed_scope(tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("tool", ["search", "code_research"])
+@pytest.mark.parametrize(
+    ("tool", "options"),
+    [
+        ("search", {"type": "regex"}),
+        ("code_research", {}),
+        ("search", {"type": "semantic", "vector_source": "both"}),
+        ("code_research", {"vector_source": "both"}),
+    ],
+)
 async def test_unmatched_path_is_invalid_before_search_or_research(
-    indexed_scope, tool, monkeypatch
+    indexed_scope, tool, options, monkeypatch
 ):
     # A slow database read must leave the loop free to service other requests.
     released = threading.Event()
@@ -85,9 +95,7 @@ async def test_unmatched_path_is_invalid_before_search_or_research(
         get_utility_provider=unexpected_call,
         get_synthesis_provider=unexpected_call,
     )
-    arguments = {"query": "scope_marker", "path": "missing"}
-    if tool == "search":
-        arguments["type"] = "regex"
+    arguments = {"query": "scope_marker", "path": "missing", **options}
     with pytest.raises(ValueError) as error:
         await execute_tool(
             tool, indexed_scope, embedding_manager, arguments, llm_manager=llm_manager
@@ -125,6 +133,42 @@ async def test_cross_repository_search_warns_in_dict_and_mcp_text(
     )
     assert len(scoped["results"]) == 1
     assert not scoped.get("warnings")
+
+
+@pytest.mark.asyncio
+async def test_search_both_with_commit_allows_diff_only_path(
+    indexed_scope: DatabaseServices, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def stream_diff(
+        commit_range: str, cwd: Path | None = None
+    ) -> AsyncIterator[str]:
+        yield (
+            "diff --git a/missing/new_file.py b/missing/new_file.py\n"
+            "new file mode 100644\n"
+            "--- /dev/null\n"
+            "+++ b/missing/new_file.py\n"
+            "@@ -0,0 +1,2 @@\n"
+            "+def scope_marker():\n"
+            "+    return 42\n"
+        )
+
+    monkeypatch.setattr(
+        "chunkhound.core.git_diff.stream_git_diff_fragments", stream_diff
+    )
+    embeddings = EmbeddingManager()
+    provider: Any = FakeEmbeddingProvider()
+    embeddings.register_provider(provider, set_default=True)
+    response = await search_impl(
+        indexed_scope,
+        embeddings,
+        "semantic",
+        "scope_marker",
+        path="missing",
+        vector_source="both",
+        commit_range="HEAD~1..HEAD",
+    )
+    expected = str(Path("missing/new_file.py"))
+    assert any(row["file_path"] == expected for row in response["results"])
 
 
 @pytest.mark.asyncio
