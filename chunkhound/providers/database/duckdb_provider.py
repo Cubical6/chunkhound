@@ -4268,7 +4268,8 @@ class DuckDBProvider(SerialDatabaseProvider):
             # While bulk indexing is active, let its bookend restore the original
             # descriptors. A search can still scan the table in the meantime.
             if (
-                not self._executor_hnsw_index_exists(conn, table_name)
+                not self._connection_manager.is_read_only
+                and not self._executor_hnsw_index_exists(conn, table_name)
                 and not has_hnsw_rebuild_journal(conn)
                 and self._executor_can_build_hnsw_index(conn, table_name)
             ):
@@ -4435,12 +4436,7 @@ class DuckDBProvider(SerialDatabaseProvider):
 
         except Exception as e:
             logger.error(f"Failed to perform semantic search: {e}")
-            return [], {
-                "offset": offset,
-                "page_size": page_size,
-                "has_more": False,
-                "total": 0,
-            }
+            raise
 
     def search_regex(
         self,
@@ -4468,6 +4464,17 @@ class DuckDBProvider(SerialDatabaseProvider):
         )
         return results
 
+    @staticmethod
+    def _validate_regex_pattern(conn: duckdb.DuckDBPyConnection, pattern: str) -> None:
+        """Reject invalid patterns even when the index is empty."""
+        try:
+            conn.execute("SELECT regexp_matches('', ?)", [pattern]).fetchone()
+        except duckdb.InvalidInputException as exc:
+            raise ValueError(
+                f"Invalid regex pattern {pattern!r}: {exc}. "
+                "DuckDB uses RE2 syntax, without lookaround or backreferences."
+            ) from exc
+
     def _executor_search_regex(
         self,
         conn: Any,
@@ -4478,6 +4485,7 @@ class DuckDBProvider(SerialDatabaseProvider):
         path_filter: str | None,
     ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         """Executor method for search_regex - runs in DB thread."""
+        self._validate_regex_pattern(conn, pattern)
         try:
             # Validate and normalize path filter
             normalized_path = self._validate_and_normalize_path_filter(path_filter)
@@ -4552,12 +4560,7 @@ class DuckDBProvider(SerialDatabaseProvider):
 
         except Exception as e:
             logger.error(f"Failed to perform regex search: {e}")
-            return [], {
-                "offset": offset,
-                "page_size": page_size,
-                "has_more": False,
-                "total": 0,
-            }
+            raise
 
     def _executor_get_chunk_similarities(
         self,
