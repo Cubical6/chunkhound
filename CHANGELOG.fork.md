@@ -48,6 +48,7 @@ wrote it.
 
 ## Fixed
 
+- **Exclude negations work in every scan** — Outside Git-backed discovery, serial and parallel scans now combine configured and caller excludes into the same ordered list, so a caller's `!/vendor/` reopens a configured `vendor/` in both. Live updates no longer index a file inside an excluded directory that the scan skips, such as `vendor/keep.py` with the excludes `vendor/` and `!vendor/keep.py`. The database file and its `.wal` and `.root.json` files stay excluded, also with `!**` (#162).
 - **Directory excludes keep their case in parallel scans** — On Windows, a parallel scan skipped a top-level directory whose name differed from an exclude only in upper and lower case, such as `widget/` for the exclude `Widget`. It also skipped a directory named `#draft` for the exclude `#draft`, which is a comment in gitignore syntax. Both directories are now scanned, as in a serial scan (#117).
 - **Websearch quoted phrases** — Expanded searches keep model-generated queries and append missing quoted phrases instead of replacing them with the full question (#95).
 - **Unmatched paths with both vector sources** — Semantic `search` and `code_research` with `vector_source="both"` and no commit input now return the "matches no indexed file" error for a `path` that matches nothing, as with `db`, instead of an empty result or a research run. With a commit input nothing changes (#123).

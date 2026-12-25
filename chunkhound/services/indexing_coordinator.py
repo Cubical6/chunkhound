@@ -71,6 +71,7 @@ from .progress_utils import _update_speed_field
 from .rust_incremental_precheck import RustRunPlan, plan_rust_run
 
 _GITIGNORE_GLOB_CHARACTERS = "*?[]{}\\"
+_GITIGNORE_LITERAL_ESCAPES = str.maketrans({char: f"[{char}]" for char in "*?[{}"})
 
 
 def _progress_info(stored: int, skipped: int, errs: int, chunks: int) -> str:
@@ -2097,7 +2098,7 @@ class IndexingCoordinator(BaseService):
                     subtree,
                     directory,
                     patterns,
-                    exclude_patterns,
+                    effective_excludes,
                     parent_gitignores,
                     engine_args,
                 )
@@ -2124,7 +2125,6 @@ class IndexingCoordinator(BaseService):
             self._scan_parallel_discovery_root,
             directory,
             patterns,
-            exclude_patterns,
             effective_excludes,
             parent_gitignores,
         )
@@ -2138,6 +2138,55 @@ class IndexingCoordinator(BaseService):
         return await asyncio.to_thread(
             self._merge_parallel_discovery_results, subtree_results, root_files
         )
+
+    def _discovery_db_excludes(self, directory: Path) -> tuple[list[str], list[str]]:
+        """Return legacy Git rules and literal matcher rules for database artifacts."""
+        try:
+            db_path = getattr(self._db, "db_path", None)
+            if not db_path or str(db_path) == ":memory:":
+                return [], []
+            resolved = Path(db_path).resolve()
+            relative = resolved.relative_to(directory.resolve()).as_posix()
+            is_directory = resolved.is_dir()
+        except (OSError, RuntimeError, TypeError, ValueError):
+            return [], []
+
+        anchored = f"/{relative.translate(_GITIGNORE_LITERAL_ESCAPES)}"
+        if is_directory:
+            return [relative, f"{relative}/**"], [anchored, f"{anchored}/**"]
+        return [relative], [anchored, f"{anchored}.wal", f"{anchored}.root.json"]
+
+    def _combined_discovery_excludes(
+        self,
+        exclude_patterns: list[str],
+        raw_db_excludes: list[str],
+        db_excludes: list[str],
+        *,
+        include_global: bool = False,
+    ) -> list[str]:
+        """Order rules by precedence without dropping repeated patterns."""
+        idx = self._indexing_config_or_none()
+        get_effective = getattr(idx, "get_effective_config_excludes", None)
+        if callable(get_effective):
+            combined = list(get_effective())
+        elif idx is not None:
+            from chunkhound.core.config.indexing_config import IndexingConfig
+
+            combined = IndexingConfig._default_excludes()
+        else:
+            combined = []
+        if include_global:
+            self._extend_with_global_gitignore(combined)
+
+        # Ignore the DB suffix added during preparation when recognizing the
+        # config list echoed by CLI and MCP callers.
+        caller = exclude_patterns
+        if raw_db_excludes and caller[-len(raw_db_excludes) :] == raw_db_excludes:
+            caller = caller[: -len(raw_db_excludes)]
+        if caller != getattr(idx, "exclude", None):
+            combined.extend(caller)
+        combined.extend(db_excludes)
+        return combined
 
     def _parallel_discovery_engine_args(
         self, directory: Path, effective_excludes: list[str]
@@ -2158,31 +2207,11 @@ class IndexingCoordinator(BaseService):
     ) -> tuple[
         list[tuple[Path, dict[str, Any]]], dict[Path, list[str]], list[str], int
     ] | None:
-        # Use effective config excludes (includes defaults even when sentinel is set)
-        effective_excludes = list(
-            self.config.indexing.get_effective_config_excludes()
-            if self.config and getattr(self.config, "indexing", None)
-            else []
+        """Select the top-level directories and matcher inputs for workers."""
+        raw_db_excludes, db_excludes = self._discovery_db_excludes(directory)
+        effective_excludes = self._combined_discovery_excludes(
+            exclude_patterns, raw_db_excludes, db_excludes, include_global=True
         )
-        # Add global gitignore patterns to effective excludes
-        self._extend_with_global_gitignore(effective_excludes)
-        # Also add dynamic DB path exclusion when DB lives under the directory
-        try:
-            dbp = getattr(self._db, "db_path", None)
-            if dbp:
-                dbp_res = Path(dbp).resolve()
-                dir_res = directory.resolve()
-                try:
-                    rel = dbp_res.relative_to(dir_res)
-                    if dbp_res.is_dir():
-                        rp = rel.as_posix()
-                        effective_excludes.extend([rp, f"{rp}/**"])  # safe duplicates
-                    else:
-                        effective_excludes.append(rel.as_posix())
-                except Exception:
-                    pass
-        except Exception:
-            pass
         engine_args = self._parallel_discovery_engine_args(
             directory, effective_excludes
         )
@@ -2238,18 +2267,14 @@ class IndexingCoordinator(BaseService):
         except ImportError:
             detect_repo_roots = None  # type: ignore[assignment]
 
-        worker_backend, worker_overlay = self._ignore_backend_and_overlay()
         if detect_repo_roots is not None:
-            idx = self._indexing_config_or_none()
-            prune_gitfile_roots = (
-                idx is not None and "gitignore" in idx.resolve_ignore_sources()
-            )
+            prune_gitfile_roots = "gitignore" in engine_args["sources"]
             try:
                 precomputed_roots = detect_repo_roots(
                     directory,
                     effective_excludes,
                     prune_ignored_gitfile_roots=prune_gitfile_roots,
-                    workspace_root_only_gitignore=worker_overlay,
+                    workspace_root_only_gitignore=engine_args["overlay"],
                 )
             except Exception as e:
                 logger.debug(
@@ -2295,19 +2320,12 @@ class IndexingCoordinator(BaseService):
                     subtree,
                     {
                         "mode": "repo_aware",
-                        "root": directory,
-                        "sources": (
-                            self.config.indexing.resolve_ignore_sources()
-                            if getattr(self, "config", None)
-                            and getattr(self.config, "indexing", None)
-                            else ["config"]
-                        ),
-                        "cfg": list(effective_excludes),
+                        "root": engine_args["root"],
+                        "sources": engine_args["sources"],
+                        "cfg": effective_excludes,
                         "roots": roots_for_subtree,
-                        # Workers must use the same matcher mode and overlay as
-                        # the serial walk, rather than the worker defaults.
-                        "backend": worker_backend,
-                        "workspace_nonrepo_overlay": worker_overlay,
+                        "backend": engine_args["backend"],
+                        "workspace_nonrepo_overlay": engine_args["overlay"],
                     },
                 )
             )
@@ -2317,23 +2335,12 @@ class IndexingCoordinator(BaseService):
         self,
         directory: Path,
         patterns: list[str],
-        exclude_patterns: list[str],
         effective_excludes: list[str],
         parent_gitignores: dict[Path, list[str]],
     ) -> DiscoveryResult:
-        # Build or reuse local repo-aware engine for the root directory scan
-        _root_backend, _root_overlay = self._ignore_backend_and_overlay()
+        """Scan root-level files using the planner's matcher inputs."""
         local_engine = self._get_or_build_ignore_engine(
-            root=directory,
-            sources=(
-                self.config.indexing.resolve_ignore_sources()
-                if getattr(self, "config", None)
-                and getattr(self.config, "indexing", None)
-                else ["config"]
-            ),
-            cfg=list(effective_excludes),
-            backend=_root_backend,
-            overlay=_root_overlay,
+            **self._parallel_discovery_engine_args(directory, effective_excludes)
         )
 
         # Enumerate the root directory's own files (not its subdirectories --
@@ -2348,7 +2355,7 @@ class IndexingCoordinator(BaseService):
             directory,
             directory,
             patterns,
-            exclude_patterns,
+            effective_excludes,
             parent_gitignores,
             ignore_engine=local_engine,
             max_depth=1,
@@ -2433,8 +2440,8 @@ class IndexingCoordinator(BaseService):
                 "Configuration layer must provide file patterns."
             )
 
-        # Default exclude patterns if not provided
-        discovery_excludes = exclude_patterns or []
+        # Preparation appends the DB rules; keep the caller's list unchanged.
+        discovery_excludes = list(exclude_patterns or [])
 
         # Use default (enabled) if not explicitly specified
         if parallel_discovery is None:
@@ -2494,7 +2501,7 @@ class IndexingCoordinator(BaseService):
             discovered_files = self._walk_directory_with_excludes(
                 directory,
                 normalized_patterns,
-                discovery_excludes,
+                engine_args["cfg"] if engine_args is not None else discovery_excludes,
                 ignore_engine_obj,
                 engine_args,
             )
@@ -2526,46 +2533,17 @@ class IndexingCoordinator(BaseService):
             else:
                 # Default to gitignore-only semantics when unspecified
                 sources = ["gitignore"]
-            if _idx is not None and callable(
-                getattr(_idx, "get_effective_config_excludes", None)
-            ):
-                cfg_excludes = _idx.get_effective_config_excludes()
-            else:
-                from chunkhound.core.config.indexing_config import (
-                    IndexingConfig as _Idx,
-                )
-
-                cfg_excludes = _Idx._default_excludes()
-            # Dynamically exclude the database path when it lives under the target directory
-            try:
-                dbp = getattr(self._db, "db_path", None)
-                if dbp:
-                    dbp_res = Path(dbp).resolve()
-                    dir_res = directory.resolve()
-                    try:
-                        rel = dbp_res.relative_to(dir_res)
-                        # If DB path is a directory, exclude the whole subtree; if file, exclude the file
-                        if dbp_res.is_dir():
-                            rp = rel.as_posix()
-                            cfg_excludes.extend(
-                                [rp, f"{rp}/**"]
-                            )  # idempotent later by validator
-                            exclude_patterns.extend(
-                                [rp, f"{rp}/**"]
-                            )  # local excludes too
-                        else:
-                            cfg_excludes.append(rel.as_posix())
-                            exclude_patterns.append(rel.as_posix())
-                    except Exception:
-                        pass
-            except Exception:
-                pass
+            raw_db_excludes, db_excludes = self._discovery_db_excludes(directory)
+            exclude_patterns.extend(raw_db_excludes)
+            cfg_excludes = self._combined_discovery_excludes(
+                exclude_patterns, raw_db_excludes, db_excludes
+            )
             backend, workspace_root_only_gitignore = self._ignore_backend_and_overlay()
             engine_args = {
                 "mode": "repo_aware",
                 "root": directory.resolve(),
                 "sources": sources,
-                "cfg": list(cfg_excludes),
+                "cfg": cfg_excludes,
                 "backend": backend,
                 "workspace_nonrepo_overlay": workspace_root_only_gitignore,
             }
@@ -2574,7 +2552,7 @@ class IndexingCoordinator(BaseService):
             try:
                 roots = self._get_or_detect_repo_roots(
                     directory.resolve(),
-                    list(cfg_excludes),
+                    cfg_excludes,
                     prune_ignored_gitfile_roots=("gitignore" in (sources or [])),
                     workspace_root_only_gitignore=workspace_root_only_gitignore,
                 )
