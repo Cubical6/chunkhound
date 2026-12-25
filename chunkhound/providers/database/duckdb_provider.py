@@ -17,7 +17,7 @@ import re
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -133,6 +133,7 @@ class DuckDBIndexedRootMismatchError(RuntimeError):
 
 _INDEXED_ROOT_SIDECAR_SUFFIX = ".root.json"
 _INDEXED_ROOT_SIDECAR_VERSION = 1
+_HNSW_SAFE_VECTOR_COUNT = 32
 
 
 def _normalize_indexed_root(root: Path | str) -> str:
@@ -980,7 +981,11 @@ class DuckDBProvider(SerialDatabaseProvider):
     ) -> None:
         """Restore the canonical non-table DDL for one embedding table."""
         # Schema repair and legacy migration can also reach this during open.
-        if create_hnsw and not has_hnsw_rebuild_journal(conn):
+        if (
+            create_hnsw
+            and not has_hnsw_rebuild_journal(conn)
+            and self._executor_can_build_hnsw_index(conn, table_name)
+        ):
             hnsw_index_name = _embedding_hnsw_index_name(dims)
             try:
                 conn.execute(f"""
@@ -2031,15 +2036,17 @@ class DuckDBProvider(SerialDatabaseProvider):
                 normalized_metric,
             )
 
-            # Create HNSW index using VSS extension on the dimension-specific table
-            conn.execute(f"""
-                CREATE INDEX IF NOT EXISTS {self._quote_duckdb_identifier(index_name)}
-                ON {self._quote_duckdb_identifier(table_name)}
-                USING HNSW (embedding)
-                WITH (metric = '{normalized_metric}')
-            """)
-
-            logger.info(f"HNSW index {index_name} created successfully on {table_name}")
+            if self._executor_recreate_vector_index_from_info(
+                conn,
+                state,
+                {
+                    "index_name": index_name,
+                    "table_name": table_name,
+                    "metric": normalized_metric,
+                },
+                if_not_exists=True,
+            ):
+                logger.info(f"HNSW index {index_name} available on {table_name}")
 
         except Exception as e:
             logger.error(f"Failed to create HNSW index: {e}")
@@ -2260,8 +2267,34 @@ class DuckDBProvider(SerialDatabaseProvider):
         """Check for any live HNSW index without reading a metric."""
         return bool(hnsw_index_names(conn, table_name))
 
+    def _executor_can_build_hnsw_index(self, conn: Any, table_name: str) -> bool:
+        """Check whether DuckDB can build an index that survives later inserts."""
+        # VSS can segfault on later inserts when it builds with too few vectors
+        # and DuckDB's row estimate overstates their count by including deletes.
+        quoted_table = self._quote_duckdb_identifier(table_name)
+        vector_count: int = conn.execute(f"""
+            SELECT count(*) FROM (
+                SELECT 1 FROM {quoted_table}
+                WHERE embedding IS NOT NULL LIMIT {_HNSW_SAFE_VECTOR_COUNT}
+            )
+        """).fetchone()[0]
+        if vector_count >= _HNSW_SAFE_VECTOR_COUNT:
+            return True
+        estimate: tuple[int] | None = conn.execute(
+            "SELECT estimated_size FROM duckdb_tables() "
+            "WHERE database_name = current_database() AND schema_name = 'main' "
+            "AND lower(table_name) = ?",
+            [duckdb_identifier_key(table_name)],
+        ).fetchone()
+        return estimate is not None and vector_count >= estimate[0]
+
     def _executor_drop_hnsw_indexes_durably(
-        self, conn: Any, state: dict[str, Any], indexes: list[dict[str, Any]]
+        self,
+        conn: Any,
+        state: dict[str, Any],
+        indexes: list[dict[str, Any]],
+        *,
+        preserve_unrelated: bool = False,
     ) -> list[dict[str, Any]]:
         """Journal and drop atomically, joining the mutation transaction if any."""
         if not indexes:
@@ -2271,7 +2304,10 @@ class DuckDBProvider(SerialDatabaseProvider):
             self._executor_begin_transaction(conn, state)
         try:
             dropped = self._executor_stage_hnsw_descriptors(
-                conn, indexes, skip_blocked=True
+                conn,
+                indexes,
+                skip_blocked=True,
+                preserve_unrelated=preserve_unrelated,
             )
             for idx in dropped:
                 self._executor_drop_vector_index_by_name(conn, idx["index_name"])
@@ -2354,14 +2390,25 @@ class DuckDBProvider(SerialDatabaseProvider):
         conn.execute("CHECKPOINT")
         if not indexes:
             return
+        live = {
+            (duckdb_identifier_key(name), duckdb_identifier_key(table))
+            for name, table in hnsw_index_names(conn)
+        }
         # Match the exact stored primary keys, not the live identifier spellings.
-        names = [index["journal_name"] for index in indexes]
+        names = [
+            index["journal_name"]
+            for index in indexes
+            if (
+                duckdb_identifier_key(index["index_name"]),
+                duckdb_identifier_key(index["table_name"]),
+            ) in live
+        ]
         if conn.execute(
             f"SELECT 1 FROM {HNSW_REBUILD_TABLE} "
             "WHERE index_name NOT IN (SELECT unnest(?::VARCHAR[])) LIMIT 1",
             [names],
         ).fetchone():
-            # Leave descriptors from other rebuilds, such as the bulk bookend.
+            # Keep deferred descriptors and those from other rebuilds.
             conn.execute(
                 f"DELETE FROM {HNSW_REBUILD_TABLE} "
                 "WHERE index_name IN (SELECT unnest(?::VARCHAR[]))",
@@ -2497,10 +2544,20 @@ class DuckDBProvider(SerialDatabaseProvider):
                     continue
                 logger.warning(f"Restoring journaled metric {metric!r} for {name!r}")
                 self._executor_drop_vector_index_by_name(conn, name)
-            self._executor_recreate_vector_index_from_info(
-                conn, state, {"index_name": name, "table_name": table, "metric": metric}
-            )
-            taken.add(name_key)
+            if self._executor_recreate_vector_index_from_info(
+                conn,
+                state,
+                {
+                    "index_name": name,
+                    "table_name": table,
+                    "metric": metric,
+                    "journal_name": name,
+                },
+            ):
+                taken.add(name_key)
+            else:
+                deferred_names.append(name)
+                deferred_tables.add(table_key)
         created = self._executor_create_missing_hnsw_indexes(
             conn, deferred_tables, deferred_names
         )
@@ -2557,6 +2614,8 @@ class DuckDBProvider(SerialDatabaseProvider):
             quoted_table = self._quote_duckdb_identifier(table_name)
             if not conn.execute(f"SELECT 1 FROM {quoted_table} LIMIT 1").fetchone():
                 continue
+            if not self._executor_can_build_hnsw_index(conn, table_name):
+                continue
             dims = _embedding_dims_from_table_name(table_name)
             if dims is None:
                 continue
@@ -2571,9 +2630,14 @@ class DuckDBProvider(SerialDatabaseProvider):
         return created
 
     def _executor_recreate_vector_index_from_info(
-        self, conn: Any, state: dict[str, Any], index_info: dict[str, Any]
-    ) -> None:
-        """Recreate one previously discovered HNSW index with its original name."""
+        self,
+        conn: Any,
+        state: dict[str, Any],
+        index_info: dict[str, Any],
+        *,
+        if_not_exists: bool = False,
+    ) -> bool:
+        """Restore the requested index, returning false only when deferring it."""
         table_name = str(index_info["table_name"])
         index_name = str(index_info["index_name"])
         metric = self._normalize_hnsw_metric(str(index_info["metric"]))
@@ -2583,14 +2647,29 @@ class DuckDBProvider(SerialDatabaseProvider):
             for name, _ in hnsw_index_names(conn, table_name)
         ):
             # Already present on the untouched backup or from an earlier replay.
-            return
+            return True
+        if not self._executor_can_build_hnsw_index(conn, table_name):
+            if if_not_exists and index_key in self._executor_taken_index_names(conn):
+                return True
+            if "journal_name" not in index_info:
+                self._executor_stage_hnsw_descriptors(
+                    conn,
+                    [{**index_info, "metric": metric}],
+                    skip_blocked=True,
+                    preserve_unrelated=True,
+                )
+            logger.debug(f"Deferring HNSW index {index_name!r} on {table_name!r}")
+            return False
 
+        if_not_exists_sql = " IF NOT EXISTS" if if_not_exists else ""
+        quoted_index = self._quote_duckdb_identifier(index_name)
         conn.execute(f"""
-            CREATE INDEX {self._quote_duckdb_identifier(index_name)}
+            CREATE INDEX{if_not_exists_sql} {quoted_index}
             ON {self._quote_duckdb_identifier(table_name)}
             USING HNSW (embedding)
             WITH (metric = '{metric}')
         """)
+        return True
 
     def _executor_fetch_rows_as_dicts(
         self, conn: Any, query: str, params: list[Any] | None = None
@@ -2683,6 +2762,48 @@ class DuckDBProvider(SerialDatabaseProvider):
         placeholders = ", ".join(["?"] * len(row_ids))
         conn.execute(f"DELETE FROM {table_name} WHERE id IN ({placeholders})", row_ids)
 
+    def _executor_defer_hnsw_rebuild_for_chunk_replacement(
+        self, conn: Any, state: dict[str, Any], affected_tables: Collection[str]
+    ) -> None:
+        """Remove indexes that would make embedding deletes unsafe."""
+        indexes: list[dict[str, Any]] = []
+        for table_name in affected_tables:
+            for name, table in hnsw_index_names(conn, table_name):
+                try:
+                    metric = self._extract_hnsw_metric(conn, name)
+                except DatabaseError as error:
+                    if error.operation != "read HNSW metric":
+                        raise
+                    logger.warning(
+                        f"Cannot read HNSW metric for {name!r}; "
+                        f"using cosine unless already journaled: {error}"
+                    )
+                    metric = "cosine"
+                indexes.append(
+                    {"index_name": name, "table_name": table, "metric": metric}
+                )
+
+        if not indexes:
+            return
+        self._executor_drop_hnsw_indexes_durably(
+            conn, state, indexes, preserve_unrelated=True
+        )
+
+        # A conflicting journal row blocks staging, not a live save.
+        for table_name in affected_tables:
+            for name, _ in hnsw_index_names(conn, table_name):
+                logger.warning(
+                    f"Dropping remaining HNSW index {name!r} for chunk replacement "
+                    "without changing its journal row"
+                )
+                self._executor_drop_vector_index_by_name(conn, name)
+            if hnsw_index_names(conn, table_name):
+                raise DatabaseError(
+                    operation="drop HNSW indexes for chunk replacement",
+                    table=table_name,
+                    reason="HNSW indexes still cover embeddings to be deleted",
+                )
+
     def _executor_delete_chunk_ids_in_active_transaction(
         self,
         conn: Any,
@@ -2690,16 +2811,7 @@ class DuckDBProvider(SerialDatabaseProvider):
         chunk_ids: list[int],
         mutation_label: str,
     ) -> None:
-        """Delete chunk replacements inside an existing outer transaction.
-
-        Step 38 reopens because routing modified-file chunk replacement through the
-        generic HNSW drop/recreate guard inside `process_file(...)`'s already-open
-        transaction can later crash DuckDB during follow-up embedding inserts.
-
-        For this specific in-transaction path, delete the exact embedding rows by
-        primary key and then remove the chunk rows, while keeping Step 37's guarded
-        HNSW path for non-transactional chunk/file cleanup.
-        """
+        """Delete stale chunks without hanging indexed deletes or rebuilding on save."""
         unique_chunk_ids = sorted({int(chunk_id) for chunk_id in chunk_ids})
         if not unique_chunk_ids:
             return
@@ -2709,6 +2821,12 @@ class DuckDBProvider(SerialDatabaseProvider):
             conn, state, unique_chunk_ids
         )
 
+        # VSS can hang on indexed deletes. Rebuilding before commit hits
+        # CreateDeltaIndex, and rebuilding after each save is too expensive;
+        # the next directory scan replays the journal.
+        self._executor_defer_hnsw_rebuild_for_chunk_replacement(
+            conn, state, row_ids_by_table.keys()
+        )
         for table_name, row_ids in row_ids_by_table.items():
             self._executor_delete_embeddings_by_row_ids(conn, table_name, row_ids)
 
@@ -2746,7 +2864,7 @@ class DuckDBProvider(SerialDatabaseProvider):
 
         logger.info(
             f"{mutation_label} completed inside the active transaction "
-            "without the HNSW drop/recreate guard"
+            "with any required HNSW rebuild deferred"
         )
 
     def _executor_snapshot_file_delete_targets(
@@ -4149,9 +4267,11 @@ class DuckDBProvider(SerialDatabaseProvider):
 
             # While bulk indexing is active, let its bookend restore the original
             # descriptors. A search can still scan the table in the meantime.
-            if not self._executor_hnsw_index_exists(
-                conn, table_name
-            ) and not has_hnsw_rebuild_journal(conn):
+            if (
+                not self._executor_hnsw_index_exists(conn, table_name)
+                and not has_hnsw_rebuild_journal(conn)
+                and self._executor_can_build_hnsw_index(conn, table_name)
+            ):
                 hnsw_name = self._free_embedding_hnsw_index_name(
                     query_dims, self._executor_taken_index_names(conn)
                 )
