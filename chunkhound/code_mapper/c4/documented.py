@@ -26,6 +26,7 @@ from chunkhound.code_mapper.c4.llm import (
     load_c4_prompt,
     public_rule,
     rejection_rule,
+    transient_outcome,
 )
 from chunkhound.code_mapper.c4.model import Citation, LockedDocumented
 from chunkhound.core.config.config import Config
@@ -596,7 +597,7 @@ async def extract_documented(
         if record.outcome == "accepted":
             report.record("accepted")
         elif record.outcome == "transient":
-            report.record("transient error")
+            report.record(transient_outcome(record.error))
         else:
             report.record(f"rejected ({public_rule(record.rule)})")
 
