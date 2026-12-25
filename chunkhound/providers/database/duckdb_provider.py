@@ -3644,6 +3644,59 @@ class DuckDBProvider(SerialDatabaseProvider):
 
         return chunk_ids
 
+    def _executor_update_chunks_batch(
+        self, conn: Any, state: dict[str, Any], chunks: list[Chunk]
+    ) -> None:
+        """Refresh stored chunk rows without rewriting their embeddings."""
+        conn.execute("""
+            CREATE TEMPORARY TABLE IF NOT EXISTS temp_chunk_updates (
+                id INTEGER,
+                chunk_type TEXT,
+                symbol TEXT,
+                code TEXT,
+                start_line INTEGER,
+                end_line INTEGER,
+                start_byte INTEGER,
+                end_byte INTEGER,
+                language TEXT,
+                metadata TEXT
+            )
+        """)
+        conn.execute("DELETE FROM temp_chunk_updates")
+        conn.executemany(
+            "INSERT INTO temp_chunk_updates VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    chunk.id,
+                    chunk.chunk_type.value,
+                    chunk.symbol or "",
+                    chunk.code,
+                    chunk.start_line,
+                    chunk.end_line,
+                    chunk.start_byte,
+                    chunk.end_byte,
+                    chunk.language.value if chunk.language else None,
+                    json.dumps(chunk.metadata) if chunk.metadata else None,
+                )
+                for chunk in chunks
+            ],
+        )
+        conn.execute("""
+            UPDATE chunks AS c
+            SET chunk_type = u.chunk_type,
+                symbol = u.symbol,
+                code = u.code,
+                start_line = u.start_line,
+                end_line = u.end_line,
+                start_byte = u.start_byte,
+                end_byte = u.end_byte,
+                language = u.language,
+                metadata = u.metadata,
+                updated_at = CURRENT_TIMESTAMP
+            FROM temp_chunk_updates AS u
+            WHERE c.id = u.id
+        """)
+
     def get_chunk_by_id(
         self, chunk_id: int, as_model: bool = False
     ) -> dict[str, Any] | Chunk | None:
