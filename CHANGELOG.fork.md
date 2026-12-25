@@ -49,6 +49,7 @@ wrote it.
 
 ## Fixed
 
+- **Embedding batches no longer bloat the database** — Storing new embeddings no longer grows the database by a full copy of the vector index per batch. The index is removed when embeddings are stored and rebuilt on the next directory scan. Search results are unchanged (#54, #140).
 - **`index --simulate` lists the files a real index stores** — In a workspace without a Git repository, `--simulate` no longer leaves out files that `.gitignore` names but the index stores.
 - **Decision log path guard** — ChunkHound disables the log with one warning and no fallback if the log, its rotation file, or its lock file is the database, even through a hard link. Paths without `.jsonl` no longer work. The check runs at startup; replacing files or directories afterward can redirect the log (#89).
 - **Stopping during a file update keeps the old index entry** — When ChunkHound stops while it is storing a file, it now undoes that write and keeps the file's earlier chunks and embeddings. Before, the new chunks were stored without embeddings, and semantic search missed them until a later pass embedded them (#46).
