@@ -50,6 +50,10 @@ class CodeMapperInvalidConcurrencyError(ValueError):
     """Raised when concurrency configuration is invalid."""
 
 
+class ApiKeyRejectedError(RuntimeError):
+    """Report a provider authentication failure that cannot be retried."""
+
+
 @dataclass
 class CodeMapperPipelineResult:
     overview_result: dict[str, Any]
@@ -270,7 +274,27 @@ _RETRYABLE_POI_ERROR_SUBSTRINGS = (
 )
 
 
+def _has_http_401(exc: BaseException) -> bool:
+    """Detect an authentication failure even when a provider wraps it."""
+    return any(
+        getattr(chained, "status_code", None) == 401
+        for chained in _iter_exception_chain(exc)
+    )
+
+
+def _raise_if_api_key_rejected(exc: Exception) -> None:
+    """Give actionable guidance for a rejected key without wrapping it twice."""
+    if not isinstance(exc, ApiKeyRejectedError) and _has_http_401(exc):
+        raise ApiKeyRejectedError(
+            "API key rejected (HTTP 401). Check the configured API key. "
+            f"Provider error: {exc}"
+        ) from exc
+
+
 def _is_retryable_poi_error(exc: BaseException) -> bool:
+    if _has_http_401(exc):
+        return False
+
     for chained in _iter_exception_chain(exc):
         if isinstance(chained, (TimeoutError, OSError)):
             return True
@@ -683,6 +707,7 @@ async def run_code_mapper_pipeline(
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            _raise_if_api_key_rejected(exc)
             if not _is_retryable_poi_error(exc):
                 raise
 
