@@ -544,9 +544,13 @@ class TransientSearchService:
         has_more = next_offset < total and (
             next_offset < window if offset_only else next_offset + page_size <= window
         )
-        # Round the window down to a whole page so every page derived from
-        # `total` is servable; `corpus_total` keeps the unbounded count.
-        servable = window if offset_only else _servable_window(window, page_size)
+        # Round down on the caller's offset grid so every advertised page fits.
+        remainder = offset % page_size if page_size else 0
+        servable = (
+            window
+            if offset_only
+            else remainder + _servable_window(window - remainder, page_size)
+        )
         return {
             "offset": offset,
             "page_size": page_size,
@@ -721,12 +725,9 @@ class TransientSearchService:
                 outputs.append(error)
                 continue
             available = len(merged)
-            outputs.append(
-                (
-                    merged[offset : offset + page_size],
-                    self._pagination(page_size, offset, available, snapshot_size),
-                )
-            )
+            page = self._pagination(page_size, offset, available, snapshot_size)
+            del page["corpus_total"]
+            outputs.append((merged[offset : offset + page_size], page))
         return outputs
 
     async def search_semantic(
@@ -813,6 +814,7 @@ class TransientSearchService:
         )
         available = len(merged)
         page = self._pagination(page_size, offset, available, snapshot_size)
+        del page["corpus_total"]
         return merged[offset : offset + page_size], page
 
     async def _search_both_snapshot(
@@ -1136,9 +1138,9 @@ class TransientSearchService:
             transient_task, db_task
         )
         merged = self._merge_regex(transient_results, db_results)
-        return merged[offset : offset + page_size], self._pagination(
-            page_size, offset, len(merged)
-        )
+        page = self._pagination(page_size, offset, len(merged))
+        del page["corpus_total"]
+        return merged[offset : offset + page_size], page
 
     @staticmethod
     def _merge_regex(
@@ -1323,6 +1325,8 @@ class TransientSearchService:
             # A transient hybrid ranks only a bounded snapshot, so it cannot
             # report a corpus-wide count.
             del pagination["corpus_total"]
+        if available < unbounded:
+            combined = combined[:available]
         return combined[offset : offset + page_size], pagination
 
     async def get_chunk_similarities_async(

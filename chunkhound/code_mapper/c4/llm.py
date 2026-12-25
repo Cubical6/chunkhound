@@ -9,7 +9,10 @@ from typing import Literal, TypeVar
 
 from pydantic import BaseModel, ValidationError
 
-from chunkhound.code_mapper.service import _is_retryable_poi_error
+from chunkhound.code_mapper.service import (
+    _is_retryable_poi_error,
+    _raise_if_api_key_rejected,
+)
 from chunkhound.llm_manager import LLMManager
 from chunkhound.services.extraction.budget import InputLimit, resolve_input_limit
 from chunkhound.services.extraction.errors import ProviderInputRefusedError
@@ -209,6 +212,7 @@ class C4Llm:
             except ValidationError as exc:
                 raise AnswerRejectedError(f"{step}: invalid answer schema") from exc
             except Exception as exc:
+                _raise_if_api_key_rejected(exc)
                 if _is_retryable_poi_error(exc):
                     raise TransientStepError(f"{step}: {exc}") from exc
                 raise
