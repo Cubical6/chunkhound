@@ -13,6 +13,7 @@ import time
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import Lock
@@ -32,7 +33,15 @@ _lock = Lock()
 # for the full timeout.
 _lock_timed_out = False
 
-_trace: ContextVar[tuple[str, str | None] | None] = ContextVar(
+
+@dataclass(frozen=True)
+class _TraceContext:
+    trace_id: str
+    parent_trace_id: str | None = None
+    tool: str | None = None
+
+
+_trace: ContextVar[_TraceContext | None] = ContextVar(
     "decision_log_trace", default=None
 )
 
@@ -86,11 +95,14 @@ def is_enabled() -> bool:
 
 
 @contextmanager
-def trace() -> Iterator[str]:
-    """Scope a fresh trace, preserving and restoring its parent context."""
+def trace(tool: str | None = None) -> Iterator[str]:
+    """Scope a fresh trace and inherit its parent's tool unless one is supplied."""
     previous = _trace.get()
     trace_id = uuid4().hex
-    token = _trace.set((trace_id, previous[0] if previous else None))
+    parent_trace_id = previous.trace_id if previous else None
+    if tool is None and previous is not None:
+        tool = previous.tool
+    token = _trace.set(_TraceContext(trace_id, parent_trace_id, tool))
     try:
         yield trace_id
     finally:
@@ -240,8 +252,8 @@ def record(event: str, payload: Mapping[str, Any]) -> None:
     """Append one event with authoritative Schema v1 common fields.
 
     Without an explicit trace scope, each record gets an independent trace ID.
-    Lock timeouts and other write failures drop the record without affecting
-    the caller.
+    Records without an originating tool are attributed to search. Lock timeouts
+    and other write failures drop the record without affecting the caller.
     """
     if not is_enabled():
         return
@@ -250,14 +262,15 @@ def record(event: str, payload: Mapping[str, Any]) -> None:
             path = _path
             if path is None:
                 return
-            trace_id, parent_trace_id = _trace.get() or (uuid4().hex, None)
+            context = _trace.get() or _TraceContext(uuid4().hex)
             data = {
                 **payload,
                 "schema_version": 1,
                 "ts": datetime.now(timezone.utc).isoformat(),
                 "event": event,
-                "trace_id": trace_id,
-                "parent_trace_id": parent_trace_id,
+                "trace_id": context.trace_id,
+                "parent_trace_id": context.parent_trace_id,
+                "tool": context.tool if context.tool is not None else "search",
                 "chunkhound_version": __version__,
             }
             line = json.dumps(_json_safe(data), default=str, allow_nan=False) + "\n"
