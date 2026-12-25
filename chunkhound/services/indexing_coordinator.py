@@ -2989,25 +2989,6 @@ class IndexingCoordinator(BaseService):
                 # side honors the CH root .gitignore (root-only) or ignores it entirely.
                 indexing_config = self._indexing_config_or_none()
                 _git_backend, wr_only = self._ignore_backend_and_overlay()
-                # Simple overlay prefixes (directory-only) parsed from root .gitignore (best-effort)
-                overlay_prefixes: list[str] = []
-                if wr_only:
-                    try:
-                        gi = directory / ".gitignore"
-                        if gi.exists():
-                            for raw in gi.read_text(
-                                encoding="utf-8", errors="ignore"
-                            ).splitlines():
-                                if not raw or raw.lstrip().startswith("#"):
-                                    continue
-                                ln = raw.strip()
-                                if ln.endswith("/"):
-                                    ln = ln[:-1]
-                                    if ln.startswith("/"):
-                                        ln = ln[1:]
-                                    overlay_prefixes.append(ln.strip("/"))
-                    except Exception:
-                        overlay_prefixes = []
                 # Reuse same sources selection; engine respects config overlay flag
                 local_engine = self._get_or_build_ignore_engine(
                     root=directory,
@@ -3046,23 +3027,6 @@ class IndexingCoordinator(BaseService):
                             except Exception:
                                 continue
                         if not inside_repo:
-                            # Overlay prefix shortcut (best-effort) for non-repo files
-                            try:
-                                rel: str = (
-                                    fp.resolve()
-                                    .relative_to(directory.resolve())
-                                    .as_posix()
-                                )
-                            except Exception:
-                                rel = fp.name
-                            if overlay_prefixes:
-                                skip = False
-                                for pref in overlay_prefixes:
-                                    if rel == pref or rel.startswith(pref + "/"):
-                                        skip = True
-                                        break
-                                if skip:
-                                    continue
                             # The walk already applied ``local_engine`` (the
                             # native matcher reached the scanner), so files it
                             # ignores are not in ``non_repo_files``; a second
