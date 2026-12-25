@@ -592,6 +592,9 @@ class IndexingCoordinator(BaseService):
                         getattr(result, "content_hash", None),
                         result.error or "skipped",
                     )
+                except DatabaseTemporarilyUnavailableError:
+                    # Let realtime retry the skip when the database is available.
+                    raise
                 except Exception:
                     logger.warning(
                         "Failed to record skipped file in DB; next run will re-evaluate",
