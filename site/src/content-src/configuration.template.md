@@ -865,7 +865,7 @@ The decision log is an optional local file that records why a search or research
 | Option | Type | Default | Env Var | Description |
 |---|---|---|---|---|
 | `enabled` | `bool` | `false` | `CHUNKHOUND_DECISION_LOG__ENABLED` | Write decision records |
-| `path` | `string` | `.chunkhound/decisions.jsonl` | `CHUNKHOUND_DECISION_LOG__PATH` | Log file; must resolve inside the project's resolved `.chunkhound/` directory. Relative paths start at the project root; remote config cannot set this option |
+| `path` | `string` | `.chunkhound/decisions.jsonl` | `CHUNKHOUND_DECISION_LOG__PATH` | Log file; must resolve inside the project's resolved `.chunkhound/` directory and end in `.jsonl`. Relative paths start at the project root; remote config cannot set this option |
 | `max_size_mb` | `number` | `50` | `CHUNKHOUND_DECISION_LOG__MAX_SIZE_MB` | Rotate the file above this size in MiB (minimum: 1) |
 
 ```json
@@ -880,7 +880,7 @@ The MCP server writes to the log, and so do the CLI commands that search or run 
 
 **Privacy.** Records contain the text of your queries, and the research records also contain the follow-up questions and gap queries the LLM generated. The chunk selection records contain the file paths and line ranges of chunks. They never contain chunk or file content. The file stays on your machine: ChunkHound never uploads it. On POSIX, newly created log files are owner-only (`0600`) and new log directories are owner-only (`0700`); existing permissions are left unchanged (Windows uses its platform permissions).
 
-**Location.** The log path must stay inside the project's `.chunkhound/` directory after resolving `~`, `..` and symlinks (the directory itself is resolved too). An outside path disables logging with one warning, without falling back to the default path.
+**Location.** After resolving `~`, `..` and symlinks, the log path must stay inside the project's `.chunkhound/` directory and end in `.jsonl`. If `.chunkhound` is a symlink, the log goes wherever it points. ChunkHound refuses the path if the log, `<filename>.1` or `<filename>.lock` is the database, including through a hard link. A refused path disables logging with one warning and no fallback to the default path. Previously working paths without `.jsonl` now disable logging until renamed and updated in the configuration. ChunkHound checks once at startup; replacing files or directories afterward can redirect the log.
 
 **Rotation.** When the file grows past `max_size_mb` (at least 1 MiB), ChunkHound renames it to `<filename>.1` (for example, `d.jsonl.1` for `d.jsonl`) and starts a new file. It keeps one old file; the next rotation overwrites it.
 
@@ -1100,7 +1100,7 @@ Most environment variables use the `CHUNKHOUND_` prefix with `__` (double unders
 | `CHUNKHOUND_INDEXING__WORKSPACE_GITIGNORE_NONREPO` | Use CH root .gitignore only for non-repo paths (default: true) |
 | `CHUNKHOUND_INDEXING__REALTIME_BACKEND` | Filesystem monitoring backend: `watchman`, `watchdog`, or `polling` |
 | `CHUNKHOUND_DECISION_LOG__ENABLED` | Write the local [decision log](#decision-log) (`true`/`1`/`yes`; default: false) |
-| `CHUNKHOUND_DECISION_LOG__PATH` | Decision log file (default: `.chunkhound/decisions.jsonl` in the project root) |
+| `CHUNKHOUND_DECISION_LOG__PATH` | Decision log file; must end in `.jsonl` (default: `.chunkhound/decisions.jsonl` in the project root) |
 | `CHUNKHOUND_DECISION_LOG__MAX_SIZE_MB` | Rotate the decision log above this size (MB, default: 50) |
 | `CHUNKHOUND_MCP__REALTIME_INDEXING` | Watch and index changes while `chunkhound mcp` runs (default: true). Set `false` (or `mcp.realtime_indexing` in the config file) to serve the existing index without watching or an initial scan; to refresh it, stop the MCP server and run `chunkhound index` |
 | `CHUNKHOUND_DB_EXECUTE_TIMEOUT` | Legacy alias for `CHUNKHOUND_DATABASE__EXECUTE_TIMEOUT_SECONDS` |

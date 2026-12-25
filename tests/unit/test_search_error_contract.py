@@ -223,6 +223,7 @@ def test_read_only_semantic_search_without_hnsw_index(
     try:
         # Enough vectors to trigger crash recovery if the search tries to rebuild.
         chunk_ids = _store_embedded_chunks(writer, count=32)
+        writer.ensure_all_hnsw_indexes()
         writer.execute_query(f"DROP INDEX idx_hnsw_{len(_VECTOR)}")
     finally:
         writer.disconnect()

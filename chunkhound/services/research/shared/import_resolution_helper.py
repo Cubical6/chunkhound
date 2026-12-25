@@ -147,6 +147,7 @@ async def resolve_and_fetch_imports(
                 # Provider rows contain file_id but may omit the source path.
                 chunk = dict(cast(dict, chunk_result))
                 chunk["file_path"] = relative_path
+                chunk["content_hash"] = file_record.get("content_hash")
                 chunk["content"] = get_chunk_text(chunk)
                 chunk["rerank_score"] = default_score
                 import_chunks.append(chunk)
