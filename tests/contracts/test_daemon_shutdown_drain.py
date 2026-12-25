@@ -185,6 +185,12 @@ def _restore_cleanup_limit(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(daemon_server, "_CLEANUP_TIMEOUT_SECONDS", _REAL_CLEANUP_LIMIT)
 
 
+def _file_state(path: Path) -> tuple[int, int, int]:
+    """Capture metadata because Windows refuses to read an open DuckDB file."""
+    stat = path.stat()
+    return stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+
 def _assert_unpublished(serving: _ServingDaemon) -> None:
     """Verify both publications disappear when the daemon exits."""
     assert not serving.discovery.get_lock_path().exists()
@@ -621,12 +627,12 @@ async def test_compaction_refusal_preserves_index_and_sampled_write(
     artifacts = (paths.compact_backup, paths.compact_new)
     for artifact in artifacts:
         artifact.write_bytes(b"untouched")
-    original = serving.db_path.read_bytes()
+    original = _file_state(serving.db_path)
 
     db.refuse_new_compactions()
     with pytest.raises(DatabaseTemporarilyUnavailableError):
         await asyncio.wait_for(db.compact_database_async(), _TIMEOUT)
-    assert serving.db_path.read_bytes() == original
+    assert _file_state(serving.db_path) == original
     assert all(artifact.read_bytes() == b"untouched" for artifact in artifacts)
 
     sampled = threading.Event()
