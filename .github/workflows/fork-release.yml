@@ -355,8 +355,15 @@ jobs:
             stable_sha="$(git rev-parse 'FETCH_HEAD^{commit}')"
           fi
           tag=fork-latest
-          existing="$(gh api "repos/$GH_REPO/git/matching-refs/tags/$tag" --jq '.[] | select(.ref == "refs/tags/fork-latest") | .ref')"
+          existing="$(gh api "repos/$GH_REPO/git/matching-refs/tags/$tag" --jq '.[] | select(.ref == "refs/tags/fork-latest") | .object.sha')"
           if [[ -n "$existing" ]]; then
+            # A rerun builds the commit of its original run, which can be older
+            # than the commit fork-latest already points to.
+            status="$(gh api "repos/$GH_REPO/compare/$GITHUB_SHA...$existing" --jq '.status')"
+            if [[ "$status" == ahead ]]; then
+              echo "::warning title=Older rolling release skipped::Commit $GITHUB_SHA is older than $existing; fork-latest was left unchanged."
+              exit 0
+            fi
             gh api --method PATCH "repos/$GH_REPO/git/refs/tags/$tag" -f sha="$GITHUB_SHA" -F force=true
           else
             gh api --method POST "repos/$GH_REPO/git/refs" -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA"

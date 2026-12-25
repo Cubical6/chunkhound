@@ -3352,7 +3352,10 @@ class DuckDBProvider(SerialDatabaseProvider):
         content_hash: str | None,
         skip_reason: str,
     ) -> None:
-        """Upsert a file record with skip_reason to prevent re-scanning on next run."""
+        """Record a skip so the next run does not scan the file again.
+
+        Remove indexed content unless a matching hash confirms it is unchanged.
+        """
         self._execute_in_db_thread_sync(
             "record_skipped_file",
             path,
@@ -3378,30 +3381,52 @@ class DuckDBProvider(SerialDatabaseProvider):
         content_hash: str | None,
         skip_reason: str,
     ) -> None:
-        """Executor method for record_skipped_file - runs in DB thread."""
-        conn.execute(
-            """
-            INSERT INTO files
-                (path, name, extension, size, modified_time, content_hash, language, skip_reason)
-            VALUES (?, ?, ?, ?, to_timestamp(?), ?, ?, ?)
-            ON CONFLICT (path) DO UPDATE SET
-                size = EXCLUDED.size,
-                modified_time = EXCLUDED.modified_time,
-                content_hash = EXCLUDED.content_hash,
-                skip_reason = EXCLUDED.skip_reason,
-                updated_at = now()  -- CURRENT_TIMESTAMP parses as a column name in ON CONFLICT SET; use now() instead
-            """,
-            [
-                path,
-                name,
-                extension,
-                size,
-                clamp_mtime(mtime),
-                content_hash,
-                language,
-                skip_reason,
-            ],
-        )
+        """Record a skip and remove potentially stale indexed content atomically."""
+        owns_transaction = not state.get("transaction_active", False)
+        if owns_transaction:
+            self._executor_begin_transaction(conn, state)
+        try:
+            row = conn.execute(
+                "SELECT id, content_hash FROM files WHERE path = ?", [path]
+            ).fetchone()
+            # With matching hashes, the chunks still match the file and a later
+            # scan would not re-index it.
+            if row is not None and (not content_hash or content_hash != row[1]):
+                self._executor_delete_file_chunks(conn, state, row[0])
+            conn.execute(
+                """
+                INSERT INTO files
+                    (path, name, extension, size, modified_time, content_hash, language, skip_reason)
+                VALUES (?, ?, ?, ?, to_timestamp(?), ?, ?, ?)
+                ON CONFLICT (path) DO UPDATE SET
+                    size = EXCLUDED.size,
+                    modified_time = EXCLUDED.modified_time,
+                    content_hash = EXCLUDED.content_hash,
+                    skip_reason = EXCLUDED.skip_reason,
+                    updated_at = now()  -- CURRENT_TIMESTAMP parses as a column name in ON CONFLICT SET; use now() instead
+                """,
+                [
+                    path,
+                    name,
+                    extension,
+                    size,
+                    clamp_mtime(mtime),
+                    content_hash,
+                    language,
+                    skip_reason,
+                ],
+            )
+            if owns_transaction:
+                self._executor_commit_transaction(conn, state, force_checkpoint=False)
+        except BaseException:
+            if owns_transaction:
+                try:
+                    self._executor_rollback_transaction(conn, state)
+                except Exception:
+                    logger.opt(exception=True).warning(
+                        f"Rollback failed after recording skip for {path}"
+                    )
+            raise
 
     def delete_file_completely(self, file_path: str) -> bool:
         """Delete a file and all its chunks/embeddings completely - delegate to file repository."""
@@ -3597,6 +3622,59 @@ class DuckDBProvider(SerialDatabaseProvider):
             pass
 
         return chunk_ids
+
+    def _executor_update_chunks_batch(
+        self, conn: Any, state: dict[str, Any], chunks: list[Chunk]
+    ) -> None:
+        """Refresh stored chunk rows without rewriting their embeddings."""
+        conn.execute("""
+            CREATE TEMPORARY TABLE IF NOT EXISTS temp_chunk_updates (
+                id INTEGER,
+                chunk_type TEXT,
+                symbol TEXT,
+                code TEXT,
+                start_line INTEGER,
+                end_line INTEGER,
+                start_byte INTEGER,
+                end_byte INTEGER,
+                language TEXT,
+                metadata TEXT
+            )
+        """)
+        conn.execute("DELETE FROM temp_chunk_updates")
+        conn.executemany(
+            "INSERT INTO temp_chunk_updates VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    chunk.id,
+                    chunk.chunk_type.value,
+                    chunk.symbol or "",
+                    chunk.code,
+                    chunk.start_line,
+                    chunk.end_line,
+                    chunk.start_byte,
+                    chunk.end_byte,
+                    chunk.language.value if chunk.language else None,
+                    json.dumps(chunk.metadata) if chunk.metadata else None,
+                )
+                for chunk in chunks
+            ],
+        )
+        conn.execute("""
+            UPDATE chunks AS c
+            SET chunk_type = u.chunk_type,
+                symbol = u.symbol,
+                code = u.code,
+                start_line = u.start_line,
+                end_line = u.end_line,
+                start_byte = u.start_byte,
+                end_byte = u.end_byte,
+                language = u.language,
+                metadata = u.metadata,
+                updated_at = CURRENT_TIMESTAMP
+            FROM temp_chunk_updates AS u
+            WHERE c.id = u.id
+        """)
 
     def get_chunk_by_id(
         self, chunk_id: int, as_model: bool = False
@@ -4268,7 +4346,8 @@ class DuckDBProvider(SerialDatabaseProvider):
             # While bulk indexing is active, let its bookend restore the original
             # descriptors. A search can still scan the table in the meantime.
             if (
-                not self._executor_hnsw_index_exists(conn, table_name)
+                not self._connection_manager.is_read_only
+                and not self._executor_hnsw_index_exists(conn, table_name)
                 and not has_hnsw_rebuild_journal(conn)
                 and self._executor_can_build_hnsw_index(conn, table_name)
             ):
@@ -4437,12 +4516,7 @@ class DuckDBProvider(SerialDatabaseProvider):
 
         except Exception as e:
             logger.error(f"Failed to perform semantic search: {e}")
-            return [], {
-                "offset": offset,
-                "page_size": page_size,
-                "has_more": False,
-                "total": 0,
-            }
+            raise
 
     def search_regex(
         self,
@@ -4470,6 +4544,17 @@ class DuckDBProvider(SerialDatabaseProvider):
         )
         return results
 
+    @staticmethod
+    def _validate_regex_pattern(conn: duckdb.DuckDBPyConnection, pattern: str) -> None:
+        """Reject invalid patterns even when the index is empty."""
+        try:
+            conn.execute("SELECT regexp_matches('', ?)", [pattern]).fetchone()
+        except duckdb.InvalidInputException as exc:
+            raise ValueError(
+                f"Invalid regex pattern {pattern!r}: {exc}. "
+                "DuckDB uses RE2 syntax, without lookaround or backreferences."
+            ) from exc
+
     def _executor_search_regex(
         self,
         conn: Any,
@@ -4480,6 +4565,7 @@ class DuckDBProvider(SerialDatabaseProvider):
         path_filter: str | None,
     ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         """Executor method for search_regex - runs in DB thread."""
+        self._validate_regex_pattern(conn, pattern)
         try:
             # Validate and normalize path filter
             normalized_path = self._validate_and_normalize_path_filter(path_filter)
@@ -4556,12 +4642,7 @@ class DuckDBProvider(SerialDatabaseProvider):
 
         except Exception as e:
             logger.error(f"Failed to perform regex search: {e}")
-            return [], {
-                "offset": offset,
-                "page_size": page_size,
-                "has_more": False,
-                "total": 0,
-            }
+            raise
 
     def _executor_get_chunk_similarities(
         self,

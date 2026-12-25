@@ -135,6 +135,7 @@ impl IndexingPipeline {
     /// run. ``"write-index"`` arrives as ``(0, 1)`` when the indexes are
     /// about to be rebuilt and as ``(1, 1)`` when the run changed no rows
     /// and they were left in place.
+    /// ``"embed"`` is also reported after each embedding batch.
     #[pyo3(signature = (files, parse_batch_callback, embed_batch_callback=None, progress_callback=None, incremental=false, analytics_recorder=None, analytics_handle=0, cancellation_token=None))]
     // Existing Python API plus an optional cancellation token.
     #[allow(clippy::too_many_arguments)]
@@ -807,7 +808,7 @@ impl IndexingPipeline {
                         let t_batch = Instant::now();
                         received_files += parsed_files.len() as u64;
 
-                        if !skip_embeddings && !parsed_files.is_empty() {
+                        if !skip_embeddings {
                             // Embed this batch's chunks.
                             let mut embed_targets: Vec<(usize, usize, String)> = Vec::new();
                             for (fi, pf) in parsed_files.iter().enumerate() {
@@ -822,16 +823,27 @@ impl IndexingPipeline {
                             }
                             seen_chunks += embed_targets.len() as u64;
 
+                            // Streaming doesn't know the exact total upfront; refine
+                            // it from the observed chunk density before each batch.
+                            let estimated_total = if received_files > 0 {
+                                ((seen_chunks as f64 / received_files as f64) * total_files as f64)
+                                    .round() as u64
+                            } else {
+                                seen_chunks
+                            };
+
                             if !embed_targets.is_empty() {
                                 if let Some(ref batch_fn) = embed_fn {
-                                    // `None` progress arg is deliberate:
-                                    // embed_batch_parallel's internal progress
-                                    // callback reports a total scoped to just
-                                    // this batch's chunk count, which isn't
-                                    // useful for a cross-batch running estimate
-                                    // — progress is instead computed and
-                                    // emitted once per batch below, using
-                                    // running totals.
+                                    // Report each embedding batch against the running totals.
+                                    let on_progress = |done| {
+                                        let current = embedded_chunks + done;
+                                        emit_progress_gil(
+                                            &progress_cb_embed,
+                                            "embed",
+                                            current,
+                                            estimated_total.max(current),
+                                        );
+                                    };
                                     match Self::embed_batch_parallel(
                                         &pool,
                                         embed_batch_size,
@@ -840,7 +852,7 @@ impl IndexingPipeline {
                                         batch_fn.as_ref(),
                                         &provider,
                                         &model,
-                                        None,
+                                        &on_progress,
                                         stop,
                                     ) {
                                         Ok(outcome) => {
@@ -864,26 +876,11 @@ impl IndexingPipeline {
                                     }
                                 }
                             }
-                        }
-
-                        if !skip_embeddings {
-                            // Exact chunk total isn't known upfront in a
-                            // pipelined/streaming design — estimate it from the
-                            // chunk density observed so far, refined every batch.
-                            // Converges to the exact count as received_files
-                            // approaches total_files (exact on the final batch).
-                            let estimated_total = if received_files > 0 {
-                                ((seen_chunks as f64 / received_files as f64) * total_files as f64)
-                                    .round() as u64
-                            } else {
-                                seen_chunks
-                            }
-                            .max(embedded_chunks);
                             emit_progress_gil(
                                 &progress_cb_embed,
                                 "embed",
                                 embedded_chunks,
-                                estimated_total,
+                                estimated_total.max(embedded_chunks),
                             );
                         }
 
@@ -1525,15 +1522,16 @@ impl IndexingPipeline {
     /// Dispatch embed batches via rayon to the selected embedding adapter.
     ///
     /// Each batch returns one ordered result slot per input text. Python is
-    /// involved only when the selected adapter is `PythonEmbedCallback`.
+    /// involved only through `PythonEmbedCallback` or the progress callback.
     /// Results are collected and applied to ``parsed`` after all batches complete.
+    /// Report the number of vectors received so far after each completed embedding batch.
     ///
     /// **Caller must release the GIL** before entering this method (via
     /// ``py.allow_threads()``).  Each rayon thread re-acquires the GIL
-    /// independently via ``Python::with_gil()``.
+    /// independently via ``Python::with_gil()`` when it needs to call Python.
     // `pool`/`embed_batch_size` were split out of `&self` so this fn can be
-    // called from a thread that doesn't hold `&IndexingPipeline` — that's
-    // the 8th argument; splitting further would obscure the parameter list.
+    // called from a thread that doesn't hold `&IndexingPipeline` — the signature
+    // has nine arguments; splitting further would obscure the parameter list.
     #[allow(clippy::too_many_arguments)]
     fn embed_batch_parallel(
         pool: &rayon::ThreadPool,
@@ -1543,17 +1541,15 @@ impl IndexingPipeline {
         embed_fn: &dyn EmbedBatchFn,
         provider: &str,
         model: &str,
-        progress_callback: Option<Py<PyAny>>,
+        on_progress: &(dyn Fn(u64) + Sync),
         stop: &StopToken,
     ) -> Result<EmbedBatchOutcome, PipelineError> {
         use rayon::prelude::*;
-        use std::sync::atomic::{AtomicU64, Ordering};
         use std::sync::Mutex;
 
         stop.check()?;
         let batch_size = embed_batch_size.max(1);
-        let total = targets.len() as u64;
-        let completed = AtomicU64::new(0);
+        let completed = Mutex::new(0);
 
         let all_results: Mutex<Vec<(usize, usize, Vec<f32>)>> = Mutex::new(Vec::new());
         // Per-batch callback failures don't abort the run (like Python's
@@ -1577,7 +1573,7 @@ impl IndexingPipeline {
                     batch.iter().map(|(fi, ci, _)| (*fi, *ci)).collect();
                 let batch_len = batch.len() as u64;
 
-                match embed_fn.embed_batch_cancellable(&texts, stop) {
+                let vectors_received = match embed_fn.embed_batch_cancellable(&texts, stop) {
                     Ok(embed_result) => {
                         log::trace!(
                             "embedding batch requests={} retries={}",
@@ -1597,6 +1593,7 @@ impl IndexingPipeline {
                                 missing.push((*fi, *ci));
                             }
                         }
+                        let vectors_received = batch_results.len() as u64;
                         all_results
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
@@ -1623,6 +1620,7 @@ impl IndexingPipeline {
                                 .unwrap_or_else(|e| e.into_inner())
                                 .extend(Self::format_batch_errors(&missing, &file_paths, &reason));
                         }
+                        vectors_received
                     }
                     Err(PipelineError::Cancelled) => return,
                     Err(e) => {
@@ -1635,18 +1633,17 @@ impl IndexingPipeline {
                                 &file_paths,
                                 &e.to_string(),
                             ));
+                        0
                     }
                 };
 
-                // Always advance progress — even on failure, like Python's
-                // asyncio.gather(return_exceptions=True) path does.
-                let done = completed.fetch_add(batch_len, Ordering::Relaxed) + batch_len;
-                if let Some(ref prog) = progress_callback {
-                    Python::with_gil(|gil_py| {
-                        let cb = prog.bind(gil_py);
-                        let _ = cb.call1(("embed", done, total));
-                    });
-                }
+                // Serialize counting and reporting so progress cannot go backwards.
+                // Rayon workers don't hold the GIL here, so the callback can take it
+                // under this lock. One report per embedding batch (even on failure)
+                // bounds the rate without dropping the last report before a hanging batch.
+                let mut done = completed.lock().unwrap_or_else(|e| e.into_inner());
+                *done += vectors_received;
+                on_progress(*done);
             });
         });
 

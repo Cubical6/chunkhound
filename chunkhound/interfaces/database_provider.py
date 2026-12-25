@@ -81,12 +81,18 @@ class DatabaseProvider(Protocol):
         the database file (see `set_rust_pipeline_in_progress`)."""
         ...
 
-    def note_rust_pipeline_progress(self, phase: str) -> None:
-        """Record that the Rust run holding the file reported progress in phase.
+    def note_rust_pipeline_progress(
+        self, phase: str, current: int = 0, total: int = 0, chunks: int = 0
+    ) -> None:
+        """Record progress from the Rust run holding the database file.
 
         Must not go through the serial executor's queue, which rejects work
         while the Rust pipeline owns the file.
         """
+        ...
+
+    def rust_pipeline_status(self) -> dict[str, Any] | None:
+        """Return the native run's status, or None outside a database hold."""
         ...
 
     def rust_pipeline_progress(self) -> tuple[float, str | None] | None:
@@ -553,15 +559,19 @@ class DatabaseProvider(Protocol):
     async def store_file_result_async(
         self,
         file: File,
-        plan_chunks: Callable[[int, list[Chunk]], tuple[list[int], list[Chunk]]],
-    ) -> tuple[int, bool, list[Chunk]]:
+        plan_chunks: Callable[
+            [int, list[Chunk]], tuple[list[int], list[Chunk], list[Chunk]]
+        ],
+    ) -> tuple[int, bool, list[Chunk], list[Chunk]]:
         """Store one parsed file and its chunks as one atomic operation.
 
         Upserts the file row, then calls ``plan_chunks(file_id, existing_chunks)``
-        for ``(chunk_ids_to_delete, chunks_to_insert)`` and applies both, all in
-        one database submission that commits or rolls back as a unit.
-        Returns ``(file_id, is_existing, inserted_chunks)``, each inserted chunk
-        carrying its new id.
+        for ``(chunk_ids_to_delete, chunks_to_update, chunks_to_insert)``.
+        Updates carry their existing ids and preserve embeddings. All operations
+        commit or roll back as a unit in one database submission.
+        Cancelling the call before the commit rolls back the whole write.
+        Returns ``(file_id, is_existing, inserted_chunks, updated_chunks)``, with
+        every written chunk carrying its stored id.
         """
         ...
 

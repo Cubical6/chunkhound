@@ -358,7 +358,8 @@ class PaginationInfo(TypedDict):
     derived from it is reachable, and ``next_offset`` is always a page the same
     search accepts. ``corpus_total`` is the unbounded match count and may exceed
     that window; it is present only when the search counted the whole corpus and
-    is omitted for transient hybrid search, which ranks a bounded snapshot.
+    is omitted when ranking a bounded snapshot, as in transient hybrid search
+    or when combining diff and indexed results (``vector_source="both"``).
     """
 
     offset: int
@@ -486,8 +487,9 @@ def format_search_results_markdown(
     end_num = offset + len(results)
 
     if total is not None and page_size:
-        total_pages = max(1, -(-total // page_size))
         current_page = (offset // page_size) + 1
+        remaining = total - offset - page_size
+        total_pages = max(1, current_page - (-remaining // page_size))
         footer = f"Page {current_page} of {total_pages} (results {start_num}–{end_num} of {total})"
     else:
         footer = f"Results {start_num}–{end_num}"
@@ -599,19 +601,23 @@ async def _resolve_commit_range(
     commit_hash: str | None,
     last_n_commits: int | None,
     services: DatabaseServices,
+    *,
+    needs_diff: bool = True,
 ) -> str | None:
-    """Resolve mutually-exclusive commit inputs to a single git revision range."""
+    """Validate commit selectors and resolve a revision range only if needed."""
     if sum(x is not None for x in [commit_range, commit_hash, last_n_commits]) > 1:
         raise ValueError(
             "Provide at most one of: commit_range, commit_hash, last_n_commits."
         )
+    if commit_hash is not None and not commit_hash.strip():
+        raise ValueError("commit_hash must not be empty.")
+    if last_n_commits is not None and last_n_commits <= 0:
+        raise ValueError("last_n_commits must be a positive integer.")
+    if not needs_diff:
+        return None
     if commit_hash is not None:
-        if not commit_hash.strip():
-            raise ValueError("commit_hash must not be empty.")
         return f"{commit_hash}^..{commit_hash}"
     if last_n_commits is not None:
-        if last_n_commits <= 0:
-            raise ValueError("last_n_commits must be a positive integer.")
         # Local import, like the other git_diff uses below, to avoid a circular
         # dependency with this module.
         from chunkhound.core.git_diff import resolve_last_n_commits_range
@@ -776,7 +782,11 @@ async def search_impl(
     offset = max(0, offset)
 
     effective_commit_range = await _resolve_commit_range(
-        commit_range, commit_hash, last_n_commits, services
+        commit_range,
+        commit_hash,
+        last_n_commits,
+        services,
+        needs_diff=type == "semantic" and vector_source != "db",
     )
 
     # The diff search path has no strategies, so it cannot honor one.
@@ -931,7 +941,11 @@ async def deep_research_impl(
     validate_research_prerequisites(embedding_manager, llm_manager)
 
     effective_commit_range = await _resolve_commit_range(
-        commit_range, commit_hash, last_n_commits, services
+        commit_range,
+        commit_hash,
+        last_n_commits,
+        services,
+        needs_diff=vector_source != "db",
     )
 
     scope_warning = await asyncio.to_thread(
