@@ -49,6 +49,7 @@ wrote it.
 
 ## Fixed
 
+- **Research notices stale index hits** — Code research uses indexed excerpts and line numbers when a matched file has changed or disappeared, and shows the affected paths as code above the answer. Research with Git diffs keeps historical evidence, uses working-tree excerpts where they can be matched, and warns when a file differs from the index or is unreadable (#194).
 - **Embedding batches no longer bloat the database** — Storing new embeddings no longer grows the database by a full copy of the vector index per batch. The index is removed when embeddings are stored and rebuilt on the next directory scan. Search results are unchanged (#54, #140).
 - **`index --simulate` lists the files a real index stores** — In a workspace without a Git repository, `--simulate` no longer leaves out files that `.gitignore` names but the index stores.
 - **Decision log path guard** — ChunkHound disables the log with one warning and no fallback if the log, its rotation file, or its lock file is the database, even through a hard link. Paths without `.jsonl` no longer work. The check runs at startup; replacing files or directories afterward can redirect the log (#89).
