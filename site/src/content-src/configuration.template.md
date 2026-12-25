@@ -886,7 +886,7 @@ The MCP server writes to the log, and so do the CLI commands that search or run 
 
 **Lock file.** Next to the log, ChunkHound creates `<filename>.lock` (for example, `d.jsonl.lock`). Processes that write to the same log lock this file, so rotations and appends never interleave. It is owner-only on POSIX like a new log file, stays empty and is never removed; you can delete it when no ChunkHound process is running.
 
-**Failures.** Logging never fails a search or a research run. If the file cannot be written, ChunkHound skips the record and reports the problem only in the debug log.
+**Failures.** Logging never fails a search or a research run. If the file cannot be written, ChunkHound skips the record and reports the problem only in the debug log. The same happens when another process keeps the lock file locked: ChunkHound waits at most about 0.1 seconds, then skips records without waiting until the lock is free again.
 
 ### Record format (schema version 1)
 

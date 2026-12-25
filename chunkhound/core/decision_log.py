@@ -4,6 +4,7 @@ Writes are synchronous and unbuffered between calls. No analytics uploader or
 native extension is involved; callers must opt in through configuration.
 """
 
+import errno
 import json
 import math
 import os
@@ -15,16 +16,22 @@ from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import Lock
-from typing import Any
+from typing import Any, BinaryIO
 from uuid import uuid4
 
 from loguru import logger
 
 from chunkhound.version import __version__
 
+_LOCK_TIMEOUT_S = 0.1
+_LOCK_RETRY_INTERVAL_S = 0.005
 _path: Path | None = None
 _max_size_bytes: float = 50 * 1024 * 1024
 _lock = Lock()
+# Without this, every record in a research run could stall the event loop
+# for the full timeout.
+_lock_timed_out = False
+
 _trace: ContextVar[tuple[str, str | None] | None] = ContextVar(
     "decision_log_trace", default=None
 )
@@ -39,15 +46,16 @@ def _debug_failure(action: str) -> None:
 
 
 def configure(config: Any, target_dir: Path) -> None:
-    """Replace process-wide settings; missing config sections disable logging.
+    """Replace settings and reset lock contention; missing settings disable logging.
 
     Paths must resolve inside the project's resolved .chunkhound directory.
     Relative paths start at the project root. Configuration never creates
     directories or opens the log; a refused path leaves logging disabled.
     """
-    global _path, _max_size_bytes
+    global _path, _max_size_bytes, _lock_timed_out
     with _lock:
         _path = None
+        _lock_timed_out = False
         try:
             settings = getattr(config, "decision_log", None)
             if settings is None or not settings.enabled:
@@ -165,29 +173,66 @@ def _mkdir_private(path: Path) -> None:
         path.mkdir(mode=0o700, exist_ok=True)
 
 
+def _try_file_lock(stream: BinaryIO) -> bool:
+    """Attempt an exclusive lock without waiting; return false only on contention."""
+    if sys.platform == "win32":
+        import msvcrt
+
+        # Windows permits locking a byte range beyond EOF.
+        stream.seek(0)
+        try:
+            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError as exc:
+            if exc.errno == errno.EACCES:
+                return False
+            raise
+    else:
+        import fcntl
+
+        try:
+            fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                return False
+            raise
+    return True
+
+
+def _acquire_file_lock(stream: BinaryIO) -> None:
+    """Wait briefly for the lock, or probe once if the last attempt timed out.
+
+    Raises:
+        TimeoutError: The sidecar lock remained held by another writer.
+    """
+    global _lock_timed_out
+    deadline = time.monotonic() + (0 if _lock_timed_out else _LOCK_TIMEOUT_S)
+    while not _try_file_lock(stream):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            _lock_timed_out = True
+            raise TimeoutError("Decision log lock is held by another writer")
+        time.sleep(min(_LOCK_RETRY_INTERVAL_S, remaining))
+    _lock_timed_out = False
+
+
 @contextmanager
 def _file_lock(path: Path) -> Iterator[None]:
+    """Hold the sidecar lock across an append and any preceding rotation."""
     # Keep the sidecar in place: locking the log inode would not survive rotation.
     fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
     with os.fdopen(fd, "r+b") as stream:
-        if sys.platform == "win32":
-            import msvcrt
+        _acquire_file_lock(stream)
+        try:
+            yield
+        finally:
+            if sys.platform == "win32":
+                import msvcrt
 
-            # Windows permits locking a byte range beyond EOF.
-            stream.seek(0)
-            msvcrt.locking(stream.fileno(), msvcrt.LK_LOCK, 1)
-            try:
-                yield
-            finally:
                 stream.seek(0)
                 msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
-        else:
-            import fcntl
+            else:
+                import fcntl
 
-            fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
                 fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
 
 
@@ -195,7 +240,8 @@ def record(event: str, payload: Mapping[str, Any]) -> None:
     """Append one event with authoritative Schema v1 common fields.
 
     Without an explicit trace scope, each record gets an independent trace ID.
-    All serialization, directory, rotation and write failures are best-effort.
+    Lock timeouts and other write failures drop the record without affecting
+    the caller.
     """
     if not is_enabled():
         return

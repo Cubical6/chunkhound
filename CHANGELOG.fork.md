@@ -48,6 +48,7 @@ wrote it.
 
 ## Fixed
 
+- **Decision log lock wait** — A process that stalls while holding the decision log lock no longer freezes the MCP server or a search: ChunkHound waits at most about 0.1 seconds, then skips records until the lock is free again (#90).
 - **Websearch quoted phrases** — Expanded searches keep model-generated queries and append missing quoted phrases instead of replacing them with the full question (#95).
 - **Unmatched paths with both vector sources** — Semantic `search` and `code_research` with `vector_source="both"` and no commit input now return the "matches no indexed file" error for a `path` that matches nothing, as with `db`, instead of an empty result or a research run. With a commit input nothing changes (#123).
 - **Missing vectors are repaired automatically** — With embeddings enabled, `chunkhound index` creates missing vectors even when no file changed. The daemon does so too after a scan, a resync or a temporary provider failure, and continuous edits no longer hold back new vectors. `daemon_status` shows the number of missing chunks under `scan_progress.realtime.embedding_coverage`. After a provider or model switch, the repair can embed the whole index again and use provider quota for it. Adopted from upstream PR 467 (#193).
