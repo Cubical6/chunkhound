@@ -251,6 +251,7 @@ def test_single_row_insert_embedding_uses_true_upsert_contract(
             }
         ]
         assert provider.insert_embeddings_batch(first_payload) == 1
+        provider.ensure_all_hnsw_indexes()
         original_row = _get_embedding_rows(provider, chunk_id, "test", "mini")
         first_id = original_row[0]["id"]
         assert len(original_row) == 1
@@ -1076,6 +1077,9 @@ def test_provider_batch_failure_rolls_back_without_hnsw(
                 return self._real_conn.execute(*args, **kwargs)
 
             def executemany(self, sql, batch):
+                """Inject a failure after writing the first batch of vectors."""
+                if not sql.lstrip().startswith("INSERT INTO embeddings_3 "):
+                    return self._real_conn.executemany(sql, batch)
                 self._executemany_calls += 1
                 if self._executemany_calls == 1:
                     self._real_conn.executemany(sql, batch)
@@ -1206,6 +1210,9 @@ def test_provider_batch_failure_leaves_outer_transaction_open(
                 return self._real_conn.execute(*args, **kwargs)
 
             def executemany(self, sql, batch):
+                """Inject a failure after writing the first vector of the batch."""
+                if not sql.lstrip().startswith("INSERT INTO embeddings_3 "):
+                    return self._real_conn.executemany(sql, batch)
                 self._executemany_calls += 1
                 if self._executemany_calls == 1:
                     self._real_conn.executemany(sql, batch[:1])
