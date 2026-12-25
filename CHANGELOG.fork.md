@@ -48,6 +48,7 @@ wrote it.
 
 ## Fixed
 
+- **PHP includes stay inside the project** — Research no longer follows a `require` or `include` that leads outside the project, and no longer logs a warning for each one. Code from those files was never part of an answer.
 - **No forced daemon stop during database work** — Startup and indexing leave a daemon running while it is changing the database and tell you to retry later; an idle, stuck daemon can still be stopped (#33).
 - **Safe daemon shutdown during indexing** — The daemon keeps its database lock and registry entry until compaction or native indexing finishes, even when an idle or slow client stays connected (#33).
 - **Safe scan cancellation** — Stopping a directory scan now stops the indexing engine before Python reopens the database (#33, #191).
