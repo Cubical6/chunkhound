@@ -49,6 +49,7 @@ wrote it.
 
 ## Fixed
 
+- **`index --simulate` lists the files a real index stores** — In a workspace without a Git repository, `--simulate` no longer leaves out files that `.gitignore` names but the index stores.
 - **Correct totals when paging through diff search** — `total` is no longer lower than the last result on the page when the offset is not a multiple of the page size, and the "Page X of Y" footer matches. `vector_source="both"` no longer reports `corpus_total`, which was the size of the candidate list and not of the whole index. A hybrid diff search returns no results past its limit of 500 (#66).
 - **Index-only searches ignore `last_n_commits` without Git** — A regex search, a semantic search with `vector_source="db"` and `code_research` with `vector_source="db"` no longer fail with "not a git repository" when `last_n_commits` is set outside a Git repository. Invalid or conflicting commit options are still refused (#63).
 - **`--last-n` after a merge stays close to N commits** — When merged branches leave more than one possible base, `last_n_commits` and `--last-n` now compare with the first commit on the main line that falls outside the last N commits. A merge with N=1 therefore no longer includes the commit before the merge, and unrelated merged histories no longer select the whole repository. A log warning says when the range still holds more than N commits, and when it touches the edge of a shallow clone (#62).
