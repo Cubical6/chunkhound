@@ -24,6 +24,13 @@ from loguru import logger
 from chunkhound.core.types.common import Language
 from chunkhound.core.utils.chunk_utils import get_chunk_id
 from chunkhound.database_factory import DatabaseServices
+from chunkhound.services.research.shared.changed_sources import (
+    EXCERPT_SEPARATOR as _EXCERPT_SEPARATOR,
+)
+from chunkhound.services.research.shared.changed_sources import (
+    read_diff_current_source,
+    read_indexed_source,
+)
 from chunkhound.services.research.shared.chunk_range import (
     expand_to_natural_boundaries,
     get_chunk_expanded_range,
@@ -64,7 +71,22 @@ async def resolve_source_text_async(provider: Any, file_path: str) -> str | None
     return resolve_source_text(provider, file_path)
 
 
-_EXCERPT_SEPARATOR = "\n\n...\n\n"
+async def read_matched_source(
+    provider: Any,
+    file_path: str,
+    chunks: list[dict[str, Any]],
+    *,
+    diff_mode: bool = False,
+) -> tuple[str | None, bool]:
+    """Resolve matched evidence and indicate whether it is an indexed excerpt."""
+    if not any("content_hash" in chunk for chunk in chunks):
+        return await resolve_source_text_async(provider, file_path), False
+    if diff_mode:
+        live = read_diff_current_source(provider.get_base_directory, file_path, chunks)
+        return live, False
+    return read_indexed_source(provider.get_base_directory, file_path, chunks)
+
+
 _LATER_DIFF_PART = re.compile(r" \(part (?:[2-9]|[1-9]\d+)\)$")
 
 type _SnippetKey = tuple[str | None, int | str]
@@ -412,7 +434,9 @@ async def read_transient_sources_with_budget(
                 historical, historical_segments = selected_excerpt(
                     authoritative_matches, evidence_chars // 2
                 )
-                source = await resolve_source_text_async(provider, path)
+                source, _ = await read_matched_source(
+                    provider, path, current_matches, diff_mode=True
+                )
                 current, current_segments = (
                     current_source_excerpt(
                         source,
@@ -442,7 +466,9 @@ async def read_transient_sources_with_budget(
             # DB results in a mixed diff+DB search are ordinary current-source
             # matches. Read their source normally instead of treating the small
             # search snippets as historical diff hunks.
-            source = await resolve_source_text_async(provider, path)
+            source, _ = await read_matched_source(
+                provider, path, current_matches, diff_mode=True
+            )
             if not source:
                 continue
             # Four bytes per Unicode code point is a conservative UTF-8 bound.
@@ -576,8 +602,8 @@ class FileReader:
                 break
 
             try:
-                content = await resolve_source_text_async(
-                    self._db_services.provider, file_path
+                content, from_index = await read_matched_source(
+                    self._db_services.provider, file_path, file_chunks
                 )
                 if content is None:
                     logger.warning(f"File not found: {file_path}")
@@ -591,8 +617,8 @@ class FileReader:
                 # Estimate tokens
                 estimated_tokens = llm.estimate_tokens(content)
 
-                if estimated_tokens <= budget:
-                    # File fits in budget, check against overall limit (skip if unlimited)
+                if from_index or estimated_tokens <= budget:
+                    # Indexed excerpts need no line slicing; check overall budget.
                     if (
                         budget_limit is None
                         or total_tokens + estimated_tokens <= budget_limit
@@ -640,7 +666,7 @@ class FileReader:
                         chunk_with_context = "\n".join(lines[start_idx:end_idx])
                         chunk_contents.append(chunk_with_context)
 
-                    combined_chunks = "\n\n...\n\n".join(chunk_contents)
+                    combined_chunks = _EXCERPT_SEPARATOR.join(chunk_contents)
                     chunk_tokens = llm.estimate_tokens(combined_chunks)
 
                     # Check against overall token limit (skip if unlimited)

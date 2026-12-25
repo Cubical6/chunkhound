@@ -22,8 +22,8 @@ from chunkhound.services.research.shared.exploration.elbow_filter import (
     get_unified_score,
 )
 from chunkhound.services.research.shared.file_reader import (
+    read_matched_source,
     read_transient_sources_with_budget,
-    resolve_source_text_async,
 )
 from chunkhound.services.research.shared.models import (
     FILE_CONTENT_TOKENS_MAX,
@@ -464,8 +464,8 @@ class BFSExplorationStrategy:
                 break
 
             try:
-                content = await resolve_source_text_async(
-                    self._db_services.provider, file_path
+                content, _ = await read_matched_source(
+                    self._db_services.provider, file_path, file_chunks
                 )
                 if content is None:
                     continue

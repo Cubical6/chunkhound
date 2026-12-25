@@ -4490,7 +4490,8 @@ class DuckDBProvider(SerialDatabaseProvider):
                         f.path as file_path,
                         f.language,
                         kept.similarity,
-                        c.metadata
+                        c.metadata,
+                        f.content_hash
                     FROM kept
                     JOIN chunks c ON kept.chunk_id = c.id
                     JOIN files f ON c.file_id = f.id
@@ -4521,6 +4522,7 @@ class DuckDBProvider(SerialDatabaseProvider):
                     "language": result[7],
                     "similarity": result[8],
                     "metadata": json.loads(result[9]) if result[9] else {},
+                    "content_hash": result[10],
                 }
                 for result in results
             ]
@@ -4623,7 +4625,8 @@ class DuckDBProvider(SerialDatabaseProvider):
                     c.end_line,
                     f.path as file_path,
                     f.language,
-                    c.metadata
+                    c.metadata,
+                    f.content_hash
                 FROM chunks c
                 JOIN files f ON c.file_id = f.id
                 WHERE {where_clause}
@@ -4645,6 +4648,7 @@ class DuckDBProvider(SerialDatabaseProvider):
                     "file_path": result[6],  # Keep stored format
                     "language": result[7],
                     "metadata": json.loads(result[8]) if result[8] else {},
+                    "content_hash": result[9],
                 }
                 for result in results
             ]
@@ -4857,7 +4861,8 @@ class DuckDBProvider(SerialDatabaseProvider):
                     f.path as file_path,
                     f.language,
                     c.metadata,
-                    page.distance
+                    page.distance,
+                    f.content_hash
                 FROM page
                 JOIN chunks c ON page.chunk_id = c.id
                 JOIN files f ON c.file_id = f.id
@@ -4883,6 +4888,7 @@ class DuckDBProvider(SerialDatabaseProvider):
                     "language": result[7],
                     "metadata": json.loads(result[8]) if result[8] else {},
                     "score": 1.0 - result[9],  # Convert distance to similarity score
+                    "content_hash": result[10],
                 }
                 for result in results
                 if result[9] is not None
@@ -4968,7 +4974,8 @@ class DuckDBProvider(SerialDatabaseProvider):
                     c.end_line,
                     f.path as file_path,
                     f.language,
-                    {_guarded_cosine_sql("distance", query_dims)} as distance
+                    {_guarded_cosine_sql("distance", query_dims)} as distance,
+                    f.content_hash
                 FROM {table_name} e
                 JOIN chunks c ON e.chunk_id = c.id
                 JOIN files f ON c.file_id = f.id
@@ -4995,6 +5002,7 @@ class DuckDBProvider(SerialDatabaseProvider):
                     "file_path": result[6],  # Keep stored format
                     "language": result[7],
                     "score": 1.0 - result[8],  # Convert distance to similarity score
+                    "content_hash": result[9],
                 }
                 for result in results
                 if result[8] is not None
