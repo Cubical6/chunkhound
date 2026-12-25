@@ -48,6 +48,7 @@ wrote it.
 
 ## Fixed
 
+- **Live saves no longer hang** — Repeated saves of a file no longer hang live updates. A save that replaces embeddings drops the vector index, and a later directory scan rebuilds it when safe, so adding embeddings after most were deleted no longer crashes the process. Searches may wait during the rebuild (#204).
 - **No forced daemon stop during database work** — Startup and indexing leave a daemon running while it is changing the database and tell you to retry later; an idle, stuck daemon can still be stopped (#33).
 - **Safe daemon shutdown during indexing** — The daemon keeps its database lock and registry entry until compaction or native indexing finishes, even when an idle or slow client stays connected (#33).
 - **Safe scan cancellation** — Stopping a directory scan now stops the indexing engine before Python reopens the database (#33, #191).
