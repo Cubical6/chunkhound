@@ -114,6 +114,26 @@ def test_php_files_rejects_missing_directory(tmp_path: Path) -> None:
         corpus.php_files(tmp_path / "missing")
 
 
+def test_php_files_skips_only_the_generated_baseline_path(tmp_path: Path) -> None:
+    for relative in (
+        ".phpstan-baseline.php",
+        "core/.other.php",
+        "core/.phpstan-baseline.php",
+        "core/regular.php",
+        "other/core/.phpstan-baseline.php",
+    ):
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+
+    assert corpus.php_files(tmp_path) == [
+        ".phpstan-baseline.php",
+        "core/.other.php",
+        "core/regular.php",
+        "other/core/.phpstan-baseline.php",
+    ]
+
+
 def test_ignores_line_moves_and_resplits(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
