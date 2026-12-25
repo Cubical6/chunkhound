@@ -90,38 +90,72 @@ def test_lock_keeps_direct_groups_without_components(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    "content",
+    ("content", "reason"),
     [
-        json.dumps(
-            {
-                "version": 3,
-                "scopes": {"/": {"tree_spec": {}, "group_membership": {}}},
-            }
+        (
+            json.dumps(
+                {
+                    "version": 3,
+                    "scopes": {"/": {"tree_spec": {}, "group_membership": {}}},
+                }
+            ),
+            "is from an older version of ChunkHound (lock version 3, expected 5).",
         ),
         # Version 4 locked Dutch documentation outcomes and statuses.
-        '{"version": 4, "scopes": {"/": {"tree_spec": {}}}}',
-        '{"version": 99, "scopes": {}}',
-        '{"scopes": {}}',
-        "{}",
-        "[]",
-        "null",
-        '"version"',
+        (
+            '{"version": 4, "scopes": {"/": {"tree_spec": {}}}}',
+            "is from an older version of ChunkHound (lock version 4, expected 5).",
+        ),
+        (
+            '{"version": 6}',
+            "is from a newer version of ChunkHound (lock version 6, expected 5). "
+            "Upgrade ChunkHound to keep using it.",
+        ),
+        (
+            '{"version": 99, "scopes": {}}',
+            "is from a newer version of ChunkHound (lock version 99, expected 5). "
+            "Upgrade ChunkHound to keep using it.",
+        ),
+        ('{"scopes": {}}', "has no valid lock version (expected 5)."),
+        ("{}", "has no valid lock version (expected 5)."),
+        ("[]", "has no valid lock version (expected 5)."),
+        ("null", "has no valid lock version (expected 5)."),
+        ('"version"', "has no valid lock version (expected 5)."),
+        ('{"version": null}', "has no valid lock version (expected 5)."),
+        ('{"version": "5"}', "has no valid lock version (expected 5)."),
+        ('{"version": true}', "has no valid lock version (expected 5)."),
     ],
 )
-def test_older_lock_gives_clear_message(tmp_path: Path, content: str) -> None:
+def test_lockfile_reports_version_mismatch_and_preserves_file(
+    tmp_path: Path, content: str, reason: str
+) -> None:
     path = tmp_path / LOCK_RELATIVE_PATH
     path.parent.mkdir(parents=True)
-    path.write_text(content)
+    original = content.encode("utf-8")
+    path.write_bytes(original)
+    prefix = f"C4 lockfile {path} "
+    wording = (
+        f"{reason} To start over, move the file aside and run `chunkhound map` again. "
+        "Deleting it loses the manual work under `overrides`; copy that into the new "
+        "lockfile, and check its element IDs, which can differ between versions."
+    )
     for attempt in (
         lambda: read_scope_lock(tmp_path, "/"),
         lambda: write_scope_lock(tmp_path, "/", sample_lock()),
     ):
         with pytest.raises(LockfileError) as raised:
             attempt()
-        assert str(path) in str(raised.value)
-        assert "older version" in str(raised.value)
-        assert "delete" in str(raised.value).lower()
-    assert path.read_text() == content
+        message = str(raised.value)
+        assert message.startswith(prefix)
+        assert message.removeprefix(prefix) == wording
+        assert path.read_bytes() == original
+
+
+def test_current_lock_version_as_float_still_loads(tmp_path: Path) -> None:
+    path = tmp_path / LOCK_RELATIVE_PATH
+    path.parent.mkdir(parents=True)
+    path.write_text('{"version": 5.0, "scopes": {}}', encoding="utf-8")
+    assert read_scope_lock(tmp_path, "/") is None
 
 
 def test_lock_sections_are_independent_per_scope(tmp_path: Path) -> None:
