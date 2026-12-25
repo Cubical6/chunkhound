@@ -49,6 +49,7 @@ wrote it.
 
 ## Fixed
 
+- **Startup scan retries after a database compaction** — When the MCP server's startup scan runs into a database compaction or another indexing run, it now waits and tries again, up to two more times. Before, the scan failed at once, and changed files stayed out of the index until a later rescan. A failed compaction that the scan itself needs still stops the scan (#47).
 - **Stopping during a file update keeps the old index entry** — When ChunkHound stops while it is storing a file, it now undoes that write and keeps the file's earlier chunks and embeddings. Before, the new chunks were stored without embeddings, and semantic search missed them until a later pass embedded them (#46).
 - **Edits keep the embeddings of unchanged code** — When a live update moves code without changing its text, ChunkHound now keeps its embedding and updates the line numbers, symbol and metadata. Before, one line added at the top of a file removed the embeddings of all code below it, and semantic search missed that code until it was embedded again. A directory scan still removes the embeddings of a changed file before it embeds the file again (#172).
 - **Correct totals when paging through diff search** — `total` is no longer lower than the last result on the page when the offset is not a multiple of the page size, and the "Page X of Y" footer matches. `vector_source="both"` no longer reports `corpus_total`, which was the size of the candidate list and not of the whole index. A hybrid diff search returns no results past its limit of 500 (#66).
