@@ -127,9 +127,9 @@ async def test_cancelled_scan_drains_and_resumes(
     batches: list[int] = []
     note_progress = db.note_rust_pipeline_progress
 
-    def progress(phase: str) -> None:
+    def progress(phase: str, current: int = 0, total: int = 0, chunks: int = 0) -> None:
         """Signal when a batch has reached the writer for partial-index recovery."""
-        note_progress(phase)
+        note_progress(phase, current, total, chunks)
         if phase == "write-data":
             loop.call_soon_threadsafe(writing.set)
 

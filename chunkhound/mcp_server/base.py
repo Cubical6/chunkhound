@@ -175,6 +175,7 @@ class MCPServerBase(ABC):
             "is_scanning": False,
             "scan_started_at": None,
             "query_ready_at": None,
+            "native_run": None,
             "realtime": RealtimeIndexingService.health_snapshot_for_config(
                 config,
                 startup_mode=self._realtime_startup_mode(),
@@ -882,7 +883,7 @@ class MCPServerBase(ABC):
         self._scan_progress["realtime"] = realtime
 
     def _current_scan_progress(self) -> dict[str, Any]:
-        """scan_progress for a status read, with the realtime section built now.
+        """Return scan progress with live native and realtime status.
 
         The realtime service publishes its snapshot only when it records
         something, so between publishes the published section can show a
@@ -893,6 +894,13 @@ class MCPServerBase(ABC):
         section), and if building the snapshot fails: status must never break
         a status read. Nothing is written back.
         """
+        progress = {**self._scan_progress, "native_run": None}
+        try:
+            if self.services is not None:
+                progress["native_run"] = self.services.provider.rust_pipeline_status()
+        except Exception as error:
+            self.debug_log(f"Native run status read failed: {error}")
+
         service = self.realtime_indexing
         task = self._realtime_start_task
         if (
@@ -903,14 +911,14 @@ class MCPServerBase(ABC):
             or task.exception() is not None
             or self._realtime_failure_recorded
         ):
-            return self._scan_progress
+            return progress
         try:
             realtime = service.health_snapshot()
             realtime["startup"] = self._startup_tracker.snapshot()
+            progress["realtime"] = realtime
         except Exception as error:
             self.debug_log(f"Realtime status read used the published one: {error}")
-            return self._scan_progress
-        return {**self._scan_progress, "realtime": realtime}
+        return progress
 
     def _scan_progress_for_tool(self, tool_name: str) -> dict[str, Any]:
         """The scan_progress a tool call gets; only daemon_status reads it."""
