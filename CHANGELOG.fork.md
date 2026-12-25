@@ -48,6 +48,7 @@ wrote it.
 
 ## Fixed
 
+- **Rejected API key stops the map** — When a provider answers HTTP 401, the C4 steps and topic research of `chunkhound map` stop with an error that names the API key, instead of retrying and continuing with default values. Rate limits, timeouts and server errors are still retried (#175).
 - **Lost overrides named in the map lock error** — When `.chunkhound/map.lock.json` has another lock version, `chunkhound map` now says whether it is older, newer or has no valid version, and warns that deleting the file loses the manual work under `overrides` (#174).
 - **Websearch quoted phrases** — Expanded searches keep model-generated queries and append missing quoted phrases instead of replacing them with the full question (#95).
 - **Unmatched paths with both vector sources** — Semantic `search` and `code_research` with `vector_source="both"` and no commit input now return the "matches no indexed file" error for a `path` that matches nothing, as with `db`, instead of an empty result or a research run. With a commit input nothing changes (#123).
