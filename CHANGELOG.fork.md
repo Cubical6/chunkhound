@@ -49,6 +49,8 @@ wrote it.
 
 ## Fixed
 
+- **Skipped files no longer show stale search results** — When live indexing skips a file, for example because a config file grew past the size limit, its old content no longer appears in search.
+- **Search errors are no longer empty results** — CLI and MCP search explain when a regex is invalid and report database failures during regex or semantic search instead of saying there were no matches.
 - **Rejected API key stops the map** — When a provider answers HTTP 401, the C4 steps and topic research of `chunkhound map` stop with an error that names the API key, instead of retrying and continuing with default values. Rate limits, timeouts and server errors are still retried (#175).
 - **Lost overrides named in the map lock error** — When `.chunkhound/map.lock.json` has another lock version, `chunkhound map` now says whether it is older, newer or has no valid version, and warns that deleting the file loses the manual work under `overrides` (#174).
 - **Decision log origin** — Every decision log record has a `tool` field (`search`, `code_research` or `websearch`), so web research, code research and commit searches can be told apart. Existing fields and `schema_version` are unchanged (#91).
