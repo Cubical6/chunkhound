@@ -4,6 +4,7 @@ import asyncio
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from pathlib import Path
+from threading import Event
 from typing import TYPE_CHECKING, Any, cast
 
 from loguru import logger
@@ -428,11 +429,18 @@ class SerialDatabaseProvider(ABC):
             [int, list[Chunk]], tuple[list[int], list[Chunk], list[Chunk]]
         ],
     ) -> tuple[int, bool, list[Chunk], list[Chunk]]:
-        """Store one parsed file and its chunks in ONE executor submission."""
-        return cast(
-            tuple[int, bool, list[Chunk], list[Chunk]],
-            await self._execute_in_db_thread("store_file_result", file, plan_chunks),
-        )
+        """Store one parsed file and its chunks in one database submission."""
+        cancelled = Event()
+        try:
+            return cast(
+                tuple[int, bool, list[Chunk], list[Chunk]],
+                await self._execute_in_db_thread(
+                    "store_file_result", file, plan_chunks, cancelled
+                ),
+            )
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
 
     def _executor_store_file_result(
         self,
@@ -442,6 +450,7 @@ class SerialDatabaseProvider(ABC):
         plan_chunks: Callable[
             [int, list[Chunk]], tuple[list[int], list[Chunk], list[Chunk]]
         ],
+        cancelled: Event,
     ) -> tuple[int, bool, list[Chunk], list[Chunk]]:
         """Upsert a file and apply its chunk changes inside one transaction.
 
@@ -491,6 +500,9 @@ class SerialDatabaseProvider(ABC):
                 for chunk, chunk_id in zip(to_insert, inserted_ids, strict=True)
             ]
             if transactional:
+                # Cancelling the await does not stop a running database job.
+                if cancelled.is_set():
+                    raise asyncio.CancelledError
                 self._executor_commit_transaction(conn, state, False)
         except BaseException:
             if transactional:

@@ -1,9 +1,12 @@
 """Live updates preserve legacy rows and reuse vectors for compatible moves."""
 
+import asyncio
 import json
+import os
 from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
+from threading import Event
 from typing import Any
 from unittest.mock import Mock
 
@@ -71,14 +74,23 @@ class _Index:
 
     def assert_matches(self, fresh: _Index, *, vectors: bool = True) -> None:
         """Compare all persisted chunk values apart from identity and timestamps."""
-        excluded = {"id"} if vectors else {"id", "embedding"}
-        assert [
-            {key: value for key, value in row.items() if key not in excluded}
-            for row in self.rows()
-        ] == [
-            {key: value for key, value in row.items() if key not in excluded}
-            for row in fresh.rows()
-        ]
+        excluded = {"id", "file_id"} if vectors else {"id", "file_id", "embedding"}
+
+        def comparable(index: _Index) -> list[dict[str, Any]]:
+            """Compare source associations by path across independent indexes."""
+            paths = {
+                row["id"]: row["path"]
+                for row in index.db.execute_query("SELECT id, path FROM files")
+            }
+            return [
+                {
+                    **{key: value for key, value in row.items() if key not in excluded},
+                    "file_path": paths[row["file_id"]],
+                }
+                for row in index.rows()
+            ]
+
+        assert comparable(self) == comparable(fresh)
 
 
 @pytest.fixture
@@ -506,3 +518,106 @@ async def test_embedding_lookup_failure_does_not_skip_inserted_rows(
     [moved_row, inserted_row] = live.rows()
     assert "function sum(" in moved_row["code"] and moved_row["embedding"] is None
     assert "function diff(" in inserted_row["code"] and inserted_row["embedding"]
+
+
+async def _cancel_during_store(
+    index: _Index, path: Path, monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    """Cancel the caller while a database write is paused at a chosen point."""
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    release = Event()
+    timeout = 10
+    original = getattr(index.db, operation)
+
+    def pause(*args: Any, **kwargs: Any) -> Any:
+        """Hold the database worker until the caller observes cancellation."""
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(2 * timeout), "Database worker was not released"
+        return original(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(index.db, operation, pause)
+        task = asyncio.create_task(index.coordinator.process_file(path))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=timeout)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
+        finally:
+            release.set()
+            if not task.done():
+                task.cancel()
+                await asyncio.wait({task}, timeout=timeout)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("already_indexed", [True, False], ids=["edit", "new"])
+async def test_cancel_during_insert_rolls_back_file_write(
+    tmp_path: Path,
+    indexes: tuple[_Index, _Index],
+    monkeypatch: pytest.MonkeyPatch,
+    already_indexed: bool,
+) -> None:
+    live, fresh = indexes
+    path = tmp_path / "helpers.ts"
+    before_rows: list[dict[str, Any]] = []
+    if already_indexed:
+        path.write_text("export function sum(x: number) { return x + 1; }\n")
+        stat = path.stat()
+        os.utime(path, (stat.st_atime, stat.st_mtime - 10))
+        await live.update(path)
+        before_rows = live.rows()
+        assert before_rows and all(row["embedding"] for row in before_rows)
+    before_files = live.db.execute_query("SELECT * FROM files")
+    assert bool(before_files) == already_indexed
+
+    path.write_text("export function subtract(x: number) { return x - 123; }\n")
+    # Cancelling a second edit shows the first rollback let the next store own
+    # its transaction. A stale active flag could otherwise let a retry autocommit.
+    for _ in range(2 if already_indexed else 1):
+        await _cancel_during_store(
+            live, path, monkeypatch, "_executor_insert_chunks_batch"
+        )
+
+        # These reads queue behind the released write on the single database thread.
+        assert live.db.execute_query("SELECT * FROM files") == before_files
+        if already_indexed:
+            assert live.rows() == before_rows
+        else:
+            assert live.db.execute_query("SELECT * FROM chunks") == []
+
+    await live.update(path)
+    await fresh.update(path)
+    fresh_rows = fresh.rows()
+    assert fresh_rows and all(row["embedding"] for row in fresh_rows)
+    live.assert_matches(fresh)
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_commit_leaves_chunks_repairable(
+    tmp_path: Path, indexes: tuple[_Index, _Index], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    live, fresh = indexes
+    path = tmp_path / "helpers.ts"
+    path.write_text("export function sum(x: number) { return x + 1; }\n")
+    await live.update(path)
+    before = live.rows()
+    assert before and all(row["embedding"] for row in before)
+
+    path.write_text(
+        "export function subtract(x: number) { return x - 123; }\n"
+        "export function double(x: number) { return x * 2; }\n"
+    )
+    await _cancel_during_store(live, path, monkeypatch, "_executor_commit_transaction")
+
+    # The read queues behind commit, but the cancelled caller never embedded.
+    committed = live.rows()
+    assert committed and all(row["embedding"] is None for row in committed)
+    repair = await live.coordinator.generate_missing_embeddings()
+    assert repair["generated"] == len(committed), repair
+    assert all(row["embedding"] for row in live.rows())
+
+    await fresh.update(path)
+    # Repair embeds raw code; normal indexing includes a contextual header.
+    live.assert_matches(fresh, vectors=False)

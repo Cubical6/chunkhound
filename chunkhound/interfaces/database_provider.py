@@ -563,6 +563,7 @@ class DatabaseProvider(Protocol):
         for ``(chunk_ids_to_delete, chunks_to_update, chunks_to_insert)``.
         Updates carry their existing ids and preserve embeddings. All operations
         commit or roll back as a unit in one database submission.
+        Cancelling the call before the commit rolls back the whole write.
         Returns ``(file_id, is_existing, inserted_chunks, updated_chunks)``, with
         every written chunk carrying its stored id.
         """
