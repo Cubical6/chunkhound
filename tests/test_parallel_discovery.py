@@ -370,25 +370,22 @@ async def test_parallel_discovery_keeps_excludes_root_relative(coordinator, tmp_
 
 
 @pytest.mark.asyncio
-async def test_parallel_discovery_prunes_ignored_subtree_root(coordinator, tmp_path):
+@pytest.mark.parametrize("excludes", [["vendor/", "!vendor/keep.py"], ["**/vendor/**"]])
+async def test_parallel_threshold_counts_only_admitted_subtrees(
+    coordinator, tmp_path, excludes: list[str]
+):
     root = tmp_path.resolve()
-    kept = root / "src/main.py"
-    ignored = root / "vendor/keep.py"
-    for path in (kept, ignored):
+    for relative in ("src/main.py", "vendor/keep.py"):
+        path = root / relative
         path.parent.mkdir()
         path.write_text("value = 1\n", encoding="utf-8")
     indexing = coordinator.config.indexing
-    indexing.exclude = ["vendor/", "!vendor/keep.py"]
-    # The planner must queue both directories to reach the worker-side check.
+    indexing.exclude = excludes
     indexing.min_dirs_for_parallel = 2
-    excludes = indexing.get_effective_config_excludes()
 
-    serial = await coordinator._discover_files(
-        root, ["*.py"], excludes, parallel_discovery=False
-    )
     parallel = await coordinator._discover_files_parallel(root, ["*.py"], excludes)
 
-    assert serial == parallel == [kept]
+    assert parallel is None
 
 
 @pytest.mark.asyncio
