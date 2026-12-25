@@ -936,7 +936,8 @@ class PHPMapping(BaseMapping):
         """Resolve import path for PHP.
 
         Resolve local PSR-4 class imports and require/include statements with a
-        constant path, optionally prefixed with ``__DIR__``.
+        constant path, optionally prefixed with ``__DIR__``. Files outside the
+        project are not returned.
 
         Args:
             import_text: The import statement text
@@ -964,9 +965,10 @@ class PHPMapping(BaseMapping):
         else:
             candidates = [source_file.parent / path, base_dir / path]
 
+        root = base_dir.resolve()
         for candidate in candidates:
             resolved = candidate.resolve()
-            if resolved.is_file():
+            if resolved.is_relative_to(root) and resolved.is_file():
                 return [resolved]
 
         return []
