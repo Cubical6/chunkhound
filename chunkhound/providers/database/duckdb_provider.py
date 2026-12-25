@@ -2804,6 +2804,27 @@ class DuckDBProvider(SerialDatabaseProvider):
                     reason="HNSW indexes still cover embeddings to be deleted",
                 )
 
+    def _executor_defer_hnsw_rebuild_for_embedding_batch(
+        self, conn: Any, state: dict[str, Any], table_name: str
+    ) -> None:
+        """Defer rebuilds only for indexes with a verifiable metric."""
+        indexes: list[dict[str, Any]] = []
+        for name, table in hnsw_index_names(conn, table_name):
+            try:
+                metric = self._extract_hnsw_metric(
+                    conn, name, allow_name_fallback=False
+                )
+            except DatabaseError as error:
+                if error.operation != "read HNSW metric":
+                    raise
+                logger.warning(f"Keeping HNSW index {name!r} in place: {error}")
+                continue
+            indexes.append({"index_name": name, "table_name": table, "metric": metric})
+
+        self._executor_drop_hnsw_indexes_durably(
+            conn, state, indexes, preserve_unrelated=True
+        )
+
     def _executor_delete_chunk_ids_in_active_transaction(
         self,
         conn: Any,
@@ -4029,6 +4050,10 @@ class DuckDBProvider(SerialDatabaseProvider):
                 table_name = self._executor_ensure_embedding_table_exists(
                     conn, state, dims
                 )
+                # Each checkpoint writes the entire changed HNSW index to new blocks.
+                self._executor_defer_hnsw_rebuild_for_embedding_batch(
+                    conn, state, table_name
+                )
                 upsert_sql = DuckDBEmbeddingRepository.build_embedding_upsert_sql(
                     table_name
                 )
@@ -4465,7 +4490,8 @@ class DuckDBProvider(SerialDatabaseProvider):
                         f.path as file_path,
                         f.language,
                         kept.similarity,
-                        c.metadata
+                        c.metadata,
+                        f.content_hash
                     FROM kept
                     JOIN chunks c ON kept.chunk_id = c.id
                     JOIN files f ON c.file_id = f.id
@@ -4496,6 +4522,7 @@ class DuckDBProvider(SerialDatabaseProvider):
                     "language": result[7],
                     "similarity": result[8],
                     "metadata": json.loads(result[9]) if result[9] else {},
+                    "content_hash": result[10],
                 }
                 for result in results
             ]
@@ -4598,7 +4625,8 @@ class DuckDBProvider(SerialDatabaseProvider):
                     c.end_line,
                     f.path as file_path,
                     f.language,
-                    c.metadata
+                    c.metadata,
+                    f.content_hash
                 FROM chunks c
                 JOIN files f ON c.file_id = f.id
                 WHERE {where_clause}
@@ -4620,6 +4648,7 @@ class DuckDBProvider(SerialDatabaseProvider):
                     "file_path": result[6],  # Keep stored format
                     "language": result[7],
                     "metadata": json.loads(result[8]) if result[8] else {},
+                    "content_hash": result[9],
                 }
                 for result in results
             ]
@@ -4832,7 +4861,8 @@ class DuckDBProvider(SerialDatabaseProvider):
                     f.path as file_path,
                     f.language,
                     c.metadata,
-                    page.distance
+                    page.distance,
+                    f.content_hash
                 FROM page
                 JOIN chunks c ON page.chunk_id = c.id
                 JOIN files f ON c.file_id = f.id
@@ -4858,6 +4888,7 @@ class DuckDBProvider(SerialDatabaseProvider):
                     "language": result[7],
                     "metadata": json.loads(result[8]) if result[8] else {},
                     "score": 1.0 - result[9],  # Convert distance to similarity score
+                    "content_hash": result[10],
                 }
                 for result in results
                 if result[9] is not None
@@ -4943,7 +4974,8 @@ class DuckDBProvider(SerialDatabaseProvider):
                     c.end_line,
                     f.path as file_path,
                     f.language,
-                    {_guarded_cosine_sql("distance", query_dims)} as distance
+                    {_guarded_cosine_sql("distance", query_dims)} as distance,
+                    f.content_hash
                 FROM {table_name} e
                 JOIN chunks c ON e.chunk_id = c.id
                 JOIN files f ON c.file_id = f.id
@@ -4970,6 +5002,7 @@ class DuckDBProvider(SerialDatabaseProvider):
                     "file_path": result[6],  # Keep stored format
                     "language": result[7],
                     "score": 1.0 - result[8],  # Convert distance to similarity score
+                    "content_hash": result[9],
                 }
                 for result in results
                 if result[8] is not None
