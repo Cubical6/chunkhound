@@ -4,6 +4,7 @@ import pytest
 
 from chunkhound.core.models import Chunk, Embedding, File
 from chunkhound.core.types.common import ChunkType, FileId, Language, LineNumber
+from chunkhound.providers.database.duckdb.schema_constants import HNSW_REBUILD_TABLE
 from chunkhound.providers.database.duckdb_provider import (
     DuckDBProvider,
     DuckDBTransactionConflictError,
@@ -53,6 +54,17 @@ def _get_hnsw_index_names(provider: DuckDBProvider) -> list[str]:
     return [row["index_name"] for row in rows]
 
 
+def _assert_indexes_pending(provider: DuckDBProvider, names: list[str]) -> None:
+    """Verify that dropped indexes remain recoverable without a live build."""
+    assert not _get_hnsw_index_names(provider)
+    assert provider.execute_query(
+        f"SELECT * FROM {HNSW_REBUILD_TABLE} ORDER BY index_name"
+    ) == [
+        {"index_name": name, "table_name": "embeddings_3", "metric": "cosine"}
+        for name in names
+    ]
+
+
 def test_delete_files_batch_removes_selected_files_and_preserves_indexes(
     tmp_path: Path,
 ):
@@ -87,7 +99,7 @@ def test_delete_files_batch_removes_selected_files_and_preserves_indexes(
         [keep_chunk_id],
     )
     assert keep_embeddings[0]["count"] == 1
-    assert _get_hnsw_index_names(provider) == initial_indexes
+    _assert_indexes_pending(provider, initial_indexes)
 
     followup_file_id, followup_chunk_id = _insert_file_with_embedding(
         provider, "followup.py", 1.0
@@ -140,7 +152,7 @@ def test_delete_files_batch_restores_rows_when_hnsw_index_recreation_fails(
         [first_chunk_id, second_chunk_id],
     )
     assert restored_embeddings[0]["count"] == 2
-    assert _get_hnsw_index_names(provider) == initial_indexes
+    _assert_indexes_pending(provider, initial_indexes)
 
     assert provider.delete_files_batch(["orphan_one.py", "orphan_two.py"]) == 2
 
@@ -190,7 +202,7 @@ def test_delete_files_batch_restore_uses_bulk_row_replay(
         [first_chunk_id, second_chunk_id],
     )
     assert restored_embeddings[0]["count"] == 2
-    assert _get_hnsw_index_names(provider) == initial_indexes
+    _assert_indexes_pending(provider, initial_indexes)
 
 
 def test_delete_files_batch_raises_typed_conflict_inside_outer_transaction(
