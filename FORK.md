@@ -288,6 +288,13 @@ After a merge, check that the `Fork rolling release` run succeeded, and the
 next day that the nightly `CI` run on `main` did. If one failed, repairing it
 comes before other work.
 
+A rerun builds the commit of its original run. When `fork-latest` already
+points to a newer commit, the publish job leaves the release as it is, shows
+the warning "Older rolling release skipped" and still succeeds. A rerun also
+uses the workflow file of its own commit, so a run from before this check
+existed can still move `fork-latest` back. If that happens, rerun the newest
+`Fork rolling release` run.
+
 ### Stable: when to promote
 
 Propose a promotion to the user when all of these hold:
