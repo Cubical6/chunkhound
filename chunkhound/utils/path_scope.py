@@ -105,8 +105,8 @@ def validate_path_scope(
     commit_range: str | None = None,
 ) -> str | None:
     """Raise the usual invalid-argument error or return a scope warning."""
-    # Without commit input the tools search the DB, despite the diff default.
-    if vector_source == "diff" and commit_range is None:
+    # Without a commit range the tools search only the index, whatever the source.
+    if commit_range is None:
         vector_source = "db"
     if not raw or vector_source == "diff":
         return None
