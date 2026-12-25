@@ -20,7 +20,6 @@ from collections.abc import Callable
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from contextlib import ExitStack
-from fnmatch import fnmatch
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, cast
@@ -70,6 +69,8 @@ from .chunk_cache_service import ChunkCacheService
 from .parsed_file_result import ParsedFileResult
 from .progress_utils import _update_speed_field
 from .rust_incremental_precheck import RustRunPlan, plan_rust_run
+
+_GITIGNORE_GLOB_CHARACTERS = "*?[]{}\\"
 
 
 def _progress_info(stored: int, skipped: int, errs: int, chunks: int) -> str:
@@ -2138,14 +2139,25 @@ class IndexingCoordinator(BaseService):
             self._merge_parallel_discovery_results, subtree_results, root_files
         )
 
+    def _parallel_discovery_engine_args(
+        self, directory: Path, effective_excludes: list[str]
+    ) -> dict[str, Any]:
+        """Share the matcher inputs between the planner and the walks."""
+        idx = self._indexing_config_or_none()
+        backend, overlay = self._ignore_backend_and_overlay()
+        return {
+            "root": directory,
+            "sources": idx.resolve_ignore_sources() if idx is not None else ["config"],
+            "cfg": effective_excludes,
+            "backend": backend,
+            "overlay": overlay,
+        }
+
     def _prepare_parallel_discovery(
         self, directory: Path, exclude_patterns: list[str]
     ) -> tuple[
         list[tuple[Path, dict[str, Any]]], dict[Path, list[str]], list[str], int
     ] | None:
-        # Get top-level directories (first level subdirectories)
-        # RACE CONDITION SAFETY: Handle directories deleted/modified during iteration
-        top_level_items = []
         # Use effective config excludes (includes defaults even when sentinel is set)
         effective_excludes = list(
             self.config.indexing.get_effective_config_excludes()
@@ -2171,34 +2183,32 @@ class IndexingCoordinator(BaseService):
                     pass
         except Exception:
             pass
+        engine_args = self._parallel_discovery_engine_args(
+            directory, effective_excludes
+        )
+        engine = self._get_or_build_ignore_engine(**engine_args)
+        # A contents-only rule does not match the directory itself. It is safe
+        # to skip that directory up front only if nothing can be re-included.
+        contents_excludes = (
+            set()
+            if any(pattern.startswith("!") for pattern in effective_excludes)
+            else set(effective_excludes)
+        )
+        top_level_items = []
         try:
             for item in directory.iterdir():
                 try:
-                    # Check if item is still a directory (could change during iteration)
                     if not item.is_dir():
                         continue
-
-                    # Check if this directory should be excluded
-                    rel_path = item.relative_to(directory)
-                    should_skip = False
-                    # Prefer effective_excludes for early pruning; fall back to provided list
-                    prune_patterns = effective_excludes or exclude_patterns
-                    for pattern in prune_patterns:
-                        if pattern.startswith("**/") and pattern.endswith("/**"):
-                            target_dir = pattern[3:-3]
-                            if target_dir in rel_path.parts:
-                                should_skip = True
-                                break
-                        elif fnmatch(str(rel_path), pattern) or fnmatch(
-                            item.name, pattern
-                        ):
-                            should_skip = True
-                            break
-                    if not should_skip:
-                        top_level_items.append(item)
-                except (FileNotFoundError, NotADirectoryError, ValueError):
-                    # Item deleted, changed type, or can't be made relative - skip it
+                except (FileNotFoundError, NotADirectoryError):
                     continue
+                if f"**/{item.name}/**" in contents_excludes and not any(
+                    char in item.name for char in _GITIGNORE_GLOB_CHARACTERS
+                ):
+                    continue
+                if engine is not None and engine.matches(item, is_dir=True):
+                    continue
+                top_level_items.append(item)
         except (PermissionError, OSError) as e:
             logger.warning(f"Error accessing directory {directory}: {e}")
             return None
