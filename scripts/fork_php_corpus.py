@@ -50,6 +50,9 @@ SCRIPT = Path(__file__).resolve()
 ROOT = SCRIPT.parents[1]
 GIT_TIMEOUT = 300
 WORKER_TIMEOUT = 1800
+# Drupal generates this file. It repeats one name and takes over 10 minutes
+# per version to parse.
+EXCLUDED_PHP_PATHS = {"core/.phpstan-baseline.php"}
 LINE_NAME = re.compile(r"_line_\d+")
 PART_SUFFIX = re.compile(r"(?:_part\d+)+$")
 FIRST_PART = re.compile(r"(?:_part1)+")
@@ -157,7 +160,9 @@ def php_files(project: Path) -> list[str]:
         for name in names:
             path = directory / name
             if name.endswith(".php") and path.is_file(follow_symlinks=False):
-                files.append(path.relative_to(project).as_posix())
+                relative = path.relative_to(project).as_posix()
+                if relative not in EXCLUDED_PHP_PATHS:
+                    files.append(relative)
     return sorted(files)
 
 
