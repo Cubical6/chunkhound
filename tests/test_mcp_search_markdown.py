@@ -110,8 +110,23 @@ class TestFormatSearchResultsMarkdown:
 
     def test_pagination_footer_shows_totals(self) -> None:
         md = self._fmt([_result()], pagination=_pagination(total=47, next_offset=10))
-        assert "47" in md
+        assert "Page 1 of 5 (results 1–1 of 47)" in md
         assert "next_offset=10" in md
+
+    def test_pagination_footer_counts_pages_from_unaligned_offset(self) -> None:
+        md = self._fmt(
+            [_result() for _ in range(30)],
+            pagination=_pagination(
+                offset=1970, page_size=30, total=2000, has_more=False
+            ),
+        )
+        assert "Page 66 of 66 (results 1971–2000 of 2000)" in md
+
+    def test_pagination_footer_preserves_aligned_page_count_past_total(self) -> None:
+        md = self._fmt(
+            [_result()], pagination=_pagination(offset=60, total=47, has_more=False)
+        )
+        assert "Page 7 of 5" in md
 
     def test_pagination_no_next_when_no_more(self) -> None:
         md = self._fmt(

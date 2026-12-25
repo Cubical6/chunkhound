@@ -358,7 +358,8 @@ class PaginationInfo(TypedDict):
     derived from it is reachable, and ``next_offset`` is always a page the same
     search accepts. ``corpus_total`` is the unbounded match count and may exceed
     that window; it is present only when the search counted the whole corpus and
-    is omitted for transient hybrid search, which ranks a bounded snapshot.
+    is omitted when ranking a bounded snapshot, as in transient hybrid search
+    or when combining diff and indexed results (``vector_source="both"``).
     """
 
     offset: int
@@ -486,8 +487,9 @@ def format_search_results_markdown(
     end_num = offset + len(results)
 
     if total is not None and page_size:
-        total_pages = max(1, -(-total // page_size))
         current_page = (offset // page_size) + 1
+        remaining = total - offset - page_size
+        total_pages = max(1, current_page - (-remaining // page_size))
         footer = f"Page {current_page} of {total_pages} (results {start_num}–{end_num} of {total})"
     else:
         footer = f"Results {start_num}–{end_num}"
