@@ -14,7 +14,7 @@ class DecisionLogConfig(BaseModel):
     path: Path | None = Field(
         default=None,
         description=(
-            "Log path inside <projectroot>/.chunkhound/ "
+            "Log path ending in .jsonl inside <projectroot>/.chunkhound/ "
             "(default: .chunkhound/decisions.jsonl)"
         ),
     )
