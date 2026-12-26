@@ -25,6 +25,9 @@ from rich.progress import Progress, TaskID
 from chunkhound.interfaces.database_provider import DatabaseProvider
 from chunkhound.interfaces.embedding_provider import APIEmbeddingProvider
 from chunkhound.pipeline_bridge import run_rust_pipeline
+from chunkhound.providers.database.serial_executor import (
+    DatabaseCompactionInProgressError,
+)
 from chunkhound.services.progress_utils import _update_speed_field, format_bytes
 from chunkhound.utils import work_lock
 
@@ -462,6 +465,13 @@ async def run_rust_indexing_phase(
                     # queue behind the disconnect, and open a fresh connection
                     # just as Rust starts — a single-writer lock error.
                     db.set_rust_pipeline_in_progress(True)
+                    # A compaction may have started since the precheck;
+                    # releasing now would close connections under it.
+                    if db.is_compaction_in_progress():
+                        db.set_rust_pipeline_in_progress(False)
+                        raise DatabaseCompactionInProgressError(
+                            "Database compaction in progress"
+                        )
                     released_for_rust = True
                     try:
                         db.release_for_rust_pipeline()
