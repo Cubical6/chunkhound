@@ -87,6 +87,7 @@ class AttemptRecord:
     fragments: int
     outcome: Literal["accepted", "rejected", "unreadable", "transient"]
     rule: str | None = None
+    error: BaseException | None = None
 
 
 @dataclass
@@ -242,8 +243,8 @@ async def run_extraction(
                 fail(origin, group, Failed("rejected", exc.rule))
                 return
             bisect = True
-        except TransientCallError:
-            record(AttemptRecord(key, len(group), "transient"))
+        except TransientCallError as exc:
+            record(AttemptRecord(key, len(group), "transient", error=exc))
             fail(origin, group, Failed("transient"))
             return
 

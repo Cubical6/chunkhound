@@ -93,8 +93,8 @@ class MCPServerBase(ABC):
     - run(): Main server execution loop
     """
 
-    # Waits before each retry of an initial scan that failed transiently (a
-    # parse worker died). Two retries, three attempts in all.
+    # Waits before each retry of a transient initial scan failure.
+    # Two retries, three attempts in all.
     _INITIAL_SCAN_RETRY_DELAYS_SECONDS: tuple[float, ...] = (15.0, 60.0)
 
     def __init__(self, config: Config, debug_mode: bool = False, args: Any = None):
@@ -1106,11 +1106,10 @@ class MCPServerBase(ABC):
     async def _run_initial_scan_with_retry(self, target_path: Path) -> None:
         """Run the initial scan, retrying it after a transient failure.
 
-        A scan fails transiently when a parse worker dies. The
-        worker pool is replaced at that point, so a later scan can succeed,
-        but nothing else would scan again until a realtime resync. Retries
-        wait _INITIAL_SCAN_RETRY_DELAYS_SECONDS first, and a retry is skipped
-        when a newer scan has succeeded meanwhile.
+        A retry lets a replacement parse worker run or gives compaction or
+        another Rust run time to release the database. Without a retry, the
+        initial scan failure would persist until a realtime resync. Skip a
+        retry if a newer scan succeeded while waiting.
 
         Raises:
             Exception: A non-transient failure at once, or the last transient
