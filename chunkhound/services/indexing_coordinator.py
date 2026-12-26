@@ -52,6 +52,9 @@ from chunkhound.parsers.chunk_splitter import (
 )
 from chunkhound.parsers.universal_parser import UniversalParser
 from chunkhound.providers.database.serial_executor import (
+    DatabaseCompactionInProgressError,
+    DatabaseOperationTimeoutError,
+    DatabaseRustPipelineInProgressError,
     DatabaseTemporarilyUnavailableError,
 )
 
@@ -1622,10 +1625,27 @@ class IndexingCoordinator(BaseService):
                     "status": "error",
                     "error": str(e),
                     "pipeline": "rust",
-                    # A worker died in a process pool this run created (the
-                    # parse pool); the next run creates another.
-                    "transient": isinstance(e, BrokenProcessPool),
+                    "transient": self._is_transient_scan_failure(e),
                 }
+
+    def _is_transient_scan_failure(self, error: Exception) -> bool:
+        """Identify failures a later scan can recover from."""
+        if isinstance(
+            error,
+            (
+                BrokenProcessPool,
+                DatabaseCompactionInProgressError,
+                DatabaseRustPipelineInProgressError,
+            ),
+        ):
+            return True
+        # A read that never started may have queued behind compaction.
+        # A read that already started timed out on its own.
+        return (
+            isinstance(error, DatabaseOperationTimeoutError)
+            and not error.may_still_complete
+            and self._db.is_compaction_in_progress()
+        )
 
     def _extract_file_id(self, file_record: dict[str, Any] | File) -> int | None:
         """Safely extract file ID from either dict or File model."""

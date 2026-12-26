@@ -128,7 +128,7 @@ def _run_resolver(
         check=check,
         capture_output=True,
         text=True,
-        timeout=10,
+        timeout=120,
         env=env,
     )
 
