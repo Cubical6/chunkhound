@@ -37,12 +37,15 @@ export function getChunkhoundVersion(): string {
             .match(/__version__\s*=\s*version\s*=\s*['"]([^'"]+)['"]/);
         if (m) return normalizeVersion(m[1]);
     }
-    // 2. Latest git tag (works in any checkout with history)
+    // 2. Nearest reachable upstream version tag.
     try {
-        const tag = execSync("git describe --tags --abbrev=0", {
-            cwd: repoRoot,
-            stdio: ["ignore", "pipe", "ignore"],
-        })
+        const tag = execSync(
+            'git describe --tags --abbrev=0 --match "v[0-9]*" --exclude "fork-*"',
+            {
+                cwd: repoRoot,
+                stdio: ["ignore", "pipe", "ignore"],
+            },
+        )
             .toString()
             .trim();
         if (tag) return normalizeVersion(tag);
@@ -50,15 +53,10 @@ export function getChunkhoundVersion(): string {
         // ignore — fall through to explicit failure
     }
     throw new Error(
-        "Unable to resolve ChunkHound version for docs build: no chunkhound/_version.py and no Git tags available."
+        "Unable to resolve ChunkHound version for docs build: no chunkhound/_version.py and no reachable upstream version tag."
     );
 }
 
-function cleanDevSuffix(v: string): string {
-    // Strip ".devN+gHASH.dYYYYMMDD" so docs show "4.1.0b1" not the dev tag
-    return v.replace(/\.dev\d+.*$/, "");
-}
-
 function normalizeVersion(v: string): string {
-    return cleanDevSuffix(v).replace(/^v/, "");
+    return v.replace(/\+.*$/, "").replace(/^v/, "");
 }
