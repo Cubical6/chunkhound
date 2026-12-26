@@ -20,6 +20,9 @@ def _run(command: list[str], cwd: Path) -> None:
 
 def _create_tagged_repo(repo_dir: Path, version_tag: str) -> None:
     _run(["git", "init"], repo_dir)
+    hooks = repo_dir / ".git" / "empty-hooks"
+    hooks.mkdir()
+    _run(["git", "config", "core.hooksPath", str(hooks)], repo_dir)
     _run(["git", "config", "user.name", "ChunkHound Tests"], repo_dir)
     _run(["git", "config", "user.email", "tests@chunkhound.invalid"], repo_dir)
     (repo_dir / "README.md").write_text("test\n", encoding="utf-8")
@@ -64,10 +67,12 @@ import process from "node:process";
     ("scenario", "expected_version"),
     [
         ("env_only", "4.1.0b1"),
-        ("env_over_file_and_git", "4.1.0b2"),
-        ("version_file_only", "4.2.0b1"),
-        ("file_over_git", "4.2.1"),
+        ("env_over_file_and_git", "4.1.0b2.dev4"),
+        ("version_file_only", "4.2.0b1.dev3"),
+        ("file_over_git", "4.2.1.dev2"),
         ("git_tag_only", "4.3.0rc1"),
+        ("git_tag_before_fork_latest", "4.3.0rc1"),
+        ("fork_tags_only", None),
         ("no_sources", None),
     ],
 )
@@ -78,16 +83,23 @@ def test_version_helper_contract(scenario: str, expected_version: str | None) ->
             if scenario == "env_only":
                 env["CHUNKHOUND_DOCS_VERSION"] = "v4.1.0b1"
             elif scenario == "env_over_file_and_git":
-                env["CHUNKHOUND_DOCS_VERSION"] = "v4.1.0b2"
+                env["CHUNKHOUND_DOCS_VERSION"] = "v4.1.0b2.dev4+g123abcd"
                 _write_version_file(repo_dir, "4.2.0b1.dev3")
                 _create_tagged_repo(repo_dir, "v4.3.0rc1")
             elif scenario == "version_file_only":
-                _write_version_file(repo_dir, "4.2.0b1.dev3")
+                _write_version_file(repo_dir, "4.2.0b1.dev3+g123abcd")
             elif scenario == "file_over_git":
                 _write_version_file(repo_dir, "4.2.1.dev2")
                 _create_tagged_repo(repo_dir, "v4.3.0rc1")
             elif scenario == "git_tag_only":
                 _create_tagged_repo(repo_dir, "v4.3.0rc1")
+            elif scenario == "git_tag_before_fork_latest":
+                _create_tagged_repo(repo_dir, "v4.3.0rc1")
+                _run(["git", "commit", "--allow-empty", "-m", "fork change"], repo_dir)
+                _run(["git", "tag", "fork-latest"], repo_dir)
+            elif scenario == "fork_tags_only":
+                _create_tagged_repo(repo_dir, "fork-latest")
+                _run(["git", "tag", "fork-v9.9.9"], repo_dir)
             elif scenario == "no_sources":
                 # A real, untagged repo stops discovery at this disposable root.
                 _run(["git", "init"], repo_dir)

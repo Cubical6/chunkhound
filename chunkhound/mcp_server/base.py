@@ -93,8 +93,8 @@ class MCPServerBase(ABC):
     - run(): Main server execution loop
     """
 
-    # Waits before each retry of an initial scan that failed transiently (a
-    # parse worker died). Two retries, three attempts in all.
+    # Waits before each retry of a transient initial scan failure.
+    # Two retries, three attempts in all.
     _INITIAL_SCAN_RETRY_DELAYS_SECONDS: tuple[float, ...] = (15.0, 60.0)
 
     def __init__(self, config: Config, debug_mode: bool = False, args: Any = None):
@@ -883,7 +883,7 @@ class MCPServerBase(ABC):
         self._scan_progress["realtime"] = realtime
 
     def _current_scan_progress(self) -> dict[str, Any]:
-        """Return scan progress with live native and realtime status.
+        """Return scan progress with native, compaction, and realtime status.
 
         The realtime service publishes its snapshot only when it records
         something, so between publishes the published section can show a
@@ -900,6 +900,15 @@ class MCPServerBase(ABC):
                 progress["native_run"] = self.services.provider.rust_pipeline_status()
         except Exception as error:
             self.debug_log(f"Native run status read failed: {error}")
+        try:
+            if self.services is not None:
+                compaction_status = getattr(
+                    self.services.provider, "compaction_status", None
+                )
+                if callable(compaction_status):
+                    progress["compaction"] = compaction_status()
+        except Exception as error:
+            self.debug_log(f"Compaction status read failed: {error}")
 
         service = self.realtime_indexing
         task = self._realtime_start_task
@@ -1097,11 +1106,10 @@ class MCPServerBase(ABC):
     async def _run_initial_scan_with_retry(self, target_path: Path) -> None:
         """Run the initial scan, retrying it after a transient failure.
 
-        A scan fails transiently when a parse worker dies. The
-        worker pool is replaced at that point, so a later scan can succeed,
-        but nothing else would scan again until a realtime resync. Retries
-        wait _INITIAL_SCAN_RETRY_DELAYS_SECONDS first, and a retry is skipped
-        when a newer scan has succeeded meanwhile.
+        A retry lets a replacement parse worker run or gives compaction or
+        another Rust run time to release the database. Without a retry, the
+        initial scan failure would persist until a realtime resync. Skip a
+        retry if a newer scan succeeded while waiting.
 
         Raises:
             Exception: A non-transient failure at once, or the last transient

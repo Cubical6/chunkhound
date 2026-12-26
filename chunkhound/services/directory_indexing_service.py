@@ -40,9 +40,9 @@ class IndexingStats:
 class DirectoryIndexingError(RuntimeError):
     """Directory processing returned a failed result.
 
-    ``transient`` is True when the indexing pipeline failed because a parse
-    worker died; the worker pool has been replaced, so processing
-    the directory again can succeed.
+    ``transient`` is True when a later scan can recover, such as after a dead
+    parse worker is replaced or compaction or another Rust run releases the
+    database.
     """
 
     def __init__(self, result: dict[str, Any]):
@@ -208,7 +208,7 @@ class DirectoryIndexingService:
     async def _generate_missing_embeddings(
         self, exclude_patterns: list[str]
     ) -> dict[str, Any]:
-        """Extracted from run.py:287-312 - embedding generation workflow."""
+        """Repair missing vectors and report any disk limit to the CLI."""
         embed_result = await best_effort_embedding_result(
             self._repair_embeddings()
             if self._repair_embeddings is not None
@@ -218,7 +218,10 @@ class DirectoryIndexingService:
             )
         )
 
-        if embed_result["status"] == "error":
+        if embed_result.get("disk_limit_exceeded"):
+            if self._repair_embeddings is None:
+                logger.warning(embed_result["error"])
+        elif embed_result["status"] == "error":
             logger.warning(f"Embedding generation failed: {embed_result}")
 
         return embed_result

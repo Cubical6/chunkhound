@@ -17,18 +17,20 @@ import re
 import sys
 import threading
 import time
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Iterator
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import duckdb
 from loguru import logger
 
-from chunkhound.core.exceptions import DatabaseError
+from chunkhound.core.exceptions import DatabaseError, DiskUsageLimitExceededError
 from chunkhound.core.index_format import INDEX_FORMAT_VERSION
 from chunkhound.core.models import Chunk, Embedding, File
 from chunkhound.core.types.common import ChunkType, Language
 from chunkhound.core.utils import normalize_path_for_lookup
+from chunkhound.core.utils.disk_usage import check_disk_usage_limit
 
 # Import existing components that will be used by the provider
 from chunkhound.embeddings import EmbeddingManager
@@ -49,11 +51,19 @@ from chunkhound.providers.database.serial_database_provider import (
 )
 from chunkhound.providers.database.serial_executor import (
     DatabaseCompactionInProgressError,
+    DatabaseOperationTimeoutError,
     DatabaseRustPipelineInProgressError,
     DatabaseTemporarilyUnavailableError,
     _executor_local,
 )
 from chunkhound.utils import work_lock
+from chunkhound.utils.compaction_outcomes import (
+    CompactionOutcome,
+    CompactionOutcomes,
+    CompactionRunner,
+    CompactionStatus,
+    compaction_file_size,
+)
 from chunkhound.utils.path_filter import normalize_path_filter
 from chunkhound.utils.windows_constants import (
     IS_WINDOWS,
@@ -275,6 +285,7 @@ class DuckDBProvider(SerialDatabaseProvider):
 
         # Initialize connection manager (will be simplified later)
         self._connection_manager = DuckDBConnectionManager(db_path, config)
+        self._compaction_outcomes = CompactionOutcomes()
 
         # Initialize file repository with provider reference for transaction awareness
         self._file_repository = DuckDBFileRepository(self._connection_manager, self)
@@ -1197,17 +1208,33 @@ class DuckDBProvider(SerialDatabaseProvider):
         round-trips, which would deadlock the single executor thread).
         """
         if state.get("transaction_active", False):
+            self.record_compaction_outcome(
+                "skipped", "python", reason="Open transaction"
+            )
             return False
         if self._connection_manager.is_memory_db:
+            self.record_compaction_outcome(
+                "skipped", "python", reason="In-memory database"
+            )
             return False
         threshold = self.config.fragmentation_threshold_pct if self.config else 30.0
-        ratio = self._executor_measure_fragmentation(conn, state)
-        if not self._fragmentation_exceeds_threshold(ratio, threshold):
-            log_if_not_mcp(
-                "debug",
-                f"Fragmentation ratio={ratio:.2f} below threshold={threshold}% — "
-                "skipping auto-compaction",
+        try:
+            ratio = self._executor_measure_fragmentation(conn, state)
+        except Exception as error:
+            self.record_compaction_outcome(
+                "failed",
+                "python",
+                reason=error,
+                size_before=compaction_file_size(self.db_path),
             )
+            raise
+        if not self._fragmentation_exceeds_threshold(ratio, threshold):
+            reason = (
+                "Auto-compaction disabled"
+                if threshold is None or threshold < 0
+                else "Below fragmentation threshold"
+            )
+            self.record_compaction_outcome("skipped", "python", reason=reason)
             return False
         log_if_not_mcp(
             "info",
@@ -1396,9 +1423,7 @@ class DuckDBProvider(SerialDatabaseProvider):
         db_path: Path,
         compacted_path: Path,
         backup_path: Path,
-        original_size: int,
         original_indexes: list[dict[str, Any]],
-        _t0: float,
     ) -> int:
         """Finish and checkpoint the staged file before publishing it."""
         staged_conn = duckdb.connect(str(compacted_path))
@@ -1433,16 +1458,6 @@ class DuckDBProvider(SerialDatabaseProvider):
         )
 
         compacted_size = os.path.getsize(db_path)
-        reduction = (
-            (1.0 - compacted_size / original_size) * 100.0
-            if original_size > 0
-            else 0.0
-        )
-        log_if_not_mcp(
-            "info",
-            f"Compaction complete: {original_size:,} → {compacted_size:,} bytes "
-            f"({reduction:.1f}% reduction, {time.monotonic() - _t0:.1f}s)",
-        )
         backup_path.unlink(missing_ok=True)
         return compacted_size
 
@@ -1507,12 +1522,17 @@ class DuckDBProvider(SerialDatabaseProvider):
         Must be called with no active transaction.
         """
         if self._connection_manager.is_memory_db:
+            self.record_compaction_outcome(
+                "skipped", "python", reason="In-memory database"
+            )
             return 0
         if state.get("transaction_active", False):
+            self.record_compaction_outcome(
+                "skipped", "python", reason="Open transaction"
+            )
             raise RuntimeError("Cannot compact database while a transaction is active")
 
         self._executor.set_compaction_in_progress(True)
-        _t0 = time.monotonic()
         db_path = Path(cast(str, self._connection_manager.db_path))
         compaction_paths = duckdb_compaction_paths(db_path)
         backup_path = compaction_paths.compact_backup
@@ -1520,6 +1540,7 @@ class DuckDBProvider(SerialDatabaseProvider):
 
         original_indexes: list[dict[str, Any]] | None = None
         prepared = False
+        original_size = compaction_file_size(db_path)
         try:
             self._validate_hnsw_journal_for_compaction(conn)
             original_indexes = self._executor_get_existing_vector_indexes(conn, state)
@@ -1528,36 +1549,43 @@ class DuckDBProvider(SerialDatabaseProvider):
             )
             prepared = True
             self._compact_copy_data(backup_path, compacted_path, state)
-            return self._compact_finalize(
-                state,
-                db_path,
-                compacted_path,
-                backup_path,
-                original_size,
-                original_indexes,
-                _t0,
+            compacted_size = self._compact_finalize(
+                state, db_path, compacted_path, backup_path, original_indexes
             )
-        except Exception as e:
-            log_if_not_mcp("error", f"Compaction failed: {e}")
-            if original_indexes is None:
-                # Discovery failed before we touched the live DB or backup.
-                raise
-            try:
-                self._compact_restore(
-                    backup_path,
-                    compacted_path,
-                    db_path,
-                    state,
-                    original_indexes=original_indexes,
-                    prepared=prepared,
-                )
-            except Exception as restore_err:
-                log_if_not_mcp(
-                    "error",
-                    f"Compaction failed AND restore failed: {restore_err}. "
-                    f"Backup at: {backup_path}",
-                )
+        except Exception as error:
+            if original_indexes is not None:
+                try:
+                    self._compact_restore(
+                        backup_path,
+                        compacted_path,
+                        db_path,
+                        state,
+                        original_indexes=original_indexes,
+                        prepared=prepared,
+                    )
+                except Exception as restore_err:
+                    with suppress(Exception):
+                        logger.error(
+                            "Compaction failed AND restore failed: {}. Backup at: {}",
+                            restore_err,
+                            backup_path,
+                        )
+            self.record_compaction_outcome(
+                "failed",
+                "python",
+                reason=error,
+                size_before=original_size,
+                size_after=compaction_file_size(db_path),
+            )
             raise
+        else:
+            self.record_compaction_outcome(
+                "completed",
+                "python",
+                size_before=original_size,
+                size_after=compacted_size,
+            )
+            return compacted_size
         finally:
             self._executor.set_compaction_in_progress(False)
 
@@ -4013,6 +4041,12 @@ class DuckDBProvider(SerialDatabaseProvider):
             "insert_embeddings_batch", embeddings_data, batch_size
         )
 
+    def check_disk_usage_limit(self) -> DiskUsageLimitExceededError | None:
+        """Report whether the persisted index has reached its configured limit."""
+        if self.config is None:
+            return None
+        return check_disk_usage_limit(self.db_path, self.config.max_disk_usage_mb)
+
     def _executor_insert_embeddings_batch(
         self,
         conn: Any,
@@ -4027,6 +4061,9 @@ class DuckDBProvider(SerialDatabaseProvider):
         """
         if not embeddings_data:
             return 0
+        limit_error = self.check_disk_usage_limit()
+        if limit_error is not None:
+            raise limit_error
 
         transaction_started = False
         if not state.get("transaction_active", False):
@@ -5278,6 +5315,41 @@ class DuckDBProvider(SerialDatabaseProvider):
 
     # --- Public compaction / fragmentation interface ---
 
+    def record_compaction_outcome(
+        self,
+        outcome: CompactionOutcome,
+        runner: CompactionRunner,
+        *,
+        reason: str | Exception | None = None,
+        size_before: int | None = None,
+        size_after: int | None = None,
+    ) -> None:
+        """Publish a terminal outcome regardless of which thread reports it."""
+        self._compaction_outcomes.record(
+            outcome,
+            runner,
+            reason=reason,
+            size_before=size_before,
+            size_after=size_after,
+        )
+
+    def compaction_status(self) -> CompactionStatus:
+        """Read compaction history even while the database file is unavailable."""
+        return self._compaction_outcomes.snapshot()
+
+    @contextmanager
+    def _record_compaction_refusal(self) -> Iterator[None]:
+        """Report an admission refusal without changing the caller's exception."""
+        try:
+            yield
+        except DatabaseTemporarilyUnavailableError as error:
+            self.record_compaction_outcome("skipped", "python", reason=error)
+            raise
+        except DatabaseOperationTimeoutError as error:
+            if not error.may_still_complete:
+                self.record_compaction_outcome("skipped", "python", reason=error)
+            raise
+
     def measure_fragmentation(self) -> float:
         """Return fragmentation ratio. Fully stateless.
 
@@ -5290,11 +5362,23 @@ class DuckDBProvider(SerialDatabaseProvider):
 
     def compact_database(self) -> int:
         """Compact the database, returns compacted size in bytes."""
-        return cast(int, self._execute_in_db_thread_sync("compact_database"))
+        with self._record_compaction_refusal():
+            return cast(int, self._execute_in_db_thread_sync("compact_database"))
 
     async def compact_database_async(self) -> int:
         """Async variant of compact_database."""
-        return cast(int, await self._execute_in_db_thread("compact_database"))
+        with self._record_compaction_refusal():
+            return cast(int, await self._execute_in_db_thread("compact_database"))
+
+    def compact_if_needed(self) -> bool:
+        """Check whether compaction is needed and report if work is refused."""
+        with self._record_compaction_refusal():
+            return super().compact_if_needed()
+
+    async def compact_if_needed_async(self) -> bool:
+        """Check asynchronously for compaction and report if work is refused."""
+        with self._record_compaction_refusal():
+            return await super().compact_if_needed_async()
 
     def should_optimize(self, operation: str = "") -> bool:
         """Return True if fragmentation exceeds threshold. Fully stateless.
