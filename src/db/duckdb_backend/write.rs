@@ -4,6 +4,7 @@ use std::time::Instant;
 
 use duckdb::Connection;
 
+use super::keep_chunks::{delete_unmatched_chunks, match_kept_chunks, update_kept_chunks};
 use super::DuckDbHnswBackend;
 use crate::error::DbError;
 use crate::types::{BatchResult, ChunkRecord, DbWriterBatch, FileRecord};
@@ -36,6 +37,15 @@ impl DuckDbHnswBackend {
         (dims, count)
     }
 
+    fn update_file_language(conn: &Connection, id: i64, file: &FileRecord) -> Result<(), DbError> {
+        // DuckDB rejects updates to this indexed column while chunks reference the file.
+        conn.execute(
+            "UPDATE files SET language = ? WHERE id = ? AND language IS DISTINCT FROM ?",
+            duckdb::params![file.language, id, file.language],
+        )?;
+        Ok(())
+    }
+
     fn upsert_file(conn: &Connection, file: &FileRecord) -> Result<i64, DbError> {
         let path = Path::new(&file.path);
         let name = path
@@ -58,10 +68,11 @@ impl DuckDbHnswBackend {
         // path-keyed slow path below instead of trusting the stale id.
         if let Some(id) = file.existing_file_id {
             let rows_updated = conn.execute(
-                "UPDATE files SET size = ?, modified_time = CASE WHEN ? IS NOT NULL THEN to_timestamp(?) ELSE NULL END, content_hash = ?, language = ?, skip_reason = ?, updated_at = now() WHERE id = ? AND path = ?",
-                duckdb::params![file.size_bytes, file.mtime, file.mtime, file.content_hash, file.language, file.skip_reason, id, file.path],
+                "UPDATE files SET size = ?, modified_time = CASE WHEN ? IS NOT NULL THEN to_timestamp(?) ELSE NULL END, content_hash = ?, skip_reason = ?, updated_at = now() WHERE id = ? AND path = ?",
+                duckdb::params![file.size_bytes, file.mtime, file.mtime, file.content_hash, file.skip_reason, id, file.path],
             )?;
             if rows_updated == 1 {
+                Self::update_file_language(conn, id, file)?;
                 return Ok(id);
             }
         }
@@ -78,9 +89,10 @@ impl DuckDbHnswBackend {
 
         if let Some(id) = existing_id {
             conn.execute(
-                "UPDATE files SET size = ?, modified_time = CASE WHEN ? IS NOT NULL THEN to_timestamp(?) ELSE NULL END, content_hash = ?, language = ?, skip_reason = ?, updated_at = now() WHERE id = ?",
-                duckdb::params![file.size_bytes, file.mtime, file.mtime, file.content_hash, file.language, file.skip_reason, id],
+                "UPDATE files SET size = ?, modified_time = CASE WHEN ? IS NOT NULL THEN to_timestamp(?) ELSE NULL END, content_hash = ?, skip_reason = ?, updated_at = now() WHERE id = ?",
+                duckdb::params![file.size_bytes, file.mtime, file.mtime, file.content_hash, file.skip_reason, id],
             )?;
+            Self::update_file_language(conn, id, file)?;
             Ok(id)
         } else {
             let id: i64 = conn.query_row(
@@ -107,7 +119,7 @@ impl DuckDbHnswBackend {
     fn insert_chunks_for_file(
         conn: &Connection,
         file_id: i64,
-        chunks: &[ChunkRecord],
+        chunks: &[&ChunkRecord],
         insert_batch_size: usize,
     ) -> Result<Vec<i64>, DbError> {
         if chunks.is_empty() {
@@ -339,22 +351,18 @@ impl DuckDbHnswBackend {
         Ok(())
     }
 
-    // Pre-deletes chunks (and orphaned embeddings) for files about to be upserted.
-    // Must run OUTSIDE the write transaction: DuckDB's FK check engine sees the committed
-    // state of the DB, not the current transaction's state. Any UPDATE on files inside a
-    // transaction where child chunks were deleted earlier in the same transaction is rejected
-    // with a FK constraint error — even though no FK is actually violated at commit time.
-    // The same limitation affects delete_paths; both are handled identically (pre-txn commit).
+    // Pre-deletes chunks that cannot keep their vectors, along with their embeddings.
+    // Commit these deletes before the write transaction so DuckDB's FK checks see
+    // the removals when a file's indexed language column needs to change.
     //
     // Atomicity gap — two cases:
     //
-    // (a) Upsert files: chunks/embeddings are deleted here and the file row is marked
-    //     dirty (`modified_time` and `content_hash` set to NULL) in the same COMMIT.
-    //     If the process crashes before the write transaction below, the next
-    //     incremental run sees NULL mtime and reprocesses the file (differ.rs treats
-    //     NULL modified_time as "changed" and does not hash-confirm skip). Leaving
-    //     mtime/hash intact would look "unchanged" after a force-reindex crash and
-    //     skip rewrite, leaving the file with zero chunks.
+    // (a) Upsert files: unmatched chunks and their vectors are deleted here and
+    //     the file row is marked dirty (`modified_time` and `content_hash` set to
+    //     NULL) in the same COMMIT. If the process crashes before the write
+    //     transaction, the next incremental run sees NULL mtime and reprocesses
+    //     the file (differ.rs treats NULL modified_time as "changed" without
+    //     hash-confirm skip). Retained chunks still have their old positions.
     //     The dirty UPDATE runs *before* the chunk DELETEs in this transaction so we
     //     do not trip DuckDB's FK check (UPDATE on files after deleting child chunks
     //     in the same txn is rejected). Successful upsert_file overwrites the NULLs.
@@ -420,12 +428,17 @@ impl DuckDbHnswBackend {
             return Ok(());
         }
 
-        let emb_tables: Vec<(String, u32)> = known_dims
+        let emb_tables: Vec<_> = known_dims
             .iter()
-            .map(|&dims| (format!("embeddings_{dims}"), dims))
+            .map(|dims| format!("embeddings_{dims}"))
             .collect();
         conn.execute_batch("BEGIN")?;
         let result = (|| -> Result<(), DbError> {
+            let kept_ids: Vec<_> = match_kept_chunks(conn, batch, Some(&emb_tables))?
+                .into_iter()
+                .flatten()
+                .flatten()
+                .collect();
             if !by_id.is_empty() {
                 let ph = std::iter::repeat_n("?", by_id.len())
                     .collect::<Vec<_>>()
@@ -442,18 +455,12 @@ impl DuckDbHnswBackend {
                     ),
                     duckdb::params_from_iter(params.clone()),
                 )?;
-                for (table_name, _dims) in &emb_tables {
-                    conn.execute(
-                        &format!(
-                            "DELETE FROM \"{table_name}\" WHERE chunk_id IN \
-                             (SELECT id FROM chunks WHERE file_id IN ({ph}))"
-                        ),
-                        duckdb::params_from_iter(params.clone()),
-                    )?;
-                }
-                conn.execute(
-                    &format!("DELETE FROM chunks WHERE file_id IN ({ph})"),
-                    duckdb::params_from_iter(params),
+                delete_unmatched_chunks(
+                    conn,
+                    &format!("file_id IN ({ph})"),
+                    params,
+                    &emb_tables,
+                    &kept_ids,
                 )?;
             }
             if !by_path.is_empty() {
@@ -471,24 +478,12 @@ impl DuckDbHnswBackend {
                     ),
                     duckdb::params_from_iter(params.clone()),
                 )?;
-                let chunk_subquery = format!(
-                    "SELECT id FROM chunks WHERE file_id IN \
-                     (SELECT id FROM files WHERE path IN ({ph}))"
-                );
-                for (table_name, _dims) in &emb_tables {
-                    conn.execute(
-                        &format!(
-                            "DELETE FROM \"{table_name}\" WHERE chunk_id IN ({chunk_subquery})"
-                        ),
-                        duckdb::params_from_iter(params.clone()),
-                    )?;
-                }
-                conn.execute(
-                    &format!(
-                        "DELETE FROM chunks WHERE file_id IN \
-                         (SELECT id FROM files WHERE path IN ({ph}))"
-                    ),
-                    duckdb::params_from_iter(params),
+                delete_unmatched_chunks(
+                    conn,
+                    &format!("file_id IN (SELECT id FROM files WHERE path IN ({ph}))"),
+                    params,
+                    &emb_tables,
+                    &kept_ids,
                 )?;
             }
             Ok(())
@@ -503,8 +498,8 @@ impl DuckDbHnswBackend {
     }
 
     // Runs inside an already-open BEGIN/COMMIT envelope managed by the caller.
-    // Handles file upserts and chunk inserts; returns intermediate state needed
-    // for the embedding insert step that follows in the same transaction.
+    // Handles file and chunk upserts; returns intermediate state needed for the
+    // embedding insert step that follows in the same transaction.
     // Pre-deletes for upserted files are handled by pre_delete_for_upsert (called
     // before BEGIN to avoid DuckDB's intra-transaction FK check limitation).
     fn write_batch_inner(
@@ -512,6 +507,9 @@ impl DuckDbHnswBackend {
         batch: &DbWriterBatch,
         insert_batch_size: usize,
     ) -> Result<BatchInner, DbError> {
+        // Only matched rows survived preparation, so no embedding lookup is needed here.
+        let kept = match_kept_chunks(conn, batch, None)?;
+
         // Upsert files → collect file_ids
         let mut file_ids = Vec::with_capacity(batch.files.len());
         for file in &batch.files {
@@ -519,16 +517,28 @@ impl DuckDbHnswBackend {
             file_ids.push(fid);
         }
 
-        // Insert chunks per file; collect (chunk_id, file_idx, chunk_idx) for embeddings
+        update_kept_chunks(conn, batch, &kept, insert_batch_size)?;
+
+        // Insert the other chunks and merge ids back into incoming order for embeddings.
         let mut total_chunks = 0u64;
         let mut embedding_pairs: Vec<(i64, usize, usize)> = Vec::new();
 
         for (file_idx, (file, &file_id)) in batch.files.iter().zip(file_ids.iter()).enumerate() {
-            let chunk_ids =
-                Self::insert_chunks_for_file(conn, file_id, &file.chunks, insert_batch_size)?;
-            total_chunks += chunk_ids.len() as u64;
+            let kept_ids = &kept[file_idx];
+            let new_chunks: Vec<_> = file
+                .chunks
+                .iter()
+                .zip(kept_ids)
+                .filter_map(|(chunk, id)| id.is_none().then_some(chunk))
+                .collect();
+            let mut inserted_ids =
+                Self::insert_chunks_for_file(conn, file_id, &new_chunks, insert_batch_size)?
+                    .into_iter();
+            total_chunks += file.chunks.len() as u64;
 
-            for (chunk_idx, chunk_id) in chunk_ids.into_iter().enumerate() {
+            for (chunk_idx, kept_id) in kept_ids.iter().enumerate() {
+                let chunk_id = kept_id
+                    .unwrap_or_else(|| inserted_ids.next().expect("an id for each inserted chunk"));
                 if file.chunks[chunk_idx]
                     .embedding
                     .as_ref()
@@ -558,7 +568,7 @@ pub(super) fn prepare_write(
         DuckDbHnswBackend::delete_paths(conn, &batch.delete_paths, &backend.known_dims)?;
     }
 
-    // Step 0b: Pre-delete chunks/embeddings for files being upserted, OUTSIDE transaction.
+    // Step 0b: Pre-delete unmatched chunks and their embeddings before the write transaction.
     {
         let conn = backend.conn_or_err()?;
         DuckDbHnswBackend::pre_delete_for_upsert(conn, batch, &backend.known_dims)?;
