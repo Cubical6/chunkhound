@@ -39,6 +39,10 @@ class FakeDatabaseProvider:
     def is_connected(self) -> bool:
         return self._connected
 
+    def is_compaction_in_progress(self) -> bool:
+        """Report that the stub never runs compaction."""
+        return False
+
     def release_for_rust_pipeline(self) -> None:
         self.release_calls += 1
         self.rust_pipeline_active_during_release = self.rust_pipeline_active
