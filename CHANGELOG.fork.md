@@ -49,6 +49,7 @@ wrote it.
 
 ## Fixed
 
+- **Startup scan retries after a database compaction** — When the MCP server's startup scan runs into a database compaction or another indexing run, it now waits and tries again, up to two more times. Before, the scan failed at once, and changed files stayed out of the index until a later rescan. A failed compaction that the scan itself needs still stops the scan (#47).
 - **Research notices stale index hits** — Code research uses indexed excerpts and line numbers when a matched file has changed or disappeared, and shows the affected paths as code above the answer. Research with Git diffs keeps historical evidence, uses working-tree excerpts where they can be matched, and warns when a file differs from the index or is unreadable (#194).
 - **Embedding batches no longer bloat the database** — Storing new embeddings no longer grows the database by a full copy of the vector index per batch. The index is removed when embeddings are stored and rebuilt on the next directory scan. Search results are unchanged (#54, #140).
 - **`index --simulate` lists the files a real index stores** — In a workspace without a Git repository, `--simulate` no longer leaves out files that `.gitignore` names but the index stores.
