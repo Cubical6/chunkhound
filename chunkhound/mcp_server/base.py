@@ -883,7 +883,7 @@ class MCPServerBase(ABC):
         self._scan_progress["realtime"] = realtime
 
     def _current_scan_progress(self) -> dict[str, Any]:
-        """Return scan progress with live native and realtime status.
+        """Return scan progress with native, compaction, and realtime status.
 
         The realtime service publishes its snapshot only when it records
         something, so between publishes the published section can show a
@@ -900,6 +900,15 @@ class MCPServerBase(ABC):
                 progress["native_run"] = self.services.provider.rust_pipeline_status()
         except Exception as error:
             self.debug_log(f"Native run status read failed: {error}")
+        try:
+            if self.services is not None:
+                compaction_status = getattr(
+                    self.services.provider, "compaction_status", None
+                )
+                if callable(compaction_status):
+                    progress["compaction"] = compaction_status()
+        except Exception as error:
+            self.debug_log(f"Compaction status read failed: {error}")
 
         service = self.realtime_indexing
         task = self._realtime_start_task

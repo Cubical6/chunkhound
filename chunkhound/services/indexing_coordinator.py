@@ -19,7 +19,7 @@ import os
 from collections.abc import Callable
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, cast
@@ -36,6 +36,10 @@ from chunkhound.core.exceptions import DiskUsageLimitExceededError, RustPipeline
 from chunkhound.core.models import Chunk, File
 from chunkhound.core.types.common import FilePath, Language
 from chunkhound.core.utils import estimate_tokens_chunking
+from chunkhound.core.utils.disk_usage import (
+    check_disk_usage_limit,
+    check_embedding_disk_usage_limit,
+)
 from chunkhound.core.utils.path_utils import cleanup_scope_for, get_relative_path_safe
 from chunkhound.interfaces.database_provider import DatabaseProvider
 from chunkhound.interfaces.embedding_provider import APIEmbeddingProvider
@@ -653,6 +657,9 @@ class IndexingCoordinator(BaseService):
                         embeddings_generated = await self._generate_embeddings_batch(
                             pending
                         )
+                    except DiskUsageLimitExceededError as e:
+                        embedding_error = str(e)
+                        logger.warning(embedding_error)
                     except Exception as e:
                         embedding_error = embedding_error or str(e)
                         logger.error(
@@ -841,69 +848,12 @@ class IndexingCoordinator(BaseService):
         )
 
     def _check_disk_usage_limit(self) -> DiskUsageLimitExceededError | None:
-        """Check if database size exceeds configured limit.
-
-        For directory-based databases, calculates total size of all files
-        in the directory recursively. For file-based databases (e.g., DuckDB), checks
-        the main database file size.
-
-        Returns:
-            DiskUsageLimitExceededError if limit exceeded, None otherwise
-        """
-        # Handle both full Config objects and direct DatabaseConfig objects
-        if not self.config:
-            return None  # No limit configured
-
-        # Extract max_disk_usage_mb from config
+        """Report whether the database has reached the scan's configured limit."""
         database_config = getattr(self.config, "database", self.config)
-        max_disk_usage_mb = getattr(database_config, "max_disk_usage_mb", None)
-
-        if max_disk_usage_mb is None:
-            return None  # No limit configured
-
-        try:
-            db_path = self._db.db_path
-            if isinstance(db_path, str):
-                db_path = Path(db_path)
-
-            # Calculate total database size
-            if db_path.is_dir():
-                # Directory-based provider: sum all files recursively
-                size_mb = self._calculate_directory_size_mb(db_path)
-            else:
-                # File-based provider: check single file size
-                if db_path.exists():
-                    size_mb = db_path.stat().st_size / (1024**2)
-                else:
-                    size_mb = 0.0
-
-            if size_mb >= max_disk_usage_mb:
-                return DiskUsageLimitExceededError(
-                    current_size_mb=size_mb,
-                    limit_mb=max_disk_usage_mb,
-                )
-        except Exception as e:
-            logger.warning(f"Failed to check disk usage: {e}")
-        return None
-
-    def _calculate_directory_size_mb(self, directory: Path) -> float:
-        """Calculate total size of all files in directory recursively.
-
-        Args:
-            directory: Directory to calculate size for
-
-        Returns:
-            Total size in MB
-        """
-        total_size = 0
-        try:
-            for file_path in directory.rglob("*"):
-                if file_path.is_file():
-                    total_size += file_path.stat().st_size
-        except Exception:
-            # If directory traversal fails, return 0 to avoid blocking indexing
-            return 0.0
-        return total_size / (1024**2)
+        limit_mb = getattr(database_config, "max_disk_usage_mb", None)
+        if limit_mb is None:
+            return None
+        return check_disk_usage_limit(self._db.db_path, limit_mb)
 
     def _validate_chunk_sizes(self, chunks: list[Chunk]) -> list[Chunk]:
         """Validate and split any oversized chunks before persistence.
@@ -1417,6 +1367,12 @@ class IndexingCoordinator(BaseService):
             # Pre-check the disk usage limit before the Rust pipeline starts.
             _pre_disk_error = self._check_disk_usage_limit()
             if _pre_disk_error:
+                with suppress(Exception):
+                    record_compaction = getattr(
+                        self._db, "record_compaction_outcome", None
+                    )
+                    if callable(record_compaction):
+                        record_compaction("skipped", "rust", reason=_pre_disk_error)
                 return {
                     "status": "disk_limit_exceeded",
                     "current_size_mb": _pre_disk_error.current_size_mb,
@@ -1797,7 +1753,8 @@ class IndexingCoordinator(BaseService):
         except NotImplementedError:
             return {"status": "skipped", "reason": "No compaction support"}
         except Exception as e:
-            log_if_not_mcp("error", f"Database compaction failed: {e}")
+            if not callable(getattr(self._db, "record_compaction_outcome", None)):
+                log_if_not_mcp("error", f"Database compaction failed: {e}")
             return {"status": "error", "error": str(e)}
 
         reduction_pct = (
@@ -1835,7 +1792,8 @@ class IndexingCoordinator(BaseService):
         except NotImplementedError:
             return {"status": "skipped", "compacted": False, "reason": "unsupported"}
         except Exception as e:
-            log_if_not_mcp("error", f"Database compact_if_needed failed: {e}")
+            if not callable(getattr(self._db, "record_compaction_outcome", None)):
+                log_if_not_mcp("error", f"Database compact_if_needed failed: {e}")
             return {"status": "error", "compacted": False, "error": str(e)}
 
     async def remove_file(self, file_path: str) -> int:
@@ -2011,6 +1969,9 @@ class IndexingCoordinator(BaseService):
             texts = [text for _, _, text in valid_chunk_data]
 
             # Generate embeddings (progress tracking handled by missing embeddings phase)
+            limit_error = check_embedding_disk_usage_limit(self._db)
+            if limit_error is not None:
+                raise limit_error
             embedding_results = await self._embedding_provider.embed_batch(texts)
 
             # Store embeddings in database
@@ -2060,6 +2021,8 @@ class IndexingCoordinator(BaseService):
                     # Not a transaction error, re-raise
                     raise
 
+        except DiskUsageLimitExceededError:
+            raise
         except Exception as e:
             # Log chunk details for debugging oversized chunks
             text_sizes = [len(text) for text in texts] if "texts" in locals() else []

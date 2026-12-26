@@ -8,6 +8,7 @@ import openai
 import pytest
 import voyageai.error
 
+from chunkhound.mcp_server.tools import daemon_status_impl
 from chunkhound.services.realtime import pipeline
 from tests.contracts.mock_embed import MockEmbeddingProvider
 
@@ -655,6 +656,65 @@ async def test_partial_embeddings_allow_fresh_instance_resync_to_replace_scan(
     assert health["service_state"] != "degraded"
     assert server._should_skip_initial_scan_for_startup_fresh_instance()
     assert await services.embedding_service.count_chunks_missing_embeddings() > 0
+
+
+@pytest.mark.parametrize("resync", [False, True], ids=["live-queue", "resync"])
+async def test_embedding_disk_limit_warns_without_retry_or_failed_resync(
+    realtime_setup, monkeypatch, resync
+):
+    service, root, _, services = realtime_setup
+    server = _daemon_server(service, services, root)
+    service._status_callback = server._update_realtime_status
+    path = root / "unembedded.py"
+    await _seed_unembedded(services, path)
+    sent = _record_provider_calls(services, monkeypatch)
+    coordinator = services.indexing_coordinator
+    repair = coordinator.generate_missing_embeddings
+    attempts = []
+
+    async def record_repair(**kwargs):
+        result = await repair(**kwargs)
+        attempts.append(result)
+        return result
+
+    monkeypatch.setattr(coordinator, "generate_missing_embeddings", record_repair)
+    monkeypatch.setattr(service, "_EMBED_RETRY_BASE_SECONDS", 0.01)
+    if resync:
+        scan = coordinator.process_directory
+
+        async def scan_then_hit_limit(*args, **kwargs):
+            result = await scan(*args, **kwargs)
+            service.config.database.max_disk_usage_mb = 0
+            return result
+
+        monkeypatch.setattr(coordinator, "process_directory", scan_then_hit_limit)
+        monkeypatch.setattr(service, "_RESYNC_DEBOUNCE_SECONDS", 0.01)
+        health = await _fresh_instance_resync(service)
+        assert health["resync"]["performed_count"] == 1
+    else:
+        service.config.database.max_disk_usage_mb = 0
+        service.request_embedding_coverage_refresh(reconciled=True)
+        await service.add_file(path, priority="embed")
+
+    missing = await services.embedding_service.count_chunks_missing_embeddings()
+    assert missing > 0
+    service.process_task = asyncio.create_task(service._process_loop())
+    await _wait_for_coverage(service, "measured", missing)
+    await asyncio.sleep(0.1)
+
+    (attempt,) = attempts
+    assert attempt["status"] == "partial"
+    assert attempt["retryable"] == attempt["rejected"] == []
+    assert sent == []
+    status = await daemon_status_impl(server._scan_progress_for_tool("daemon_status"))
+    health = status["scan_progress"]["realtime"]
+    assert status["status"] != "degraded"
+    assert health["last_warning"] == attempt["error"]
+    assert health["last_error"] is None
+    assert health["resync"]["last_error"] is None
+    assert not health["resync"]["retry_pending"]
+    assert health["pending_mutations"]["total"] == 0
+    assert health["pipeline"]["processing_error_count"] == 0
 
 
 async def test_failed_coverage_check_publishes_warning(realtime_setup, monkeypatch):
