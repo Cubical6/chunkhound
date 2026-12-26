@@ -27,7 +27,7 @@ def test_simulate_isolates_sibling_gitignores(tmp_path: Path) -> None:
     # Use gitignore-only mode for clarity
     (root / ".chunkhound.json").write_text('{"indexing": {"exclude": ".gitignore"}}\n')
 
-    proc = _run(["chunkhound", "index", "--simulate", "--nonrepo-gitignore", str(root)])
+    proc = _run(["chunkhound", "index", "--simulate", str(root)])
     assert proc.returncode == 0, proc.stderr
     out = set(proc.stdout.strip().splitlines())
 

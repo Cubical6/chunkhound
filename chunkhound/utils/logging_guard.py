@@ -1,8 +1,8 @@
 """MCP-safe logging guard for DuckDB provider modules.
 
 MCP uses stdout for JSON-RPC message framing — any stray log output
-breaks the protocol.  All user-facing log messages in compaction and
-disconnect code paths must go through :func:`log_if_not_mcp`.
+breaks the protocol. This helper suppresses routine database diagnostics;
+compaction outcomes are reported separately to stderr.
 
 The canonical value is ``"1"`` — set by ``mcp_command()`` and
 ``StdioMCPServer``.  This guard uses strict ``== "1"`` rather than
@@ -24,10 +24,6 @@ def log_if_not_mcp(
     **kwargs: Any,
 ) -> None:
     """Emit a log message unless running in MCP mode.
-
-    MCP uses stdout for JSON-RPC message framing — any stray log output
-    breaks the protocol.  All user-facing log messages in compaction and
-    disconnect code paths must go through this guard.
 
     Uses ``logger.opt(depth=1)`` so the log source reflects the *caller*,
     not this function.  Do NOT wrap ``log_if_not_mcp`` in another helper

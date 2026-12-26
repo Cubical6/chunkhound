@@ -2,14 +2,18 @@
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from contextlib import nullcontext
+from dataclasses import dataclass, field
 from typing import Any
 
 from loguru import logger
 from rich.progress import Progress, TaskID
 
 from chunkhound.core.diagnostics.batch_metrics import BatchMetricsCollector, BatchTiming
+from chunkhound.core.exceptions import DiskUsageLimitExceededError
 from chunkhound.core.types.common import ChunkId
 from chunkhound.core.utils import DEFAULT_CHARS_PER_TOKEN, estimate_tokens
+from chunkhound.core.utils.disk_usage import check_embedding_disk_usage_limit
 from chunkhound.interfaces.database_provider import DatabaseProvider
 from chunkhound.interfaces.embedding_provider import APIEmbeddingProvider
 from chunkhound.providers.database.duckdb.schema_constants import (
@@ -34,6 +38,16 @@ async def best_effort_embedding_result(
     except DatabaseTemporarilyUnavailableError as error:
         logger.warning(f"Database unavailable during embedding generation: {error}")
         return {"status": "error", "error": str(error), "generated": 0}
+
+
+@dataclass
+class _EmbeddingResult:
+    """Record stored vectors and why any remaining chunks were not embedded."""
+
+    generated: int = 0
+    rejected: list[ChunkId] = field(default_factory=list)
+    retryable: list[ChunkId] = field(default_factory=list)
+    disk_limit_error: DiskUsageLimitExceededError | None = None
 
 
 class EmbeddingService(BaseService):
@@ -161,21 +175,19 @@ class EmbeddingService(BaseService):
         Returns:
             Number of embeddings successfully generated
         """
-        generated, _, _ = await self._embed_chunks(
-            chunk_ids, chunk_texts, show_progress
-        )
-        return generated
+        result = await self._embed_chunks(chunk_ids, chunk_texts, show_progress)
+        return result.generated
 
     async def _embed_chunks(
         self,
         chunk_ids: list[ChunkId],
         chunk_texts: list[str],
         show_progress: bool,
-    ) -> tuple[int, list[ChunkId], list[ChunkId]]:
-        """Return (stored embeddings, rejected chunks, chunks worth a retry)."""
+    ) -> _EmbeddingResult:
+        """Embed chunks that still need vectors and report any incomplete work."""
         if not self._embedding_provider:
             logger.warning("No embedding provider configured")
-            return 0, [], []
+            return _EmbeddingResult()
 
         if len(chunk_ids) != len(chunk_texts):
             raise ValueError("chunk_ids and chunk_texts must have the same length")
@@ -205,19 +217,13 @@ class EmbeddingService(BaseService):
 
             if not filtered_chunks:
                 logger.debug("All chunks already have embeddings")
-                return 0, [], []
+                return _EmbeddingResult()
 
-            # Generate embeddings in batches
-            (
-                total_generated,
-                rejected,
-                retryable,
-            ) = await self._generate_embeddings_in_batches(
+            result = await self._generate_embeddings_in_batches(
                 filtered_chunks, show_progress
             )
-
-            logger.debug(f"Successfully generated {total_generated} embeddings")
-            return total_generated, rejected, retryable
+            logger.debug(f"Successfully generated {result.generated} embeddings")
+            return result
 
         except DatabaseTemporarilyUnavailableError:
             raise
@@ -244,7 +250,7 @@ class EmbeddingService(BaseService):
             logger.error(
                 f"[EmbSvc-L101] Failed to generate embeddings (chunks: {len(chunk_sizes)}, total_chars: {total_chars}, max_chars: {max_size}): {e}"
             )
-            return 0, list(chunk_ids), []
+            return _EmbeddingResult(rejected=list(chunk_ids))
 
     def _embedding_target(
         self, provider_name: str | None = None, model_name: str | None = None
@@ -291,7 +297,8 @@ class EmbeddingService(BaseService):
         Returns:
             Dictionary with generation statistics. With status "partial",
             "retryable" lists the chunk ids whose failure looked temporary and
-            "rejected" the others that failed.
+            "rejected" the others that failed. A disk limit reports the
+            measured usage instead, with both lists empty.
 
         Raises:
             DatabaseTemporarilyUnavailableError: Retry when the database is available.
@@ -326,9 +333,22 @@ class EmbeddingService(BaseService):
             chunk_id_list = [chunk["id"] for chunk in chunks_data]
             chunk_texts = [chunk["code"] for chunk in chunks_data]
 
-            generated_count, rejected, retryable = await self._embed_chunks(
+            result = await self._embed_chunks(
                 chunk_id_list, chunk_texts, show_progress=True
             )
+            generated_count = result.generated
+            if result.disk_limit_error is not None:
+                return {
+                    "status": "partial",
+                    "generated": generated_count,
+                    "rejected": [],
+                    "retryable": [],
+                    "total_chunks": len(chunk_ids_without_embeddings),
+                    "provider": target_provider,
+                    "model": target_model,
+                    **result.disk_limit_error.to_error_dict(),
+                }
+            rejected, retryable = result.rejected, result.retryable
             failed_count = len(rejected) + len(retryable)
             if failed_count:
                 message = (
@@ -570,20 +590,11 @@ class EmbeddingService(BaseService):
 
     async def _generate_embeddings_in_batches(
         self, chunk_data: list[tuple[ChunkId, str]], show_progress: bool = True
-    ) -> tuple[int, list[ChunkId], list[ChunkId]]:
-        """Generate embeddings for chunks in optimized batches.
-
-        Args:
-            chunk_data: List of (chunk_id, text) tuples
-
-        Returns:
-            (embeddings stored, chunks of rejected batches, chunks of batches
-            whose failure looked temporary)
-        """
-        rejected: list[ChunkId] = []
-        retryable: list[ChunkId] = []
+    ) -> _EmbeddingResult:
+        """Run batches concurrently and count vectors stored before any limit stop."""
+        outcome = _EmbeddingResult()
         if not chunk_data:
-            return 0, rejected, retryable
+            return outcome
 
         # Create token-aware batches immediately (fast operation)
         batches = self._create_token_aware_batches(chunk_data)
@@ -603,8 +614,9 @@ class EmbeddingService(BaseService):
             batch_num: int,
             retry_depth: int = 0,
         ) -> int:
-            """Process a single batch of embeddings."""
-            async with semaphore:
+            """Embed and store a batch, splitting oversized requests on retry."""
+            # Split batches reuse the parent's permit to avoid blocking all workers.
+            async with semaphore if retry_depth == 0 else nullcontext():
                 # Timing is only created for top-level calls (retry_depth == 0);
                 # retries have timing=None and skip all instrumentation.
                 timing: BatchTiming | None = None
@@ -622,6 +634,11 @@ class EmbeddingService(BaseService):
                     # Generate embeddings
                     if not self._embedding_provider:
                         return 0
+                    if outcome.disk_limit_error is not None:
+                        return 0
+                    limit_error = check_embedding_disk_usage_limit(self._db)
+                    if limit_error is not None:
+                        raise limit_error
                     if timing:
                         timing.mark_embed_api_start()
                     embedding_results = await self._embedding_provider.embed(texts)
@@ -632,7 +649,7 @@ class EmbeddingService(BaseService):
                         logger.warning(
                             f"Batch {batch_num}: Expected {len(chunk_ids)} embeddings, got {len(embedding_results)}"
                         )
-                        rejected.extend(chunk_ids)
+                        outcome.rejected.extend(chunk_ids)
                         return 0
 
                     # Prepare embedding data for database
@@ -658,6 +675,8 @@ class EmbeddingService(BaseService):
                     stored_count = self._db.insert_embeddings_batch(
                         embeddings_data, self._db_batch_size
                     )
+                    # A later split can fail without undoing this write.
+                    outcome.generated += stored_count
                     if timing:
                         timing.mark_db_insert_end()
                     logger.debug(
@@ -666,6 +685,10 @@ class EmbeddingService(BaseService):
 
                     return stored_count
 
+                except DiskUsageLimitExceededError as error:
+                    if outcome.disk_limit_error is None:
+                        outcome.disk_limit_error = error
+                    return 0
                 except DatabaseTemporarilyUnavailableError:
                     raise
                 except Exception as e:
@@ -719,7 +742,11 @@ class EmbeddingService(BaseService):
                     logger.error(
                         f"[EmbSvc-BatchProcess] Batch {batch_num + 1} failed (chunks: {len(batch)}, max_chars: {max_size}): {e}"
                     )
-                    failed = retryable if is_transient_provider_error(e) else rejected
+                    failed = (
+                        outcome.retryable
+                        if is_transient_provider_error(e)
+                        else outcome.rejected
+                    )
                     failed.extend(chunk_id for chunk_id, _ in batch)
                     return 0
                 finally:
@@ -763,20 +790,16 @@ class EmbeddingService(BaseService):
         ]
         results = await asyncio.gather(*tasks, return_exceptions=True)
 
-        # Count successful embeddings and track completed batches
-        total_generated = 0
-        successful_batches = 0
+        # Report unexpected task failures without losing already stored vectors.
         for i, result in enumerate(results):
             if isinstance(result, DatabaseTemporarilyUnavailableError):
-                raise result
-            if isinstance(result, int):
-                total_generated += result
-                if result > 0:
-                    successful_batches += 1
-            else:
+                if outcome.disk_limit_error is None:
+                    raise result
+                continue
+            if not isinstance(result, int):
                 # Find the failed batch and extract chunk details
                 failed_batch = batches[i] if i < len(batches) else []
-                rejected.extend(chunk_id for chunk_id, _ in failed_batch)
+                outcome.rejected.extend(chunk_id for chunk_id, _ in failed_batch)
                 batch_sizes = [len(text) for _, text in failed_batch]
                 max_chars = max(batch_sizes) if batch_sizes else 0
                 total_chars = sum(batch_sizes)
@@ -810,7 +833,7 @@ class EmbeddingService(BaseService):
                     f"(chunks: {len(batch_sizes)}, total_chars: {total_chars:,}, max_chars: {max_chars:,}): {result}"
                 )
 
-        return total_generated, rejected, retryable
+        return outcome
 
     def _create_token_aware_batches(
         self, chunk_data: list[tuple[ChunkId, str]]

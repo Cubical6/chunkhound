@@ -479,9 +479,10 @@ class SerialDatabaseExecutor:
         try:
             provider.compact_if_needed()
         except Exception as error:
-            log_if_not_mcp(
-                "warning", f"Sampled auto-compaction skipped after failure: {error}"
-            )
+            if not callable(getattr(provider, "record_compaction_outcome", None)):
+                log_if_not_mcp(
+                    "warning", f"Sampled auto-compaction skipped after failure: {error}"
+                )
 
     async def _maybe_run_sampled_auto_compaction_async(
         self, provider: Any, operation_name: str
@@ -492,9 +493,10 @@ class SerialDatabaseExecutor:
         try:
             await provider.compact_if_needed_async()
         except Exception as error:
-            log_if_not_mcp(
-                "warning", f"Sampled auto-compaction skipped after failure: {error}"
-            )
+            if not callable(getattr(provider, "record_compaction_outcome", None)):
+                log_if_not_mcp(
+                    "warning", f"Sampled auto-compaction skipped after failure: {error}"
+                )
 
     def shutdown(self, wait: bool = True) -> None:
         """Shutdown the executor with proper cleanup.

@@ -295,7 +295,7 @@ class IndexingConfig(BaseModel):
     )
 
     # Apply the CH root's .gitignore to NON-REPO paths only. Repo subtrees
-    # continue to follow their native Git rules. Off by default.
+    # continue to follow their native Git rules. On by default.
     workspace_gitignore_nonrepo: bool = Field(
         default=True,
         description="Use CH root .gitignore only for non-repo paths",
@@ -401,9 +401,11 @@ class IndexingConfig(BaseModel):
         parser.add_argument(
             "--nonrepo-gitignore",
             action="store_true",
+            default=None,
             help=(
                 "Apply the CH root's .gitignore to NON-REPO paths only; repo subtrees "
-                "continue to follow their native Git rules"
+                "continue to follow their native Git rules. Without this flag, the "
+                "configured workspace_gitignore_nonrepo applies (default: true)."
             ),
         )
         parser.add_argument(

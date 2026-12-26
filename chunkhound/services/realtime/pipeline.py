@@ -1840,8 +1840,12 @@ class RealtimePipelineMixin:
         finally:
             self._chunks_in_flight -= sent
             self._request_coverage_check()
-        self._rejected_chunks.update(result.get("rejected", ()))
-        self._chunks_to_retry.update(result.get("retryable", ()))
+        if result.get("disk_limit_exceeded"):
+            self._chunks_to_retry.clear()
+            self._set_warning(result["error"])
+        else:
+            self._rejected_chunks.update(result.get("rejected", ()))
+            self._chunks_to_retry.update(result.get("retryable", ()))
         self._plan_embed_retry()
         if result["status"] != "error":
             # Superseded heap entries will be skipped when dequeued.
