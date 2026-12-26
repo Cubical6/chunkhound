@@ -16,11 +16,17 @@ _SITE_NODE_MIN = (22, 18)
 _SITE_TEST_TIMEOUT_S = 700
 
 
+@pytest.hookimpl(tryfirst=True)
 def pytest_collection_modifyitems(config, items) -> None:
-    """Let the site build's 600s subprocess cap fit inside the test timeout."""
+    """Group site tests before xdist reads markers in its collection hook.
+
+    Workers otherwise each build into shared site/dist. The test timeout must
+    accommodate the build's 600s subprocess cap.
+    """
     for item in items:
         if Path(__file__).resolve().parent in Path(item.path).resolve().parents:
             item.add_marker(pytest.mark.timeout(_SITE_TEST_TIMEOUT_S))
+            item.add_marker(pytest.mark.xdist_group(name="site_build"))
 
 
 def _node_version() -> tuple[int, int] | None:

@@ -9,12 +9,13 @@ from chunkhound.version import __version__
 
 
 def normalize_scan_progress(scan_progress: dict[str, Any] | None) -> dict[str, Any]:
-    """Return a normalized scan_progress payload with a realtime section."""
+    """Provide default sections for optional indexing status."""
     progress = copy.deepcopy(scan_progress or {})
     realtime = progress.get("realtime")
     if not isinstance(realtime, dict):
         realtime = {}
         progress["realtime"] = realtime
+    progress.setdefault("compaction", {"last": None, "last_failure": None})
     return progress
 
 

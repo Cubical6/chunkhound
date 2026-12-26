@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Run with bash from a Git checkout to append the docs version to GITHUB_ENV.
+# Exits 0 on success or 1 if resolution or export fails.
 
 set -euo pipefail
 
@@ -7,12 +9,16 @@ if [[ -z "${GITHUB_ENV:-}" ]]; then
   exit 1
 fi
 
-if ! tag="$(git describe --tags --abbrev=0 2>/dev/null)"; then
-  echo "Unable to resolve docs version: git describe --tags --abbrev=0 failed" >&2
+script_path="${BASH_SOURCE[0]//\\//}"
+if ! script_dir="$(dirname -- "$script_path")"; then
+  echo "Unable to resolve docs version: could not locate the resolver helper" >&2
   exit 1
 fi
 
-version="${tag#v}"
+version="$(uv run --no-project --script "$script_dir/fork_docs_version.py")" || {
+  echo "Unable to resolve docs version: uv run: exit $?" >&2
+  exit 1
+}
 
 if [[ -z "$version" ]]; then
   echo "Unable to resolve docs version: derived version is empty" >&2

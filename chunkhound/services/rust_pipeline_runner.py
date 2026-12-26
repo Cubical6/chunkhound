@@ -16,6 +16,7 @@ Used by:
 
 import os
 import time
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -25,8 +26,12 @@ from rich.progress import Progress, TaskID
 from chunkhound.interfaces.database_provider import DatabaseProvider
 from chunkhound.interfaces.embedding_provider import APIEmbeddingProvider
 from chunkhound.pipeline_bridge import run_rust_pipeline
+from chunkhound.providers.database.serial_executor import (
+    DatabaseCompactionInProgressError,
+)
 from chunkhound.services.progress_utils import _update_speed_field, format_bytes
 from chunkhound.utils import work_lock
+from chunkhound.utils.compaction_outcomes import compaction_file_size
 
 
 class RustProgressBridge:
@@ -330,9 +335,7 @@ async def run_rust_indexing_phase(
     ``None`` here means the whole index was deliberately chosen, never
     "could not compute".
 
-    Exceptions from run_rust_pipeline() (RustPipelineError,
-    DiskUsageLimitExceededError, etc.) propagate uncaught — the caller's own
-    exception handling is unchanged by this extraction.
+    Pipeline errors propagate unchanged after recording any compaction outcome.
     """
     # The Rust pipeline indexes exactly this file; it no longer appends
     # "chunks.db" to a directory (see src/pipeline/pipeline.rs).
@@ -395,16 +398,59 @@ async def run_rust_indexing_phase(
             compact_db_file=compact_db_file,
         )
 
-    def progress_cb(phase: str, current: int, total: int, chunks: int = 0) -> None:
-        """Drive the progress bars before recording native indexing progress.
+    record_compaction = getattr(db, "record_compaction_outcome", None)
+    compaction_started = False
+    write_done = False
+    size_before: int | None = None
+    size_after: int | None = None
 
-        Always passed, so a run holding the database has a heartbeat even with
-        no progress display. Takes write-data's four arguments:
-        Rust discards callback errors, so a wrong arity would go unseen.
-        """
+    def progress_cb(phase: str, current: int, total: int, chunks: int = 0) -> None:
+        """Observe write phases even when no progress display is attached."""
+        nonlocal compaction_started, write_done, size_before, size_after
+        if phase == "write-compact":
+            compaction_started = True
+            size_before = compaction_file_size(db_path)
+        elif phase == "write-done":
+            write_done = True
+            if compaction_started:
+                size_after = compaction_file_size(db_path)
         if progress_bridge is not None:
             progress_bridge(phase, current, total, chunks)
         db.note_rust_pipeline_progress(phase, current, total, chunks)
+
+    def record_finished_compaction(error: Exception | None = None) -> None:
+        """Report compaction independently of errors in other stages."""
+        if not callable(record_compaction):
+            return
+        failed = error is not None and not write_done
+        record_compaction(
+            "failed" if failed else "completed",
+            "rust",
+            reason=error if failed else None,
+            size_before=size_before,
+            size_after=size_after if write_done else compaction_file_size(db_path),
+        )
+
+    def record_success(stats: dict[str, Any]) -> None:
+        """Publish the native decision once the run has returned successfully."""
+        if compaction_started:
+            record_finished_compaction()
+            return
+        if not callable(record_compaction):
+            return
+        disk_limit_hit = any(
+            isinstance(error, dict) and error.get("disk_limit_exceeded")
+            for error in stats.get("errors", [])
+        )
+        record_compaction(
+            "skipped",
+            "rust",
+            reason=(
+                "Database disk usage limit reached"
+                if disk_limit_hit
+                else "Compaction not needed"
+            ),
+        )
 
     # Close Python-side DuckDB BEFORE the Rust pipeline starts.
     #
@@ -462,6 +508,13 @@ async def run_rust_indexing_phase(
                     # queue behind the disconnect, and open a fresh connection
                     # just as Rust starts — a single-writer lock error.
                     db.set_rust_pipeline_in_progress(True)
+                    # A compaction may have started since the precheck;
+                    # releasing now would close connections under it.
+                    if db.is_compaction_in_progress():
+                        db.set_rust_pipeline_in_progress(False)
+                        raise DatabaseCompactionInProgressError(
+                            "Database compaction in progress"
+                        )
                     released_for_rust = True
                     try:
                         db.release_for_rust_pipeline()
@@ -488,6 +541,14 @@ async def run_rust_indexing_phase(
                     config=config,
                     progress_callback=progress_cb,
                 )
+            except Exception as error:
+                if compaction_started:
+                    with suppress(Exception):
+                        record_finished_compaction(error)
+                raise
+            else:
+                with suppress(Exception):
+                    record_success(rust_stats)
             finally:
                 if released_for_rust and db is not None:
                     # Clear before connect(): connect()'s own defense-in-depth

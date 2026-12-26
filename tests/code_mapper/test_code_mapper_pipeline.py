@@ -6,6 +6,7 @@ from unittest.mock import create_autospec
 import httpx
 import openai
 import pytest
+from google.genai import errors
 
 from chunkhound.code_mapper import service as code_mapper_service
 from chunkhound.code_mapper.coverage import compute_db_scope_stats
@@ -623,6 +624,84 @@ async def test_run_code_mapper_pipeline_retries_retryable_llm_error_once(
     assert result.poi_sections == []
     assert len(result.failed_poi_sections) == 1
     assert "LLM completion failed: rate limit" in result.failed_poi_sections[0][2]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["openai", "gemini"])
+async def test_run_code_mapper_pipeline_reports_refused_topic_after_retry(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, provider: str
+) -> None:
+    async def fake_overview(**_: Any) -> tuple[str, list[CodeMapperPOI]]:
+        return "overview", [CodeMapperPOI(mode="architectural", text="Observability")]
+
+    attempts = 0
+    response = httpx.Response(
+        403, request=httpx.Request("POST", "https://example.test/completions")
+    )
+    real_sleep = asyncio.sleep
+
+    async def fake_sleep(_: float) -> None:
+        await real_sleep(0)
+
+    async def fake_deep_research(**_: Any) -> dict[str, Any]:
+        nonlocal attempts
+        attempts += 1
+        if provider == "gemini":
+            error = RuntimeError(
+                "Gemini authentication failed: Forbidden. "
+                "Check your API key at https://aistudio.google.com/apikey"
+            )
+            error.__context__ = errors.ClientError(
+                403, {"error": {"code": 403, "message": "Forbidden"}}
+            )
+            raise error
+        sdk_error = openai.PermissionDeniedError(
+            "Forbidden", response=response, body=None
+        )
+        raise RuntimeError(f"LLM completion failed: {sdk_error}") from sdk_error
+
+    messages: list[str] = []
+    monkeypatch.setattr(code_mapper_service.random, "uniform", lambda *_: 0.0)
+    monkeypatch.setattr(code_mapper_service.asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(
+        code_mapper_service, "run_code_mapper_overview_hyde", fake_overview
+    )
+    monkeypatch.setattr(code_mapper_service, "run_deep_research", fake_deep_research)
+    monkeypatch.setattr(
+        code_mapper_service, "compute_db_scope_stats", lambda *_: (0, 0, set())
+    )
+
+    result = await code_mapper_service.run_code_mapper_pipeline(
+        services=create_autospec(DatabaseServices, instance=True),
+        embedding_manager=EmbeddingManager(),
+        llm_manager=create_autospec(LLMManager, instance=True),
+        target_dir=tmp_path,
+        scope_path=tmp_path,
+        scope_label="scope",
+        path_filter=None,
+        comprehensiveness="low",
+        max_points=5,
+        out_dir=None,
+        poi_jobs=1,
+        log_error=messages.append,
+    )
+
+    assert attempts == 2
+    assert result.poi_sections == []
+    assert len(result.failed_poi_sections) == 1
+    expected_message = (
+        "Gemini authentication failed: Forbidden. "
+        "Check your API key at https://aistudio.google.com/apikey"
+        if provider == "gemini"
+        else "LLM completion failed: Forbidden"
+    )
+    assert result.failed_poi_sections[0][2].count(
+        f"RuntimeError: refused (HTTP 403): {expected_message}"
+    ) == 2
+    assert len(messages) == 2
+    assert all(
+        f"refused (HTTP 403): {expected_message}" in message for message in messages
+    )
 
 
 @pytest.mark.asyncio
