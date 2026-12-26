@@ -40,9 +40,9 @@ class IndexingStats:
 class DirectoryIndexingError(RuntimeError):
     """Directory processing returned a failed result.
 
-    ``transient`` is True when the indexing pipeline failed because a parse
-    worker died; the worker pool has been replaced, so processing
-    the directory again can succeed.
+    ``transient`` is True when a later scan can recover, such as after a dead
+    parse worker is replaced or compaction or another Rust run releases the
+    database.
     """
 
     def __init__(self, result: dict[str, Any]):
