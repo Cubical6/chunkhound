@@ -11,6 +11,9 @@ pub struct ChunkRecord {
     pub end_byte: Option<i64>,
     pub language: Option<String>,
     pub metadata: Option<String>,
+    /// Compare-only context for deciding whether stored vectors are still valid.
+    #[serde(default)]
+    pub embed_context: Option<String>,
     pub embedding: Option<Vec<f32>>,
     pub provider: Option<String>,
     pub model: Option<String>,

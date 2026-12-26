@@ -39,6 +39,7 @@ pub(crate) struct NewChunk {
     pub end_byte: Option<i64>,
     pub language: Option<String>,
     pub metadata: Option<String>,
+    pub embed_context: Option<String>,
     pub embed_text: Option<String>,
 
     // Filled by the embed thread

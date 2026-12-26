@@ -30,8 +30,9 @@ Python embedding callback:
   detection and tree-sitter parsing happen in `parse_file_callback`.
 
 This is a deliberate architecture, not a partial parsing migration in
-progress. Embedding deduplication/reuse is explicitly out of scope here and
-does not currently exist anywhere in the pipeline.
+progress. A scan preserves stored vectors of unchanged chunks in an edited
+file when their embedding context is compatible, and updates their positions.
+It still sends every chunk of the edited file to a working provider.
 
 ## 2. Module map
 
@@ -173,4 +174,4 @@ Call chain for reference: `IndexingCoordinator.process_directory()` →
 | DuckDB FK / `ON CONFLICT DO UPDATE` two-phase write pattern | Inherent DuckDB limitation (can't `ON CONFLICT DO UPDATE` on an FK parent row), worked around with a two-phase pre-transaction delete/insert; documented atomicity gap between the phases. | `db/duckdb_backend/write.rs` |
 | Cross-process DB reopen (open pipeline's DB in a separate process after close) | Verify current status before relying on it — the test is phrased as a hard guard, suggesting this was, or may still be, an unmet requirement. | `tests/contracts/test_reopen_after_close.py` |
 | Platform/wheel coverage (Intel macOS, musl/pre-manylinux_2_31 i.e. glibc < 2.31, no sdist, air-gapped builds) | Deliberate, documented gaps — not duplicated here. Linux wheels target glibc 2.31 (Ubuntu 20.04); the bundled Watchman runtime separately needs glibc 2.36, so older hosts default to the watchdog backend. | `.github/actions/build-native-wheel/action.yml` description; `chunkhound/watchman_runtime/platforms/linux-x86_64/manifest.json` (`min_glibc`) |
-| Embedding deduplication/reuse | Absent by design; it never existed in this pipeline. Deferred to a future content-hash→vector lookup backed by a chunk-granularity `content_hash` column; a bare bloom filter is insufficient. | Future follow-up plan |
+| Embedding deduplication/reuse | Scans keep stored vectors for unchanged chunks with compatible embedding context within the same file. They do not deduplicate provider requests: a working provider still receives every chunk of an edited file. | `db/duckdb_backend/keep_chunks.rs`, `tests/contracts/test_scan_keeps_vectors.py` |

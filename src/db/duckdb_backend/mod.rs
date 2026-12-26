@@ -11,6 +11,9 @@ use crate::types::{BatchResult, DbFileEntry, DbWriterBatch};
 mod compaction;
 mod format;
 mod hnsw;
+mod keep_chunks;
+#[cfg(test)]
+mod keep_chunks_tests;
 #[cfg(test)]
 mod ownership_tests;
 mod read;
@@ -286,6 +289,7 @@ mod test_support {
             end_byte: None,
             language: Some("python".into()),
             metadata: None,
+            embed_context: None,
             embedding: embedding_dims.map(|d| vec![0.1f32; d as usize]),
             provider: embedding_dims.map(|_| "test".to_string()),
             model: embedding_dims.map(|_| "test-model".to_string()),
