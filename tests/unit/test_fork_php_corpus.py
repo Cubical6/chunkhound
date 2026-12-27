@@ -230,7 +230,8 @@ def test_failed_worker_stderr_is_visible_but_stdout_is_suppressed(
             corpus.Snapshot(ROOT, tmp_path), tmp_path / "files.json", "base", 1
         )
     captured = capfd.readouterr()
-    assert captured.err == "worker failure reason\n"
+    # The child process writes the platform's line ending: "\r\n" on Windows.
+    assert captured.err in ("worker failure reason\n", "worker failure reason\r\n")
     assert captured.out == ""
 
 
