@@ -9,6 +9,7 @@ from typing import Any
 import httpx
 import openai
 import pytest
+from google.genai import errors
 from pydantic import BaseModel
 
 from chunkhound.code_mapper.c4.classify import ClassifyItem, classify, tally
@@ -31,6 +32,29 @@ def answer(**values: str | float | bool | None) -> dict[str, Any]:
 
 def items_from_prompt(prompt: str) -> list[dict[str, Any]]:
     return json.loads(prompt.split("\nItems:\n", 1)[1])
+
+
+def _wrapped_gemini_refusal() -> RuntimeError:
+    error = RuntimeError(
+        "Gemini authentication failed: Forbidden. "
+        "Check your API key at https://aistudio.google.com/apikey"
+    )
+    error.__context__ = errors.ClientError(
+        403, {"error": {"code": 403, "message": "Forbidden"}}
+    )
+    return error
+
+
+def _wrapped_rate_limit_with_refusal_code() -> RuntimeError:
+    response = httpx.Response(
+        429, request=httpx.Request("POST", "https://example.test/completions")
+    )
+    sdk_error = openai.RateLimitError(
+        "rate limit", response=response, body={"code": 403}
+    )
+    error = RuntimeError(f"LLM structured completion failed: {sdk_error}")
+    error.__cause__ = sdk_error
+    return error
 
 
 def _wrapped_status_error(status: int, message: str = "") -> RuntimeError:
@@ -461,8 +485,16 @@ async def test_partial_votes_and_combined_missing_retry(c4_llm_manager, scripted
             ),
             "transient error",
         ),
-        pytest.param(_wrapped_status_error(403), "transient error", id="http-403"),
+        pytest.param(_wrapped_status_error(403), "refused (HTTP 403)", id="http-403"),
+        pytest.param(
+            _wrapped_gemini_refusal(), "refused (HTTP 403)", id="gemini-http-403"
+        ),
         pytest.param(_wrapped_status_error(429), "transient error", id="http-429"),
+        pytest.param(
+            _wrapped_rate_limit_with_refusal_code(),
+            "transient error",
+            id="http-429-body-code-403",
+        ),
         pytest.param(_wrapped_status_error(503), "transient error", id="http-503"),
     ],
 )
@@ -488,6 +520,7 @@ async def test_all_failed_rounds_fallback_per_item(
     assert llm.calls == 6
     line = next(line for line in llm.report_lines() if line.startswith("C4 classify:"))
     assert line.count(outcome) == 6
+    assert f"{outcome}, fallback" in line
 
 
 @pytest.mark.parametrize("delayed", [False, True], ids=["initial", "delayed"])

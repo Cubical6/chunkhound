@@ -28,14 +28,26 @@ if TYPE_CHECKING:
 from chunkhound.services.progress_utils import format_bytes
 
 
+def _keep_log_record(record: "Record") -> bool:
+    """Keep native diagnostics but leave compaction summaries to the recorder."""
+    if not record["extra"].get("rust_native"):
+        return True
+    message = record["message"]
+    return not (
+        message == "compaction: complete"
+        or message.startswith("[store] skipping compaction after disk-limit trip;")
+    )
+
+
 def default_sink_filter(record: "Record") -> bool:
     """Loguru filter for the CLI's default (non-verbose) log sink.
 
-    Rust pipeline progress (log::info!, tagged via the `rust_native` extra)
-    should be visible without --verbose, but everything else stays gated at
-    WARNING.
+    Native pipeline progress and compaction outcomes are useful without
+    verbose logging. Other records stay gated at warning level.
     """
     if record["extra"].get("rust_native"):
+        return _keep_log_record(record)
+    if record["extra"].get("compaction_outcome"):
         return True
     return bool(record["level"].no >= logger.level("WARNING").no)
 
@@ -53,6 +65,7 @@ def install_default_log_sink(verbose: bool = False) -> int:
         return logger.add(
             sys.stderr,
             level="DEBUG",
+            filter=_keep_log_record,
             format=(
                 "<green>{time:YYYY-MM-DD HH:mm:ss}</green> | "
                 "<level>{level: <8}</level> | "
