@@ -32,7 +32,7 @@ def test_simulate_respects_nested_gitignore(tmp_path: Path) -> None:
     # Force gitignore-only mode via local config
     (repo / ".chunkhound.json").write_text('{"indexing": {"exclude": ".gitignore"}}\n')
 
-    proc = _run(["chunkhound", "index", "--simulate", "--nonrepo-gitignore", str(repo)])
+    proc = _run(["chunkhound", "index", "--simulate", str(repo)])
     assert proc.returncode == 0, proc.stderr
     out = set(proc.stdout.strip().splitlines())
 

@@ -57,11 +57,7 @@ def test_simulate_lists_the_files_a_real_index_stores(
         for name in ("own.py", "data.py", "a.py"):
             (repo / name).write_text("value = 1\n")
 
-    options = []
-    if setting:
-        # Without this flag the CLI always sets the value to False.
-        options.append("--nonrepo-gitignore")
-    else:
+    if not setting:
         (workspace / ".chunkhound.json").write_text(
             json.dumps({"indexing": {"workspace_gitignore_nonrepo": False}})
         )
@@ -74,7 +70,6 @@ def test_simulate_lists_the_files_a_real_index_stores(
         str(workspace),
         "--db",
         str(tmp_path / "db"),
-        *options,
     ]
     simulated = subprocess.run(
         [*command, "--simulate", "--json"],
