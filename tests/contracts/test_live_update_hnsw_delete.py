@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 from loguru import logger
 
+from chunkhound.providers.database import serial_executor
 from chunkhound.providers.database.duckdb.schema_constants import HNSW_REBUILD_TABLE
 from chunkhound.providers.database.duckdb_provider import DuckDBProvider
 from chunkhound.services.indexing_coordinator import IndexingCoordinator
@@ -222,6 +223,8 @@ def main() -> None:
     logger.remove()
     logger.add(sys.stderr, level="WARNING")
     if args.deletion:
+        # Random compaction removes deleted rows, which makes an early rebuild safe.
+        serial_executor.COMPACT_SAMPLE_INTERVAL = 0
         asyncio.run(_exercise_sparse_rebuild(args.root, args.deletion, args.survivors))
     else:
         asyncio.run(_exercise_live_saves(args.root))
