@@ -9,6 +9,7 @@ import atexit
 import contextlib
 import contextvars
 import functools
+import json
 import multiprocessing
 import os
 import threading
@@ -451,8 +452,19 @@ def _parse_admitted_file(
         Language(language_value), detect_embedded_sql=detect_embedded_sql
     )
     file_id = FileId(0)  # Rust assigns the real ID
-    chunks = parser.parse_file(Path(file_path), file_id)
-    return [c.to_dict() for c in chunks]
+    chunks = []
+    for chunk in parser.parse_file(Path(file_path), file_id):
+        data = chunk.to_dict()
+        metadata = chunk.metadata or {}
+        context = {
+            key: metadata[key]
+            for key in ("constants", "rule_target")
+            if key in metadata
+        }
+        if context:
+            data["embed_context"] = json.dumps(context)
+        chunks.append(data)
+    return chunks
 
 
 def parse_file_callback(
