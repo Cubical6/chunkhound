@@ -282,6 +282,14 @@ def _has_http_401(exc: BaseException) -> bool:
     )
 
 
+def _has_http_403(exc: BaseException) -> bool:
+    """Detect a refusal even when a provider wraps it."""
+    return any(
+        getattr(chained, "status_code", getattr(chained, "code", None)) == 403
+        for chained in _iter_exception_chain(exc)
+    )
+
+
 def _raise_if_api_key_rejected(exc: Exception) -> None:
     """Give actionable guidance for a rejected key without wrapping it twice."""
     if not isinstance(exc, ApiKeyRejectedError) and _has_http_401(exc):
@@ -294,6 +302,8 @@ def _raise_if_api_key_rejected(exc: Exception) -> None:
 def _is_retryable_poi_error(exc: BaseException) -> bool:
     if _has_http_401(exc):
         return False
+    if _has_http_403(exc):
+        return True
 
     for chained in _iter_exception_chain(exc):
         if isinstance(chained, (TimeoutError, OSError)):
@@ -711,10 +721,13 @@ async def run_code_mapper_pipeline(
             if not _is_retryable_poi_error(exc):
                 raise
 
+            message = f"refused (HTTP 403): {exc}" if _has_http_403(exc) else str(exc)
             if log_error:
-                log_error(f"Code Mapper deep research failed for point {idx}: {exc}")
+                log_error(
+                    f"Code Mapper deep research failed for point {idx}: {message}"
+                )
             logger.exception(f"Code Mapper deep research failed for point {idx}.")
-            return heading, None, f"{type(exc).__name__}: {exc}", True
+            return heading, None, f"{type(exc).__name__}: {message}", True
 
     async def _process_item(idx: int, poi: CodeMapperPOI, heading: str) -> None:
         await _emit_poi_start(idx, heading)

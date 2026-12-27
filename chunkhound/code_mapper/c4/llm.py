@@ -10,6 +10,7 @@ from typing import Literal, TypeVar
 from pydantic import BaseModel, ValidationError
 
 from chunkhound.code_mapper.service import (
+    _has_http_403,
     _is_retryable_poi_error,
     _raise_if_api_key_rejected,
 )
@@ -61,6 +62,13 @@ def rejection_rule(exc: BaseException) -> str:
     return public_rule(str(exc).partition(": ")[2])
 
 
+def transient_outcome(exc: BaseException | None) -> str:
+    """Describe a transient failure without exposing provider details."""
+    if exc is not None and _has_http_403(exc):
+        return "refused (HTTP 403)"
+    return "transient error"
+
+
 @dataclass
 class StepReport:
     """Runtime-only operation report, shared by its initial and delayed attempts."""
@@ -77,8 +85,8 @@ class StepReport:
         except AnswerRejectedError as exc:
             self.outcomes[index] = f"rejected ({rejection_rule(exc)})"
             raise
-        except TransientStepError:
-            self.outcomes[index] = "transient error"
+        except TransientStepError as exc:
+            self.outcomes[index] = transient_outcome(exc)
             raise
         except ProviderInputRefusedError:
             self.outcomes[index] = "input refused"
