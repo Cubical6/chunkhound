@@ -152,6 +152,10 @@ Fields that are useful during diagnosis:
   process
 - `server_version`: the ChunkHound daemon build version serving this
   `daemon_status` response
+- `scan_progress.compaction`: `last` and `last_failure` report the most recent
+  compaction outcome and failure, respectively, with UTC timestamps, the
+  runner, reasons for failures and skips, and file sizes when known. Each is
+  `null` until its first event; a later success or skip keeps `last_failure`.
 - `startup.phases.*`: per-phase wall-clock timestamps plus monotonic
   `duration_seconds` for `initialize`, `db_connect`, `realtime_start`,
   `startup_barrier`, `daemon_publish`, and backend-specific setup such as
