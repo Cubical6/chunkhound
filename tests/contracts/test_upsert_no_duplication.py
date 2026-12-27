@@ -25,7 +25,10 @@ from pathlib import Path
 import duckdb
 import pytest
 
-from tests.contracts.pipeline_harness import chunk_ids_for_path, index_with_rust
+from tests.contracts.pipeline_harness import (
+    assert_chunk_multiset_identical,
+    index_with_rust,
+)
 
 FIXTURE_DIR = Path(__file__).resolve().parent.parent / "fixtures" / "pipeline"
 
@@ -59,6 +62,17 @@ def _table_state(db_dir: Path) -> dict:
         }
     finally:
         conn.close()
+
+
+def _chunk_code_by_id(db_dir: Path, rel_path: str) -> dict[int, str]:
+    """Record the code associated with each persisted identity for a file."""
+    with duckdb.connect(str(db_dir / "chunks.db")) as conn:
+        rows = conn.execute(
+            "SELECT c.id, c.code FROM chunks c JOIN files f ON f.id = c.file_id "
+            "WHERE f.path = ?",
+            [rel_path],
+        ).fetchall()
+    return dict(rows)
 
 
 class TestUpsertNoDuplication:
@@ -98,10 +112,7 @@ class TestUpsertNoDuplication:
     def test_modified_file_replaces_chunks_not_appends(
         self, fixture_dir: Path, tmp_path: Path
     ):
-        """Editing one file and reindexing must replace its chunk rows in
-        place (same file id, old chunk ids gone) — not append new chunks
-        alongside the stale ones.
-        """
+        """Replace stale chunks without duplicating rows or changing the file id."""
         work_dir = tmp_path / "fixtures"
         shutil.copytree(fixture_dir, work_dir)
         db_dir = tmp_path / "db"
@@ -109,18 +120,19 @@ class TestUpsertNoDuplication:
 
         index_with_rust(work_dir, db_dir, skip_embeddings=False)
         before = _table_state(db_dir)
-        old_chunk_ids = set(chunk_ids_for_path(db_dir, "main.py"))
-        assert old_chunk_ids, "expected main.py to have chunks before modification"
+        old_chunks = _chunk_code_by_id(db_dir, "main.py")
+        assert old_chunks, "expected main.py to have chunks before modification"
 
         main_py = work_dir / "main.py"
         main_py.write_text(
-            main_py.read_text()
+            main_py.read_text().replace("return a + b", "return (a + b) * 2")
             + "\n\ndef upsert_test_func():\n    return 'added for upsert test'\n"
         )
 
-        index_with_rust(work_dir, db_dir, skip_embeddings=False, incremental=True)
+        incremental = index_with_rust(work_dir, db_dir, incremental=True)
         after = _table_state(db_dir)
-        new_chunk_ids = set(chunk_ids_for_path(db_dir, "main.py"))
+        new_chunks = _chunk_code_by_id(db_dir, "main.py")
+        fresh = index_with_rust(work_dir, tmp_path / "fresh", skip_embeddings=True)
 
         assert after["files_count"] == before["files_count"], (
             "files table grew — the modified file was inserted as a new "
@@ -130,8 +142,14 @@ class TestUpsertNoDuplication:
             "main.py's file id changed — it was deleted and reinserted "
             "instead of updated in place"
         )
-        assert new_chunk_ids, "expected main.py to still have chunks after modification"
-        assert not (old_chunk_ids & new_chunk_ids), (
-            "old chunk rows for main.py are still present after re-indexing "
-            "— chunks were appended instead of replaced"
+        assert new_chunks, "expected main.py to still have chunks after modification"
+        assert all(
+            old_chunks[chunk_id] == new_chunks[chunk_id]
+            for chunk_id in old_chunks.keys() & new_chunks.keys()
+        ), "an old chunk id was reused for changed code"
+        assert_chunk_multiset_identical(
+            incremental.chunk_tuples,
+            fresh.chunk_tuples,
+            label_a="incremental",
+            label_b="fresh",
         )
