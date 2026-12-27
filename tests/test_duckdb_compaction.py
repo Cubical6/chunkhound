@@ -331,6 +331,8 @@ def populated_db(
         ]
         db._execute_in_db_thread_sync("insert_embeddings_batch", emb_data, None)
 
+    # Batch inserts leave the vector index pending; a scan ends with this rebuild.
+    db.ensure_all_hnsw_indexes()
     return db
 
 
@@ -1382,8 +1384,7 @@ class TestHNSWCatalogAwareContracts:
         try:
             _seed_embedding_dims_3(db)
             initial_indexes = _fetch_index_names(db.db_path)
-            if "idx_hnsw_3" not in initial_indexes:
-                pytest.skip("DuckDB HNSW indexes are unavailable in this environment")
+            assert "idx_hnsw_3" in initial_indexes
 
             db.execute_query("DROP INDEX idx_hnsw_3")
             _seed_hnsw_rebuild_journal(db, ("alt_live_idx", "embeddings_3", "ip"))
@@ -1426,8 +1427,7 @@ class TestHNSWCatalogAwareContracts:
         try:
             _seed_embedding_dims_3(db)
             initial_indexes = _fetch_index_names(db.db_path)
-            if "idx_hnsw_3" not in initial_indexes:
-                pytest.skip("DuckDB HNSW indexes are unavailable in this environment")
+            assert "idx_hnsw_3" in initial_indexes
 
             db.execute_query("DROP INDEX IF EXISTS idx_hnsw_3", [])
             db.execute_query(
@@ -1451,8 +1451,7 @@ class TestHNSWCatalogAwareContracts:
         try:
             _seed_embedding_dims_3(db)
             initial_indexes = _fetch_index_names(db.db_path)
-            if "idx_hnsw_3" not in initial_indexes:
-                pytest.skip("DuckDB HNSW indexes are unavailable in this environment")
+            assert "idx_hnsw_3" in initial_indexes
 
             db.execute_query("DROP INDEX IF EXISTS idx_hnsw_3", [])
             db.execute_query(
@@ -1479,8 +1478,7 @@ class TestHNSWCatalogAwareContracts:
         try:
             _seed_embedding_dims_3(db)
             initial_indexes = _fetch_index_names(db.db_path)
-            if "idx_hnsw_3" not in initial_indexes:
-                pytest.skip("DuckDB HNSW indexes are unavailable in this environment")
+            assert "idx_hnsw_3" in initial_indexes
 
             def _fail_hnsw_detection(index_name: str, create_sql: str | None) -> bool:
                 raise RuntimeError("simulated HNSW catalog scan failure")
@@ -3523,8 +3521,7 @@ def test_non_cosine_hnsw_metric_survives_index_rebuild(
         )
 
         initial_indexes = _fetch_index_names(db.db_path)
-        if "idx_hnsw_3" not in initial_indexes:
-            pytest.skip("DuckDB HNSW indexes are unavailable in this environment")
+        assert "idx_hnsw_3" in initial_indexes
 
         db.execute_query("DROP INDEX IF EXISTS idx_hnsw_3", [])
         db.execute_query(
@@ -3556,8 +3553,7 @@ def test_compaction_only_rebuilds_previously_live_hnsw(
     populated_db: DuckDBProvider,
 ) -> None:
     db = populated_db
-    if "idx_hnsw_16" not in _fetch_index_names(db.db_path):
-        pytest.skip("DuckDB HNSW indexes are unavailable in this environment")
+    assert "idx_hnsw_16" in _fetch_index_names(db.db_path)
     _seed_embedding_dims_3_without_indexes(db)
 
     db.compact_database()
@@ -3571,8 +3567,7 @@ def test_compaction_rollback_preserves_hnsw_name_and_metric(
     populated_db: DuckDBProvider, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     db = populated_db
-    if "idx_hnsw_16" not in _fetch_index_names(db.db_path):
-        pytest.skip("DuckDB HNSW indexes are unavailable in this environment")
+    assert "idx_hnsw_16" in _fetch_index_names(db.db_path)
 
     index_name = "custom_ip_idx"
     db.execute_query("DROP INDEX idx_hnsw_16")
@@ -3615,8 +3610,7 @@ def test_pending_metric_wins_over_live_replacement(
     try:
         _, deleted_chunk = _seed_embedding_dims_3(db)
         _, survivor = _seed_embedding_dims_3(db, "survivor.py")
-        if "idx_hnsw_3" not in _fetch_index_names(path):
-            pytest.skip("DuckDB HNSW indexes are unavailable in this environment")
+        assert "idx_hnsw_3" in _fetch_index_names(path)
         db.execute_query("DROP INDEX idx_hnsw_3")
         _seed_hnsw_rebuild_journal(db, ("IDX_HNSW_3", "EMBEDDINGS_3", " IP "))
         # A same-named index can be live while the journal still exists.
@@ -3679,8 +3673,7 @@ def test_blocked_journal_leaves_live_index_in_place_during_writes(
     db = file_backed_db
     _, deleted_chunk = _seed_embedding_dims_3(db)
     _, surviving_chunk = _seed_embedding_dims_3(db, "survivor.py")
-    if "idx_hnsw_3" not in _fetch_index_names(db.db_path):
-        pytest.skip("DuckDB HNSW indexes are unavailable in this environment")
+    assert "idx_hnsw_3" in _fetch_index_names(db.db_path)
     db.execute_query("DROP INDEX idx_hnsw_3")
     table, metric = "embeddings_3", "unsupported"
     vector = [0.1, 0.2, 0.3]
@@ -3747,8 +3740,7 @@ def test_blocked_journal_leaves_live_index_in_place_during_writes(
 def test_replay_discards_duplicate_index_names(file_backed_db: DuckDBProvider) -> None:
     db = file_backed_db
     _, chunk_id = _seed_embedding_dims_3(db)
-    if "idx_hnsw_3" not in _fetch_index_names(db.db_path):
-        pytest.skip("DuckDB HNSW indexes are unavailable in this environment")
+    assert "idx_hnsw_3" in _fetch_index_names(db.db_path)
     db.execute_query("DROP INDEX idx_hnsw_3")
     db.execute_query(_create_embedding_table_sql(4))
     db.execute_query(
@@ -3785,8 +3777,7 @@ def test_open_leaves_stale_journal_rows_for_scan_replay(
 ) -> None:
     db = populated_db
     _seed_embedding_dims_3(db)
-    if "idx_hnsw_3" not in _fetch_index_names(db.db_path):
-        pytest.skip("DuckDB HNSW indexes are unavailable in this environment")
+    assert "idx_hnsw_3" in _fetch_index_names(db.db_path)
     db.execute_query("DROP INDEX idx_hnsw_3")
     db.execute_query("DROP TABLE embeddings_16")
     if repair_schema:
@@ -3872,8 +3863,7 @@ def test_hnsw_metric_discovery_uses_current_catalog(
 ) -> None:
     db = file_backed_db
     _seed_embedding_dims_3(db)
-    if "idx_hnsw_3" not in _fetch_index_names(db.db_path):
-        pytest.skip("DuckDB HNSW indexes are unavailable in this environment")
+    assert "idx_hnsw_3" in _fetch_index_names(db.db_path)
     catalog = db.execute_query("SELECT current_database() AS name")[0]["name"]
     db.execute_query("ATTACH ':memory:' AS hnsw_other")
     try:
@@ -3933,8 +3923,7 @@ def test_ensure_hnsw_chooses_free_suffix(
 ) -> None:
     db = file_backed_db
     _, chunk_id = _seed_embedding_dims_3(db)
-    if "idx_hnsw_3" not in _fetch_index_names(db.db_path):
-        pytest.skip("DuckDB HNSW indexes are unavailable in this environment")
+    assert "idx_hnsw_3" in _fetch_index_names(db.db_path)
     db.execute_query("DROP INDEX idx_hnsw_3")
     db.execute_query(
         "CREATE INDEX IDX_HNSW_4 ON embeddings_3 USING HNSW (embedding) "
@@ -4004,8 +3993,7 @@ def test_file_delete_rollback_restores_rows_without_metric_pragma(
     _, chunk_id = _seed_embedding_dims_3(db)
     _, survivor = _seed_embedding_dims_3(db, "survivor.py")
     _seed_additional_vectors(db, survivor, 31)
-    if "idx_hnsw_3" not in _fetch_index_names(db.db_path):
-        pytest.skip("DuckDB HNSW indexes are unavailable in this environment")
+    assert "idx_hnsw_3" in _fetch_index_names(db.db_path)
     db.execute_query("DROP INDEX idx_hnsw_3")
     db.execute_query(
         "CREATE INDEX idx_hnsw_3 ON embeddings_3 USING HNSW (embedding) "
@@ -4049,8 +4037,7 @@ def test_interrupted_delete_rebuild_recovers_exact_index_on_scan_replay(
         _, chunk_id = _seed_embedding_dims_3(db)
         _, survivor = _seed_embedding_dims_3(db, "survivor.py")
         _seed_additional_vectors(db, survivor, 31)
-        if "idx_hnsw_3" not in _fetch_index_names(db_path):
-            pytest.skip("DuckDB HNSW indexes are unavailable in this environment")
+        assert "idx_hnsw_3" in _fetch_index_names(db_path)
         db.execute_query("DROP INDEX idx_hnsw_3")
         db.execute_query(
             "CREATE INDEX custom_ip ON embeddings_3 USING HNSW (embedding) "
@@ -4090,8 +4077,7 @@ def test_large_repository_embedding_batch_keeps_index_when_metric_pragma_fails(
 ) -> None:
     db = file_backed_db
     _, chunk_id = _seed_embedding_dims_3(db)
-    if "idx_hnsw_3" not in _fetch_index_names(db.db_path):
-        pytest.skip("DuckDB HNSW indexes are unavailable in this environment")
+    assert "idx_hnsw_3" in _fetch_index_names(db.db_path)
     db.execute_query("DROP INDEX idx_hnsw_3")
     db.execute_query(
         "CREATE INDEX custom_ip ON embeddings_3 USING HNSW (embedding) "
@@ -4139,8 +4125,7 @@ def test_unreadable_non_cosine_metric_never_silently_changes_on_rebuild(
         extra_vectors = 31 if can_rebuild and operation != "compact" else 0
         if extra_vectors:
             _seed_additional_vectors(db, survivor, extra_vectors)
-        if "idx_hnsw_3" not in _fetch_index_names(db.db_path):
-            pytest.skip("DuckDB HNSW indexes are unavailable in this environment")
+        assert "idx_hnsw_3" in _fetch_index_names(db.db_path)
         db.execute_query("DROP INDEX idx_hnsw_3", [])
         index_name = (
             f"hnsw_test_model_with_underscores_3_{metric}"
@@ -4194,8 +4179,7 @@ def test_non_cosine_hnsw_metric_survives_compaction(
     try:
         _seed_embedding_dims_3(db)
         initial_indexes = _fetch_index_names(db.db_path)
-        if "idx_hnsw_3" not in initial_indexes:
-            pytest.skip("DuckDB HNSW indexes are unavailable in this environment")
+        assert "idx_hnsw_3" in initial_indexes
 
         db.execute_query("DROP INDEX IF EXISTS idx_hnsw_3", [])
         db.execute_query(
@@ -4235,8 +4219,7 @@ def test_non_cosine_hnsw_metric_survives_compaction_restore(
     try:
         _seed_embedding_dims_3(db)
         initial_indexes = _fetch_index_names(db.db_path)
-        if "idx_hnsw_3" not in initial_indexes:
-            pytest.skip("DuckDB HNSW indexes are unavailable in this environment")
+        assert "idx_hnsw_3" in initial_indexes
 
         db.execute_query("DROP INDEX IF EXISTS idx_hnsw_3", [])
         db.execute_query(
