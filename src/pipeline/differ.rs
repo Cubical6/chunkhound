@@ -101,12 +101,10 @@ fn path_in_cleanup_scope(path: &str, cleanup_scope: Option<&str>) -> bool {
 /// `mtime_epsilon` controls how close two timestamps must be to be considered equal.
 /// `precomputed_stats`, if provided, is a map of absolute path → (size_bytes, mtime)
 /// produced by a prior stat pass (e.g. the TZ-offset pass in `compute_diff_blocking`).
-/// When present, `compute_diff` reuses those values instead of calling `stat` again.
+/// When present, `compute_diff_cancellable` reuses those values instead of
+/// calling `stat` again.
 /// `on_tick`, if provided, is called periodically with `(files_scanned, total)`.
-// Mirrors the diff phase's inputs one-for-one; `cleanup_scope` is the run's
-// orphan-removal prefix, threaded separately so the rest of the signature is
-// unchanged. Bundling these into a struct would churn every caller and test.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // Mirrors the diff phase's inputs one-for-one.
 pub(crate) fn compute_diff_cancellable(
     db_file_entries: &[DbFileEntry],
     files_on_disk: &[PathBuf],
@@ -380,28 +378,6 @@ pub(crate) fn compute_diff_cancellable(
 }
 
 #[cfg(test)]
-pub(crate) fn compute_diff(
-    db_file_entries: &[DbFileEntry],
-    files_on_disk: &[PathBuf],
-    rel_keys: &HashMap<PathBuf, String>,
-    mtime_epsilon: f64,
-    precomputed_stats: Option<&HashMap<PathBuf, (u64, f64)>>,
-    on_tick: Option<&mut dyn FnMut(usize, usize)>,
-) -> DiffResult {
-    compute_diff_cancellable(
-        db_file_entries,
-        files_on_disk,
-        rel_keys,
-        mtime_epsilon,
-        precomputed_stats,
-        on_tick,
-        &crate::cancellation::StopToken::default(),
-        None,
-    )
-    .expect("fresh token cannot cancel")
-}
-
-#[cfg(test)]
 fn compute_diff_in_scope(
     db_file_entries: &[DbFileEntry],
     files_on_disk: &[PathBuf],
@@ -425,7 +401,7 @@ fn compute_diff_in_scope(
 /// Read the mtime of a file as a Unix timestamp (seconds).
 ///
 /// Only used by tests today (production code gets mtime from `precomputed_stats`
-/// or the `std::fs::metadata()` fallback inlined in `compute_diff`).
+/// or the `std::fs::metadata()` fallback inlined in `compute_diff_cancellable`).
 #[cfg(test)]
 fn file_mtime(path: &Path) -> Option<f64> {
     std::fs::metadata(path)
@@ -463,6 +439,7 @@ impl DiffResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cancellation::StopToken;
     use std::io::Write;
 
     #[test]
@@ -502,7 +479,17 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        let diff = compute_diff(&[], &files, &rel_keys, 0.01, None, None);
+        let diff = compute_diff_cancellable(
+            &[],
+            &files,
+            &rel_keys,
+            0.01,
+            None,
+            None,
+            &StopToken::default(),
+            None,
+        )
+        .unwrap();
 
         assert_eq!(diff.changed_count(), 2);
         assert_eq!(diff.removed_count(), 0);
@@ -523,7 +510,17 @@ mod tests {
         }];
 
         let rel_keys = rel_key_for(&f1, "a.py");
-        let diff = compute_diff(&db, std::slice::from_ref(&f1), &rel_keys, 0.01, None, None);
+        let diff = compute_diff_cancellable(
+            &db,
+            std::slice::from_ref(&f1),
+            &rel_keys,
+            0.01,
+            None,
+            None,
+            &StopToken::default(),
+            None,
+        )
+        .unwrap();
         assert!(diff.changed.is_empty(), "unchanged file should be skipped");
     }
 
@@ -547,7 +544,17 @@ mod tests {
         }];
 
         let rel_keys = rel_key_for(&f1, "a.py");
-        let diff = compute_diff(&db, std::slice::from_ref(&f1), &rel_keys, 0.01, None, None);
+        let diff = compute_diff_cancellable(
+            &db,
+            std::slice::from_ref(&f1),
+            &rel_keys,
+            0.01,
+            None,
+            None,
+            &StopToken::default(),
+            None,
+        )
+        .unwrap();
         assert_eq!(
             diff.changed_count(),
             1,
@@ -570,7 +577,17 @@ mod tests {
         }];
 
         let rel_keys = rel_key_for(&f1, "a.py");
-        let diff = compute_diff(&db, std::slice::from_ref(&f1), &rel_keys, 0.01, None, None);
+        let diff = compute_diff_cancellable(
+            &db,
+            std::slice::from_ref(&f1),
+            &rel_keys,
+            0.01,
+            None,
+            None,
+            &StopToken::default(),
+            None,
+        )
+        .unwrap();
         assert_eq!(
             diff.changed_count(),
             1,
@@ -599,7 +616,17 @@ mod tests {
 
         // Empty DB — file has never been indexed.
         let rel_keys = rel_key_for(&f1, "new.py");
-        let diff = compute_diff(&[], std::slice::from_ref(&f1), &rel_keys, 0.01, None, None);
+        let diff = compute_diff_cancellable(
+            &[],
+            std::slice::from_ref(&f1),
+            &rel_keys,
+            0.01,
+            None,
+            None,
+            &StopToken::default(),
+            None,
+        )
+        .unwrap();
         assert_eq!(diff.changed_count(), 1);
         let (size, mtime) = diff
             .disk_stats
@@ -630,7 +657,17 @@ mod tests {
         }];
 
         let rel_keys = rel_key_for(&f1, "a.py");
-        let diff = compute_diff(&db, std::slice::from_ref(&f1), &rel_keys, 0.01, None, None);
+        let diff = compute_diff_cancellable(
+            &db,
+            std::slice::from_ref(&f1),
+            &rel_keys,
+            0.01,
+            None,
+            None,
+            &StopToken::default(),
+            None,
+        )
+        .unwrap();
         assert!(diff.changed.is_empty(), "unchanged file should be skipped");
         assert_eq!(
             diff.new_hashes.get(&f1),
@@ -667,7 +704,17 @@ mod tests {
         }];
 
         let rel_keys = rel_key_for(&f1, "a.py");
-        let diff = compute_diff(&db, std::slice::from_ref(&f1), &rel_keys, 0.01, None, None);
+        let diff = compute_diff_cancellable(
+            &db,
+            std::slice::from_ref(&f1),
+            &rel_keys,
+            0.01,
+            None,
+            None,
+            &StopToken::default(),
+            None,
+        )
+        .unwrap();
         assert_eq!(diff.skipped_by_hash, 1);
         assert!(diff.changed.is_empty());
         assert_eq!(diff.new_hashes.get(&f1), Some(&hash));
@@ -694,14 +741,17 @@ mod tests {
         let mut pre = HashMap::new();
         pre.insert(f1.clone(), (99_999u64, 42.0f64));
         let rel_keys = rel_key_for(&f1, "a.py");
-        let diff = compute_diff(
+        let diff = compute_diff_cancellable(
             &db,
             std::slice::from_ref(&f1),
             &rel_keys,
             0.01,
             Some(&pre),
             None,
-        );
+            &StopToken::default(),
+            None,
+        )
+        .unwrap();
         assert_eq!(diff.changed_count(), 1);
         let (size, mtime) = diff
             .disk_stats
@@ -805,7 +855,17 @@ mod tests {
         ];
 
         let rel_keys = rel_key_for(&f1, "a.py");
-        let diff = compute_diff(&db, std::slice::from_ref(&f1), &rel_keys, 0.01, None, None);
+        let diff = compute_diff_cancellable(
+            &db,
+            std::slice::from_ref(&f1),
+            &rel_keys,
+            0.01,
+            None,
+            None,
+            &StopToken::default(),
+            None,
+        )
+        .unwrap();
         assert_eq!(diff.changed_count(), 0); // a.py unchanged
         assert_eq!(diff.removed_count(), 1);
         assert!(diff.removed.contains(&"gone.py".to_string()));
@@ -820,8 +880,8 @@ mod tests {
         // textually under a single "project root" — exactly what happens for
         // a symlink whose target resolves outside project_root (Python's
         // get_relative_path_safe() still gives it a valid *logical* relative
-        // key in that case). Prove `compute_diff` now trusts the caller's
-        // `rel_keys` map verbatim, independent of the absolute path's own
+        // key in that case). Prove `compute_diff_cancellable` now trusts the
+        // caller's `rel_keys` map verbatim, independent of the absolute path's own
         // structure: an absolute path with no plausible "project root" at
         // all still matches its DB row correctly via the supplied key.
         let tmp = tempfile::tempdir().unwrap();
@@ -847,7 +907,17 @@ mod tests {
             content_hash: None,
         }];
 
-        let diff = compute_diff(&db, std::slice::from_ref(&f1), &rel_keys, 0.01, None, None);
+        let diff = compute_diff_cancellable(
+            &db,
+            std::slice::from_ref(&f1),
+            &rel_keys,
+            0.01,
+            None,
+            None,
+            &StopToken::default(),
+            None,
+        )
+        .unwrap();
         assert!(
             diff.changed.is_empty(),
             "file must match its DB row via the supplied key, not be reprocessed"
@@ -898,7 +968,17 @@ mod tests {
         }];
 
         let rel_keys = rel_key_for(&f1, "a.py");
-        let diff = compute_diff(&db, std::slice::from_ref(&f1), &rel_keys, 0.01, None, None);
+        let diff = compute_diff_cancellable(
+            &db,
+            std::slice::from_ref(&f1),
+            &rel_keys,
+            0.01,
+            None,
+            None,
+            &StopToken::default(),
+            None,
+        )
+        .unwrap();
         assert_eq!(
             diff.changed_count(),
             0,
@@ -921,7 +1001,17 @@ mod tests {
         }];
 
         let rel_keys = rel_key_for(&f1, "a.py");
-        let diff = compute_diff(&db, std::slice::from_ref(&f1), &rel_keys, 0.01, None, None);
+        let diff = compute_diff_cancellable(
+            &db,
+            std::slice::from_ref(&f1),
+            &rel_keys,
+            0.01,
+            None,
+            None,
+            &StopToken::default(),
+            None,
+        )
+        .unwrap();
         assert_eq!(
             diff.changed_count(),
             1,
@@ -938,7 +1028,17 @@ mod tests {
 
         // Empty DB — the file has never been indexed.
         let rel_keys = rel_key_for(&f1, "new.py");
-        let diff = compute_diff(&[], std::slice::from_ref(&f1), &rel_keys, 0.01, None, None);
+        let diff = compute_diff_cancellable(
+            &[],
+            std::slice::from_ref(&f1),
+            &rel_keys,
+            0.01,
+            None,
+            None,
+            &StopToken::default(),
+            None,
+        )
+        .unwrap();
 
         assert_eq!(diff.changed_count(), 1);
         assert!(
@@ -961,7 +1061,17 @@ mod tests {
         }];
 
         let rel_keys = rel_key_for(&f1, "a.py");
-        let diff = compute_diff(&db, std::slice::from_ref(&f1), &rel_keys, 0.01, None, None);
+        let diff = compute_diff_cancellable(
+            &db,
+            std::slice::from_ref(&f1),
+            &rel_keys,
+            0.01,
+            None,
+            None,
+            &StopToken::default(),
+            None,
+        )
+        .unwrap();
         assert_eq!(
             diff.changed_count(),
             1,
@@ -985,7 +1095,17 @@ mod tests {
             content_hash: None,
         }];
 
-        let diff = compute_diff(&db, &[], &HashMap::new(), 0.01, None, None);
+        let diff = compute_diff_cancellable(
+            &db,
+            &[],
+            &HashMap::new(),
+            0.01,
+            None,
+            None,
+            &StopToken::default(),
+            None,
+        )
+        .unwrap();
         assert_eq!(diff.changed_count(), 0);
         assert_eq!(diff.removed_count(), 1);
         assert!(diff.removed.contains(&"gone.py".to_string()));

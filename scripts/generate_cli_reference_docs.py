@@ -63,6 +63,7 @@ DOCUMENTED_COMMANDS = (
     "map",
     "autodoc",
     "calibrate",
+    "auth",
 )
 
 # Placeholder values used to build a minimal valid invocation for a command, so

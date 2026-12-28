@@ -95,6 +95,44 @@ async def test_unparsable_file_does_not_abort(fixture_repo: Path) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        pytest.param(
+            '// export * from "./dep.js";\nexport * from "./dep.js";\n',
+            [(2, "dep.js")],
+            id="commented-re-export",
+        ),
+        pytest.param(
+            '// import a from "./dep.js";\nimport a from "./dep.js";\n',
+            [(2, "dep.js")],
+            id="commented-import",
+        ),
+        pytest.param(
+            '// const a = require("./dep.js");\nconst a = require("./dep.js");\n',
+            [(2, "dep.js")],
+            id="commented-require",
+        ),
+        pytest.param(
+            'import b from "./b.js";\nexport * from "./dep.js";\n',
+            [(1, "b.js"), (2, "dep.js")],
+            id="import-and-re-export",
+        ),
+    ],
+)
+async def test_js_import_references_cite_statement_lines(
+    tmp_path: Path, content: str, expected: list[tuple[int, str]]
+) -> None:
+    (tmp_path / "barrel.js").write_text(content, encoding="utf-8")
+    (tmp_path / "dep.js").touch()
+    (tmp_path / "b.js").touch()
+
+    scan = await scan_references(project_root=tmp_path, files=["barrel.js"])
+
+    assert [(r.line, r.to) for r in scan.references if r.kind == "import"] == expected
+
+
+@pytest.mark.asyncio
 async def test_repeated_imports_are_not_truncated(fixture_repo: Path) -> None:
     (fixture_repo / "many.py").write_text(
         "from shop.storage import Storage\n" * 1101, encoding="utf-8"

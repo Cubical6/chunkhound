@@ -60,10 +60,24 @@ class ImportContextService:
             >>> imports
             ['import os', 'from pathlib import Path']
         """
-        # Check cache first
         if file_path in self._import_cache:
             return self._import_cache[file_path]
 
+        imports = self.get_file_imports_with_lines(file_path, content)
+        if imports is None:
+            return []
+        texts = [text for _, text in imports]
+        self._import_cache[file_path] = texts
+        return texts
+
+    def get_file_imports_with_lines(
+        self, file_path: str, content: str
+    ) -> list[tuple[int, str]] | None:
+        """Extract import texts with their one-based parser lines for citations.
+
+        Return no result when extraction is unavailable or fails, so callers
+        can distinguish failures from a file successfully parsed without imports.
+        """
         # Create parser for this file
         parser: Any = self._parser_factory.create_parser_for_file(Path(file_path))
 
@@ -80,7 +94,7 @@ class ImportContextService:
             or not hasattr(parser, "extractor")
         ):
             logger.debug(f"Parser lacks required attributes: {file_path}")
-            return []
+            return None
 
         try:
             # Preprocess content before AST parsing so language-specific
@@ -98,7 +112,7 @@ class ImportContextService:
             tree = parser.engine.parse_to_ast(ast_source)
             if tree is None:
                 logger.debug(f"Failed to parse file: {file_path}")
-                return []
+                return None
 
             # Extract imports using existing concept extraction
             # Uses language-specific tree-sitter queries
@@ -106,39 +120,43 @@ class ImportContextService:
                 tree.root_node, content_bytes, UniversalConcept.IMPORT
             )
 
-            import_lines = [chunk.content for chunk in import_chunks]
-
-            # Cache and return
-            self._import_cache[file_path] = import_lines
+            # A statement with several captures is still one statement.
+            # The same statement on another line is separate: C4 cites each line.
+            import_lines = list(
+                dict.fromkeys(
+                    (chunk.start_line, chunk.content) for chunk in import_chunks
+                )
+            )
             logger.debug(f"Extracted {len(import_lines)} imports from {file_path}")
             return import_lines
 
         except Exception as e:
             logger.warning(f"Failed to extract imports from {file_path}: {e}")
-            return []
+            return None
 
     def _extract_lark_imports(
         self, file_path: str, content: str, parser: Any
-    ) -> list[str]:
+    ) -> list[tuple[int, str]] | None:
         """Extract imports from Lark-based parsers (e.g., TwinCAT).
 
         Args:
-            file_path: File path for caching
+            file_path: File path for logging
             content: File content to parse
             parser: Parser instance with base_mapping.extract_imports()
 
         Returns:
-            List of import statement strings
+            List of (start line, import text) pairs, or None if extraction fails
         """
         try:
             import_chunks = parser.base_mapping.extract_imports(content)
-            import_lines = [chunk.content for chunk in import_chunks]
-            self._import_cache[file_path] = import_lines
+            import_lines = [
+                (chunk.start_line, chunk.content) for chunk in import_chunks
+            ]
             logger.debug(f"Extracted {len(import_lines)} imports from {file_path}")
             return import_lines
         except Exception as e:
             logger.warning(f"Failed to extract imports from {file_path}: {e}")
-            return []
+            return None
 
     def clear_cache(self) -> None:
         """Clear the import cache.
