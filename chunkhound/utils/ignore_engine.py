@@ -160,12 +160,27 @@ def _extend_gitignore_prune_state(
     return _GitignorePruneState(patterns=combined, spec=spec, rules=rules)
 
 
+def _config_negation_prefix(pattern: str) -> Path:
+    """Find the directory scope of a negation, conservatively at wildcards."""
+    body = pattern[1:].rstrip().removesuffix("/")
+    if "/" not in body:
+        return Path()
+    prefix = []
+    for component in body.lstrip("/").split("/"):
+        if any(char in component for char in "*?[{\\"):
+            break
+        prefix.append(component)
+    return Path(*prefix)
+
+
 def _detect_repo_roots(
     root: Path,
     pre_exclude_spec: PathSpec | None = None,
     *,
     prune_ignored_gitfile_roots: bool = False,
     workspace_root_only_gitignore: bool = False,
+    negation_prefixes: tuple[Path, ...] = (),
+    heavy_dirs: frozenset[str] = frozenset(),
 ) -> list[Path]:
     """Detect Git repository roots under root by looking for .git dir or file.
 
@@ -218,7 +233,11 @@ def _detect_repo_roots(
         dpath_resolved = dpath.resolve()
         current_gitignore_state = gitignore_state_by_dir.get(dpath_resolved)
 
-        # Prune excluded dirs
+        if heavy_dirs:
+            dirnames[:] = [dn for dn in dirnames if dn not in heavy_dirs]
+
+        # A config negation may reopen descendants even when the pathspec
+        # matches this directory. File admission still checks the native rules.
         if pre_exclude_spec is not None:
             rel_base = "." if dpath == root else dpath.relative_to(root).as_posix()
             to_remove = []
@@ -227,6 +246,14 @@ def _detect_repo_roots(
                 if pre_exclude_spec.match_file(child) or pre_exclude_spec.match_file(
                     child + "/"
                 ):
+                    if negation_prefixes:
+                        relative = Path(child)
+                        if any(
+                            prefix.is_relative_to(relative)
+                            or relative.is_relative_to(prefix)
+                            for prefix in negation_prefixes
+                        ):
+                            continue
                     to_remove.append(dn)
             for dn in to_remove:
                 dirnames.remove(dn)
@@ -440,6 +467,8 @@ def detect_repo_roots(
     *,
     prune_ignored_gitfile_roots: bool = False,
     workspace_root_only_gitignore: bool = False,
+    config_negations: Sequence[str] = (),
+    heavy_dirs: Sequence[str] = (),
 ) -> list[Path]:
     """Public helper to detect repo roots under a workspace root.
 
@@ -447,7 +476,8 @@ def detect_repo_roots(
     descending into heavy trees (e.g., node_modules) while scanning. When
     ``prune_ignored_gitfile_roots`` is enabled, directories ignored by the
     active repo's .gitignore rules or the workspace-root non-repo overlay are
-    also pruned during the scan.
+    also pruned during the scan. A probe for additional roots may leave paths
+    reachable by configured negations open while still pruning heavy directories.
     """
     pre_spec = _compile_gitwildmatch(config_exclude or []) if config_exclude else None
     return _detect_repo_roots(
@@ -455,6 +485,8 @@ def detect_repo_roots(
         pre_spec,
         prune_ignored_gitfile_roots=prune_ignored_gitfile_roots,
         workspace_root_only_gitignore=workspace_root_only_gitignore,
+        negation_prefixes=tuple(map(_config_negation_prefix, config_negations)),
+        heavy_dirs=frozenset(heavy_dirs),
     )
 
 

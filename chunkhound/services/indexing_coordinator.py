@@ -20,9 +20,10 @@ from collections.abc import Callable
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from contextlib import ExitStack, suppress
+from contextvars import ContextVar
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol, cast
+from typing import TYPE_CHECKING, Any, Protocol, TypedDict, cast
 
 if TYPE_CHECKING:
     from chunkhound.services.directory_indexing_service import IndexingStats
@@ -60,6 +61,7 @@ from chunkhound.providers.database.serial_executor import (
 
 # File pattern utilities for directory discovery
 from chunkhound.utils.file_patterns import (
+    _heavy_dirs_to_skip,
     load_gitignore_patterns,
     passes_extension_filter,
     prepare_extension_filter,
@@ -76,6 +78,7 @@ from .chunk_cache_service import ChunkCacheService
 from .empty_discovery import warn_on_empty_discovery
 from .parsed_file_result import ParsedFileResult
 from .progress_utils import _update_speed_field
+from .realtime_path_filter import RealtimePathFilter
 from .rust_incremental_precheck import RustRunPlan, plan_rust_run
 
 _GITIGNORE_GLOB_CHARACTERS = "*?[]{}\\"
@@ -90,6 +93,24 @@ class _IgnoreMatcher(Protocol):
     def matches(self, path: Path, is_dir: bool = False) -> bool: ...
 
 
+class _RepoRootProbeOptions(TypedDict, total=False):
+    """Optional traversal constraints for probing additional boundaries."""
+
+    config_negations: tuple[str, ...]
+    heavy_dirs: tuple[str, ...]
+
+
+_RepoRootCacheKey = tuple[
+    str, tuple[str, ...], bool, bool, tuple[str, ...], tuple[str, ...]
+]
+_RepoRootsCache = dict[_RepoRootCacheKey, list[Path]]
+
+# An overlapping scan keeps its own cache so its guard sees every root it found.
+_active_repo_roots_cache: ContextVar[_RepoRootsCache | None] = ContextVar(
+    "active_repo_roots_cache", default=None
+)
+
+
 class DiscoveryResult(list[Path]):
     """Discovered files, plus whether the tree could be enumerated completely.
 
@@ -102,9 +123,17 @@ class DiscoveryResult(list[Path]):
 
     incomplete: bool
 
-    def __init__(self, files: list[Path], *, incomplete: bool = False) -> None:
+    def __init__(
+        self,
+        files: list[Path],
+        *,
+        incomplete: bool = False,
+        needs_walk: bool = False,
+    ) -> None:
+        """Carry whether a partial Git result still needs the native fallback."""
         super().__init__(files)
         self.incomplete = incomplete
+        self.needs_walk = needs_walk
 
 
 def _mem_available_bytes() -> int:
@@ -239,8 +268,8 @@ class IndexingCoordinator(BaseService):
         ] = {}
 
         # Per-run cache for repo root detection to avoid repeated directory walks
-        # Key: (root_path, tuple(sorted(cfg_excludes))) -> list[Path]
-        self._repo_roots_cache: dict[tuple[str, tuple[str, ...]], list[Path]] = {}
+        self._repo_roots_cache: _RepoRootsCache = {}
+        self._remembered_repo_roots: dict[_RepoRootCacheKey, set[Path]] = {}
 
         # SECTION: File_Level_Locking
         # CRITICAL: Prevents race conditions during concurrent file processing
@@ -429,6 +458,15 @@ class IndexingCoordinator(BaseService):
         return (
             getattr(idx, "gitignore_backend", "python"),
             bool(getattr(idx, "workspace_gitignore_nonrepo", False)),
+        )
+
+    @staticmethod
+    def _prune_gitignored_repo_roots(sources: list[str], backend: str) -> bool:
+        """Keep repository boundaries below ignored paths in libgit2 mode."""
+        from chunkhound.utils.ignore_engine import native_backend_mode
+
+        return (
+            "gitignore" in (sources or []) and native_backend_mode(backend) != "libgit2"
         )
 
     def _determine_db_batch_size(self, pending_inserts: list[Chunk]) -> int:
@@ -2273,26 +2311,18 @@ class IndexingCoordinator(BaseService):
 
         # Pre-compute repo roots once in the main process to avoid re-scanning
         # the entire tree in each worker when building repo-aware engines.
-        precomputed_roots = []
         try:
-            from chunkhound.utils.ignore_engine import detect_repo_roots  # type: ignore
-        except ImportError:
-            detect_repo_roots = None  # type: ignore[assignment]
-
-        if detect_repo_roots is not None:
-            prune_gitfile_roots = "gitignore" in engine_args["sources"]
-            try:
-                precomputed_roots = detect_repo_roots(
-                    directory,
-                    effective_excludes,
-                    prune_ignored_gitfile_roots=prune_gitfile_roots,
-                    workspace_root_only_gitignore=engine_args["overlay"],
-                )
-            except Exception as e:
-                logger.debug(
-                    "Failed to precompute repo roots for parallel discovery: {}", e
-                )
-                precomputed_roots = []
+            precomputed_roots = self._get_or_detect_repo_roots(
+                directory,
+                effective_excludes,
+                prune_ignored_gitfile_roots="gitignore" in engine_args["sources"],
+                workspace_root_only_gitignore=engine_args["overlay"],
+            )
+        except Exception as e:
+            logger.debug(
+                "Failed to precompute repo roots for parallel discovery: {}", e
+            )
+            precomputed_roots = []
 
         # Determine number of workers for directory discovery
         # Scale based on number of subtrees and available cores
@@ -2452,6 +2482,31 @@ class IndexingCoordinator(BaseService):
                 "Configuration layer must provide file patterns."
             )
 
+        self._repo_roots_cache = {}
+        cache = self._repo_roots_cache
+        # A cancelled worker can still enter another probe after a new scan starts.
+        token = _active_repo_roots_cache.set(cache)
+        try:
+            result = await self._discover_files_for_run(
+                directory,
+                patterns,
+                exclude_patterns,
+                parallel_discovery,
+                discovery_task_id,
+            )
+        finally:
+            _active_repo_roots_cache.reset(token)
+        return await self._finish_repo_root_detection(cache, result)
+
+    async def _discover_files_for_run(
+        self,
+        directory: Path,
+        patterns: list[str],
+        exclude_patterns: list[str] | None,
+        parallel_discovery: bool | None,
+        discovery_task_id: TaskID | None,
+    ) -> DiscoveryResult:
+        """List files with the selected backend and preserve native fallbacks."""
         # Preparation appends the DB rules; keep the caller's list unchanged.
         discovery_excludes = list(exclude_patterns or [])
 
@@ -2467,8 +2522,19 @@ class IndexingCoordinator(BaseService):
         ) = await asyncio.to_thread(
             self._prepare_discovery, directory, patterns, discovery_excludes
         )
-        if git_files is not None:
+        if git_files is not None and not git_files.needs_walk:
             return git_files
+
+        def _filter_walk_result(
+            walked: DiscoveryResult, *, sort: bool = False
+        ) -> DiscoveryResult:
+            """Keep additions without replacing any path from the fallback."""
+            if git_files is not None:
+                walked = DiscoveryResult(
+                    sorted(set(walked).union(git_files)),
+                    incomplete=walked.incomplete or git_files.incomplete,
+                )
+            return self._filter_discovery_result(walked, normalized_patterns, sort=sort)
 
         # Try parallel discovery if enabled
         if parallel_discovery:
@@ -2488,9 +2554,7 @@ class IndexingCoordinator(BaseService):
                     except Exception:
                         pass
                     return await asyncio.to_thread(
-                        self._filter_discovery_result,
-                        discovered_files,
-                        normalized_patterns,
+                        _filter_walk_result, discovered_files
                     )
                 # Otherwise fall through to sequential (None signal)
             except Exception as e:
@@ -2522,9 +2586,7 @@ class IndexingCoordinator(BaseService):
                 setattr(self, "_profile_parallel_used", False)
             except Exception:
                 pass
-            return self._filter_discovery_result(
-                discovered_files, normalized_patterns, sort=True
-            )
+            return _filter_walk_result(discovered_files, sort=True)
 
         return await asyncio.to_thread(_discover_sequential)
 
@@ -2565,7 +2627,7 @@ class IndexingCoordinator(BaseService):
                 roots = self._get_or_detect_repo_roots(
                     directory.resolve(),
                     cfg_excludes,
-                    prune_ignored_gitfile_roots=("gitignore" in (sources or [])),
+                    prune_ignored_gitfile_roots="gitignore" in (sources or []),
                     workspace_root_only_gitignore=workspace_root_only_gitignore,
                 )
                 if roots:
@@ -2610,12 +2672,40 @@ class IndexingCoordinator(BaseService):
                     if indexing_config is not None
                     else False
                 )
+                backend, _ = self._ignore_backend_and_overlay()
+                prune_gitignored = self._prune_gitignored_repo_roots(sources, backend)
                 repo_roots = self._get_or_detect_repo_roots(
                     directory,
                     eff,
-                    prune_ignored_gitfile_roots=("gitignore" in (sources or [])),
+                    prune_ignored_gitfile_roots=prune_gitignored,
                     workspace_root_only_gitignore=workspace_root_only_gitignore,
                 )
+                if (
+                    repo_roots
+                    and directory not in repo_roots
+                    and not prune_gitignored
+                    and "gitignore" in sources
+                ):
+                    # Additional boundaries must not switch a mixed workspace
+                    # to Git-only and drop files the native walk used to find.
+                    repo_roots = self._get_or_detect_repo_roots(
+                        directory,
+                        eff,
+                        prune_ignored_gitfile_roots=True,
+                        workspace_root_only_gitignore=workspace_root_only_gitignore,
+                    )
+                    if not repo_roots:
+                        return "git", ["additional_repos"]
+                if not repo_roots:
+                    probe = self._configured_negation_probe(patterns)
+                    if probe and self._get_or_detect_repo_roots(
+                        directory,
+                        eff,
+                        prune_ignored_gitfile_roots=prune_gitignored,
+                        workspace_root_only_gitignore=workspace_root_only_gitignore,
+                        **probe,
+                    ):
+                        return "git", ["config_reincluded_repos"]
             except Exception:
                 repo_roots = []
             if not repo_roots:
@@ -2692,22 +2782,15 @@ class IndexingCoordinator(BaseService):
             # An empty list means git ran but no files matched after
             # include/exclude filtering — that is a legitimate result.
             # None means git was unavailable or no repos found; fall through
-            # to parallel/sequential discovery.
+            # to parallel/sequential discovery. A result can also request that
+            # walk if the Git listing would have been empty before re-includes.
             if files_git is not None:
-                repo_detected = bool(getattr(self, "_git_repo_roots_detected", False))
-                if (
-                    files_git
-                    or (not git_only_mode)
-                    or (git_only_mode and not repo_detected)
-                ):
-                    try:
-                        setattr(self, "_profile_parallel_used", False)
-                    except Exception:
-                        pass
-                    filtered = self._filter_discovery_result(
-                        files_git, patterns, sort=True
-                    )
-                    return directory, patterns, engine_args, filtered
+                try:
+                    setattr(self, "_profile_parallel_used", False)
+                except Exception:
+                    pass
+                filtered = self._filter_discovery_result(files_git, patterns, sort=True)
+                return directory, patterns, engine_args, filtered
 
         return directory, patterns, engine_args, None
 
@@ -2745,6 +2828,7 @@ class IndexingCoordinator(BaseService):
                 sorted(files) if sort else files, patterns
             ),
             incomplete=getattr(files, "incomplete", False),
+            needs_walk=getattr(files, "needs_walk", False),
         )
 
     def _filter_unsupported_extensions(
@@ -2780,8 +2864,8 @@ class IndexingCoordinator(BaseService):
         Always applies ChunkHound include patterns and config/default excludes on top
         of Git results. Non-repo portions of the directory are scanned using the
         Python walker while pruning repo subtrees. The returned
-        ``DiscoveryResult.incomplete`` is True when any repo listing or the
-        non-repo walk failed (the listing is then partial).
+        ``DiscoveryResult.incomplete`` is True when a listing, native ignore
+        check or non-repo walk failed (the listing is then partial).
         """
         incomplete = False
 
@@ -2801,6 +2885,7 @@ class IndexingCoordinator(BaseService):
             from chunkhound.utils.file_patterns import (
                 walk_directory_tree as _walk,
             )
+            from chunkhound.utils.git_discovery import GitIgnoreAdmission
             from chunkhound.utils.git_discovery import (
                 list_repo_files_via_git as _git_list,
             )
@@ -2817,48 +2902,33 @@ class IndexingCoordinator(BaseService):
             if _idx is not None and callable(
                 getattr(_idx, "get_effective_config_excludes", None)
             ):
-                effective_excludes = list(_idx.get_effective_config_excludes())
+                config_excludes = list(_idx.get_effective_config_excludes())
             else:
                 from chunkhound.core.config.indexing_config import (
                     IndexingConfig as _Idx,
                 )
 
-                effective_excludes = _Idx._default_excludes()
+                config_excludes = _Idx._default_excludes()
         except Exception:
             from chunkhound.core.config.indexing_config import IndexingConfig as _Idx
 
-            effective_excludes = _Idx._default_excludes()
+            config_excludes = _Idx._default_excludes()
 
-        # Add global gitignore patterns to effective excludes
-        self._extend_with_global_gitignore(effective_excludes)
+        global_excludes: list[str] = []
+        self._extend_with_global_gitignore(global_excludes)
+        # Also exclude dynamic DB path when it lives under directory.
+        raw_db_excludes, _ = self._discovery_db_excludes(directory)
+        effective_excludes = [*config_excludes, *global_excludes, *raw_db_excludes]
 
-        # Also exclude dynamic DB path when it lives under directory
-        try:
-            dbp = getattr(self._db, "db_path", None)
-            if dbp:
-                dbp_res = Path(dbp).resolve()
-                dir_res = directory.resolve()
-                try:
-                    rel = dbp_res.relative_to(dir_res)
-                    if dbp_res.is_dir():
-                        rp = rel.as_posix()
-                        effective_excludes.extend([rp, f"{rp}/**"])  # safe duplicates
-                        exclude_patterns_local.extend(
-                            [rp, f"{rp}/**"]
-                        )  # local excludes too
-                    else:
-                        effective_excludes.append(rel.as_posix())
-                        exclude_patterns_local.append(rel.as_posix())
-                except Exception:
-                    pass
-        except Exception:
-            pass
-
+        backend, workspace_root_only_gitignore = self._ignore_backend_and_overlay()
+        sources: list[str] = []
+        legacy_prune_gitignored = False
         prune_gitfile_roots = False
         try:
             idx = getattr(getattr(self, "config", None), "indexing", None)
             sources = idx.resolve_ignore_sources() if idx is not None else []
-            prune_gitfile_roots = "gitignore" in (sources or [])
+            prune_gitfile_roots = self._prune_gitignored_repo_roots(sources, backend)
+            legacy_prune_gitignored = "gitignore" in (sources or [])
             workspace_root_only_gitignore = bool(
                 getattr(idx, "workspace_gitignore_nonrepo", False)
             )
@@ -2866,34 +2936,88 @@ class IndexingCoordinator(BaseService):
             prune_gitfile_roots = False
             workspace_root_only_gitignore = False
 
-        # Detect repo roots under directory (pruned by effective_excludes) with cache reuse
+        config_negations = tuple(p for p in config_excludes if p.startswith("!"))
+        legacy_roots: list[Path] = []
+        git_roots: list[Path] = []
+        reinclude_roots: list[Path] = []
         try:
-            repo_roots = self._get_or_detect_repo_roots(
+            # Keep the old boundaries for deciding what the native walk covered.
+            legacy_roots = self._get_or_detect_repo_roots(
                 directory,
                 effective_excludes,
-                prune_ignored_gitfile_roots=prune_gitfile_roots,
+                prune_ignored_gitfile_roots=legacy_prune_gitignored,
                 workspace_root_only_gitignore=workspace_root_only_gitignore,
             )
+            git_roots = legacy_roots
+            heavy_dirs = tuple(_heavy_dirs_to_skip(patterns))
+            if legacy_prune_gitignored != prune_gitfile_roots:
+                git_roots = self._get_or_detect_repo_roots(
+                    directory,
+                    effective_excludes,
+                    prune_ignored_gitfile_roots=prune_gitfile_roots,
+                    workspace_root_only_gitignore=workspace_root_only_gitignore,
+                    heavy_dirs=heavy_dirs,
+                )
+            if config_negations:
+                reinclude_roots = self._get_or_detect_repo_roots(
+                    directory,
+                    effective_excludes,
+                    prune_ignored_gitfile_roots=prune_gitfile_roots,
+                    workspace_root_only_gitignore=workspace_root_only_gitignore,
+                    config_negations=config_negations,
+                    heavy_dirs=heavy_dirs,
+                )
         except Exception as e:
             logger.debug(f"Repo root detection failed in git discovery: {e}")
-            repo_roots = []
             # Detection failing is not the same as "this is not a repo": the
             # git listing may be partial, so fail closed on cleanup.
             incomplete = True
+        regular_roots = set(legacy_roots).union(git_roots)
+        repo_roots = list(dict.fromkeys([*legacy_roots, *git_roots, *reinclude_roots]))
         logger.debug(f"Git discovery repo roots: {repo_roots}")
-        # Expose whether any repos were detected for caller decisions
-        try:
-            setattr(self, "_git_repo_roots_detected", bool(repo_roots))
-        except Exception:
-            pass
+        if not repo_roots and fallback_to_python and not incomplete:
+            return None
 
-        # If no repos detected
-        if not repo_roots:
-            if fallback_to_python:
-                return None
-            return DiscoveryResult([], incomplete=incomplete)
+        extra_git_roots = regular_roots.difference(legacy_roots)
+        admission = None
+        live_filter = None
+        reincludes: Callable[[Path], bool] | None = None
+        if config_negations or extra_git_roots:
+            hard_excludes = [
+                *global_excludes,
+                *raw_db_excludes,
+                *(p for p in exclude_patterns_local if p not in config_excludes),
+            ]
+            # The native matcher applies repo-local config rules even in
+            # libgit2 mode unless gitignore is enabled. Keep those rules off
+            # in both halves of the comparison when live would do the same.
+            matcher_sources = (
+                sources
+                if legacy_prune_gitignored and not prune_gitfile_roots
+                else ["config"]
+            )
+            git_admission = GitIgnoreAdmission(
+                directory,
+                patterns,
+                config_excludes,
+                hard_excludes,
+                raw_db_excludes,
+                backend,
+                matcher_sources,
+                workspace_root_only_gitignore,
+            )
+            path_filter = RealtimePathFilter(config=self.config, root_path=directory)
+            admission, live_filter = git_admission, path_filter
+
+            def _reincluded(path: Path) -> bool:
+                return git_admission.reincludes(path) and path_filter.should_index(path)
+
+            if config_negations:
+                reincludes = _reincluded
+        exclude_patterns_local.extend(raw_db_excludes)
 
         results: list[Path] = []
+        legacy_matches = False
         # Instrumentation totals across repos
         tot_rows_tracked = 0
         tot_rows_others = 0
@@ -2937,7 +3061,23 @@ class IndexingCoordinator(BaseService):
                     include_patterns=patterns,
                     config_excludes=git_excludes,
                     filter_root=directory,
+                    reincludes=reincludes,
+                    require_reinclude=rr not in regular_roots,
                 )
+                if (
+                    admission is not None
+                    and live_filter is not None
+                    and rr in extra_git_roots
+                ):
+                    # A worktree's parent may hide its directory without hiding
+                    # its files. Check each path so nested repos remain visible.
+                    repo_files = [
+                        path
+                        for path in repo_files
+                        if admission.admits(path) and live_filter.should_index(path)
+                    ]
+                if rr in legacy_roots and stats.get("git_legacy_matches"):
+                    legacy_matches = True
                 logger.debug(
                     f"Git repo {rr}: {len(repo_files)} files "
                     f"(tracked={stats.get('git_rows_tracked', 0)}, "
@@ -2962,7 +3102,7 @@ class IndexingCoordinator(BaseService):
                 continue
 
         # Scan non-repo areas by pruning repo subtrees during walk
-        if fallback_to_python:
+        if fallback_to_python and legacy_roots:
             try:
                 # Build a fast set of immediate children to prune, but do a general prune inside walker too
                 parent_gitignores: dict[Path, list[str]] = {
@@ -3002,7 +3142,7 @@ class IndexingCoordinator(BaseService):
                 for fp in non_repo_files:
                     try:
                         inside_repo = False
-                        for rr in repo_roots:
+                        for rr in legacy_roots:
                             try:
                                 fp.resolve().relative_to(rr.resolve())
                                 inside_repo = True
@@ -3043,9 +3183,93 @@ class IndexingCoordinator(BaseService):
                 setattr(self, "_git_pathspecs_capped", True)
         except Exception:
             pass
-        return DiscoveryResult(uniq, incomplete=incomplete)
+        # The old Git-only fallback keyed off the listing before extension
+        # filtering. Neither re-included files nor new repo boundaries replace it.
+        needs_walk = (
+            not legacy_roots
+            if fallback_to_python
+            else bool(legacy_roots) and not legacy_matches
+        )
+        return DiscoveryResult(
+            uniq,
+            incomplete=(
+                incomplete
+                or (admission is not None and admission.failed)
+                or (live_filter is not None and live_filter.is_degraded)
+            ),
+            needs_walk=needs_walk,
+        )
+
+    def _configured_negation_probe(self, includes: list[str]) -> _RepoRootProbeOptions:
+        """Keep roots reachable through config negations eligible for traversal."""
+        idx = self._indexing_config_or_none()
+        get_effective = getattr(idx, "get_effective_config_excludes", None)
+        if not callable(get_effective):
+            return {}
+        negations = tuple(p for p in get_effective() if p.startswith("!"))
+        if not negations:
+            return {}
+        return {
+            "config_negations": negations,
+            "heavy_dirs": tuple(_heavy_dirs_to_skip(includes)),
+        }
 
     # --------------------------- Repo-roots caching ---------------------------
+    async def _finish_repo_root_detection(
+        self, cache: _RepoRootsCache, result: DiscoveryResult
+    ) -> DiscoveryResult:
+        """Protect cleanup against lost roots and publish only finished probes."""
+        if not cache:
+            return result
+        while True:
+            remembered = self._remembered_repo_roots
+            updated, incomplete = await asyncio.to_thread(
+                self._check_missing_repo_roots, cache, remembered
+            )
+            result.incomplete = result.incomplete or incomplete
+            # Another scan may have finished while these paths were checked.
+            if remembered is self._remembered_repo_roots:
+                self._remembered_repo_roots = updated
+                return result
+
+    def _check_missing_repo_roots(
+        self, cache: _RepoRootsCache, remembered: dict[_RepoRootCacheKey, set[Path]]
+    ) -> tuple[dict[_RepoRootCacheKey, set[Path]], bool]:
+        """Keep unreadable roots and defer cleanup once for readable omissions."""
+        updated = remembered.copy()
+        incomplete = False
+        for key, found in cache.items():
+            roots = set(found)
+            for repo in remembered.get(key, set()).difference(roots):
+                try:
+                    (repo / ".git").stat()
+                except (FileNotFoundError, NotADirectoryError):
+                    continue
+                except OSError:
+                    roots.add(repo)
+                else:
+                    if self._repo_path_is_unreadable(Path(key[0]), repo):
+                        roots.add(repo)
+                # A later readable check cannot prove the probe saw this root.
+                incomplete = True
+            if roots:
+                updated[key] = roots
+            else:
+                updated.pop(key, None)
+        return updated, incomplete
+
+    @staticmethod
+    def _repo_path_is_unreadable(scan_root: Path, repo: Path) -> bool:
+        """Detect an unlistable directory anywhere on the path to a repository."""
+        try:
+            for directory in reversed((repo, *repo.parents)):
+                if directory.is_relative_to(scan_root):
+                    with os.scandir(directory) as entries:
+                        next(entries, None)
+        except OSError:
+            return True
+        return False
+
     def _repo_roots_cache_key(
         self,
         root: Path,
@@ -3053,20 +3277,17 @@ class IndexingCoordinator(BaseService):
         *,
         prune_ignored_gitfile_roots: bool = False,
         workspace_root_only_gitignore: bool = False,
-    ) -> tuple[str, tuple[str, ...], int, int]:
-        try:
-            base = str(root.resolve())
-        except Exception:
-            base = str(root)
-        try:
-            items = tuple(sorted([str(x) for x in list(cfg_excludes)]))
-        except Exception:
-            items = tuple()
+        config_negations: tuple[str, ...] = (),
+        heavy_dirs: tuple[str, ...] = (),
+    ) -> _RepoRootCacheKey:
+        """Keep ordered rules and traversal policy distinct across root probes."""
         return (
-            base,
-            items,
-            1 if prune_ignored_gitfile_roots else 0,
-            1 if workspace_root_only_gitignore else 0,
+            str(root.resolve()),
+            tuple(cfg_excludes),
+            prune_ignored_gitfile_roots,
+            workspace_root_only_gitignore,
+            config_negations,
+            heavy_dirs,
         )
 
     def _get_or_detect_repo_roots(
@@ -3076,28 +3297,40 @@ class IndexingCoordinator(BaseService):
         *,
         prune_ignored_gitfile_roots: bool = False,
         workspace_root_only_gitignore: bool = False,
+        config_negations: tuple[str, ...] = (),
+        heavy_dirs: tuple[str, ...] = (),
     ) -> list[Path]:
+        """Reuse successful root detection for identical walk inputs."""
+        cache = _active_repo_roots_cache.get()
+        if cache is None:
+            cache = self._repo_roots_cache
+
+        from chunkhound.utils.ignore_engine import detect_repo_roots
+
         key = self._repo_roots_cache_key(
             root,
             cfg_excludes,
             prune_ignored_gitfile_roots=prune_ignored_gitfile_roots,
             workspace_root_only_gitignore=workspace_root_only_gitignore,
+            config_negations=config_negations,
+            heavy_dirs=heavy_dirs,
         )
-        cached = self._repo_roots_cache.get(key)
+        cached = cache.get(key)
         if cached is not None:
             return cached
-        try:
-            from chunkhound.utils.ignore_engine import detect_repo_roots as _detect
-
-            roots = _detect(
-                root,
-                cfg_excludes,  # type: ignore[arg-type]
-                prune_ignored_gitfile_roots=prune_ignored_gitfile_roots,
-                workspace_root_only_gitignore=workspace_root_only_gitignore,
-            )
-        except Exception:
-            roots = []
-        self._repo_roots_cache[key] = roots
+        extra: _RepoRootProbeOptions = {}
+        if config_negations:
+            extra["config_negations"] = config_negations
+        if heavy_dirs:
+            extra["heavy_dirs"] = heavy_dirs
+        roots = detect_repo_roots(
+            root,
+            cfg_excludes,
+            prune_ignored_gitfile_roots=prune_ignored_gitfile_roots,
+            workspace_root_only_gitignore=workspace_root_only_gitignore,
+            **extra,
+        )
+        cache[key] = roots
         return roots
 
     def _walk_directory_with_excludes(
