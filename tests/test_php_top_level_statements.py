@@ -8,7 +8,9 @@ from pathlib import Path
 
 import pytest
 
-from chunkhound.core.types.common import Language
+from chunkhound.core.models.chunk import Chunk
+from chunkhound.core.types.common import ChunkType, Language
+from chunkhound.parsers.chunk_splitter import CASTConfig
 from chunkhound.parsers.parser_factory import ParserFactory, get_parser_factory
 from chunkhound.services.research.shared.import_resolver import ImportResolverService
 
@@ -17,6 +19,9 @@ ROUTES = """<?php
 use Illuminate\\Support\\Facades\\Route;
 
 require_once __DIR__ . '/helpers.php';
+define('APP_ROOT', __DIR__);
+
+register_routes();
 
 Route::get('/users', [UserController::class, 'index'])->name('users.index');
 
@@ -46,8 +51,9 @@ echo "ready";
 """
 
 
-def _parse(code: str):
-    parser = ParserFactory().create_parser(Language.PHP)
+def _parse(code: str, cast_config: CASTConfig | None = None) -> list[Chunk]:
+    """Parse PHP source into searchable chunks."""
+    parser = ParserFactory().create_parser(Language.PHP, cast_config=cast_config)
     return parser.parse_content(code, Path("test.php"), file_id=1)
 
 
@@ -61,6 +67,8 @@ def test_top_level_code_is_chunked_once(code):
 
     for text in (
         "require_once __DIR__ . '/helpers.php'",
+        "define('APP_ROOT', __DIR__)",
+        "register_routes();",
         "Route::get('/users'",
         "Route::middleware('auth')",
         "Route::post('/beta'",
@@ -78,6 +86,9 @@ def test_top_level_code_is_chunked_once(code):
     ("statement", "name"),
     [
         ("add_action('init', 'my_init');", 'add_action("init")'),
+        ("register_routes();", "register_routes"),
+        ("$app->handle(...);", "$app->handle"),
+        ("$f = function () { if (true) { go(); } };", "$f"),
         ('$app->get("/", $home)->name("home");', '$app->get("/")'),
         ("Route::resource($name, Photos::class);", "Route::resource"),
         ("boot();", "boot"),
@@ -87,6 +98,7 @@ def test_top_level_code_is_chunked_once(code):
         ("foo(...);", "foo"),
         ("$app->boot()->run('x');", "$app->boot"),
         ("foo('');", 'foo("")'),
+        ("foo(/* x */ 'a');", 'foo("a")'),
         ('DB::table("a\n    b");', 'DB::table("a b")'),
         (f"foo('{'x' * 51}');", f'foo("{"x" * 50}")'),
         ("foo(' a  b ');", 'foo("a b")'),
@@ -97,7 +109,14 @@ def test_top_level_code_is_chunked_once(code):
     ],
 )
 def test_statement_names(statement, name):
-    assert [c.symbol for c in _parse(f"<?php\n{statement}\n")] == [name]
+    code = f"<?php\n{statement}\n"
+    if "/*" in statement:
+        # Greedy merging would give the combined chunk the comment's name.
+        chunks = _parse(code, CASTConfig(greedy_merge=False))
+        assert [c.symbol for c in chunks if c.chunk_type == ChunkType.BLOCK] == [name]
+        return
+
+    assert [c.symbol for c in _parse(code)] == [name]
 
 
 def test_printed_variables_in_a_template_are_not_chunks():
@@ -128,18 +147,20 @@ async def test_includes_resolve_to_project_files(tmp_path, include):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("absolute", [False, True], ids=["relative", "absolute"])
-async def test_includes_outside_the_project_are_not_resolved(tmp_path, absolute):
+@pytest.mark.parametrize("paths", ["relative", "absolute", "both"])
+async def test_includes_outside_the_project_are_not_resolved(tmp_path, paths):
     project = tmp_path / "project"
     project.mkdir()
     outside = tmp_path / "secret.php"
     outside.write_text("<?php\n")
-    path = outside.as_posix() if absolute else "../secret.php"
+    code = "<?php\n"
+    if paths in ("relative", "both"):
+        code += "require '../secret.php';\n"
+    if paths in ("absolute", "both"):
+        code += f"require '{outside.as_posix()}';\n"
 
     resolver = ImportResolverService(get_parser_factory())
-    resolved = await resolver.resolve_imports(
-        "index.php", f"<?php\nrequire '{path}';\n", project
-    )
+    resolved = await resolver.resolve_imports("index.php", code, project)
 
     assert resolved == []
 

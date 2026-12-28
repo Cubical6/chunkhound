@@ -129,8 +129,8 @@ def _assert_live_files(root: Path, config: Config, expected: list[str]) -> None:
         pytest.param(
             ["vendor/", "!vendor/keep.py"],
             ["vendor/", "!vendor/keep.py"],
-            (),
-            id="file-negation-cannot-reopen-parent",
+            ("vendor/keep.py",),
+            id="file-negation-reopens-parent",
         ),
         pytest.param(
             ["**/vendor/**", "!vendor/keep.py"],
@@ -147,8 +147,8 @@ def _assert_live_files(root: Path, config: Config, expected: list[str]) -> None:
         pytest.param(
             ["vendor/", "!vendor/sub/"],
             ["vendor/", "!vendor/sub/"],
-            (),
-            id="negated-parent-still-has-excluded-grandparent",
+            ("vendor/sub/y.py",),
+            id="directory-negation-reopens-parent",
         ),
     ],
 )
@@ -254,9 +254,16 @@ async def test_special_exclude_parity(
     _assert_live_files(project_root, config, expected)
 
 
-@pytest.mark.parametrize("backend", ["python", "libgit2", "rust-libgit2"])
-async def test_gitignored_parent_hides_nested_repo_without_config_negation(
-    project_root: Path, backend: str
+@pytest.mark.parametrize(
+    ("backend", "expected"),
+    [
+        ("python", ["src/c.py"]),
+        ("libgit2", ["skip/inner/a.py", "src/c.py"]),
+        ("rust-libgit2", ["skip/inner/a.py", "src/c.py"]),
+    ],
+)
+async def test_only_libgit2_indexes_nested_repo_below_gitignored_parent(
+    project_root: Path, backend: str, expected: list[str]
 ) -> None:
     _write_files(project_root, ["skip/inner/a.py", "skip/b.py", "src/c.py"])
     for repo in (project_root, project_root / "skip/inner"):
@@ -265,7 +272,6 @@ async def test_gitignored_parent_hides_nested_repo_without_config_negation(
 
     config = _config(project_root)
     config.indexing.gitignore_backend = backend
-    expected = ["src/c.py"]
     await _assert_batch_files(project_root, config, [], expected)
     _assert_live_files(project_root, config, expected)
 
@@ -278,9 +284,7 @@ def test_live_rechecks_parent_after_gitignore_edit(
     _write_files(project_root, [relative])
     config = _config(project_root, ["!nothing/"])
     if nested_repo:
-        # File checks in this mode stop at the nearest repo, so only a
-        # directory check can see the ignored ancestor above that repo.
-        config.indexing.gitignore_backend = "libgit2"
+        # The default backend hides the nested repo under the ignored parent.
         for repo in (project_root, project_root / "vendor/nested"):
             subprocess.run(["git", "init", "-q"], cwd=repo, check=True, timeout=15)
 

@@ -15,7 +15,7 @@ mod ignore_matcher;
 mod pipeline;
 
 use crate::error::ScanError;
-use crate::ignore_matcher::matcher::{Backend, IgnoreMatcher};
+use crate::ignore_matcher::matcher::{Backend, IgnoreMatcher, RepoPresence};
 use ignore::gitignore::GitignoreBuilder;
 use ignore::{WalkBuilder, WalkState};
 use pyo3::prelude::*;
@@ -188,6 +188,7 @@ fn scan_files_impl_counted(
     let error_count = Arc::new(AtomicUsize::new(0));
     let first_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
+    let repos = RepoPresence::default();
     WalkBuilder::new(&root)
         .git_ignore(matcher.is_none())
         .git_global(false)
@@ -201,6 +202,7 @@ fn scan_files_impl_counted(
             let name_set = Arc::clone(&name_set);
             let skip_set = Arc::clone(&skip_set);
             let matcher = matcher.clone();
+            let repos = &repos;
             let custom_gi = Arc::clone(&custom_gi);
             let results = Arc::clone(&results);
             let error_count = Arc::clone(&error_count);
@@ -235,8 +237,10 @@ fn scan_files_impl_counted(
                         if skip_set.contains(name.as_ref()) {
                             return WalkState::Skip;
                         }
+                        // A native matcher treats an ignored directory as hiding
+                        // everything below it, exactly as the Python engine does.
                         if let Some(m) = matcher.as_ref() {
-                            if m.matches(entry.path(), true) {
+                            if m.matches_in_walk(entry.path(), true, Some(repos)) {
                                 return WalkState::Skip;
                             }
                         }
@@ -846,7 +850,10 @@ mod tests {
             file_names(&scan("vendor/keep")),
             HashSet::from(["a.py".to_string()])
         );
-        assert!(scan("vendor").is_empty());
+        assert_eq!(
+            file_names(&scan("vendor")),
+            HashSet::from(["a.py".to_string()])
+        );
     }
 
     #[test]

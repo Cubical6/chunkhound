@@ -152,18 +152,25 @@ def _import_parts(language: Language, text: str) -> list[str]:
     return [text]
 
 
-def _locate_imports(content: str, texts: list[str]) -> list[_Import]:
+def _locate_imports(content: str, imports: list[tuple[int, str]]) -> list[_Import]:
+    """Locate text spans for masking without inferring citation lines from text."""
+    if not imports:
+        return []
+
+    line_starts = [0]
+    line_starts.extend(index + 1 for index, char in enumerate(content) if char == "\n")
     sites = []
-    cursor = 0
-    for text in texts:
-        start = content.find(text, cursor)
-        if start < 0:
-            logger.debug("Import text not found in source: {}", text)
+    for line, text in imports:
+        if not 1 <= line <= len(line_starts):
             continue
-        end = start + len(text)
-        sites.append(_Import(text, content.count("\n", 0, start) + 1, start, end))
-        cursor = end
-    return sites
+        line_end = line_starts[line] if line < len(line_starts) else len(content)
+        # Allow multiline imports, but only matches that start on the parser's line.
+        start = content.find(text, line_starts[line - 1], line_end + len(text) - 1)
+        if start < 0:
+            logger.debug("Import text not found on line {}: {}", line, text)
+            continue
+        sites.append(_Import(text, line, start, start + len(text)))
+    return sorted(sites, key=lambda site: (site.start, site.end))
 
 
 def _js_ast_imports(content: str, tree: Any) -> list[_Import]:
@@ -412,7 +419,10 @@ class _Scanner:
         content = path.read_text(encoding="utf-8")
         language = detect_language(path)
         parser: Any = self.factory.create_parser_for_file(path)
-        texts = self.imports.get_file_imports(str(path), content)
+        mapping = getattr(getattr(parser, "extractor", None), "mapping", None)
+        if mapping is None:
+            return [], False
+        imports = self.imports.get_file_imports_with_lines(str(path), content) or []
         tree = None
         try:
             if language in _INSPECTED:
@@ -421,12 +431,9 @@ class _Scanner:
             logger.debug("Cannot parse {} for usage analysis: {}", relative, exc)
         sites = (
             _js_ast_imports(content, tree)
-            if not texts and language in _JS
-            else _locate_imports(content, texts)
+            if not imports and language in _JS
+            else _locate_imports(content, imports)
         )
-        mapping = getattr(getattr(parser, "extractor", None), "mapping", None)
-        if mapping is None:
-            return [], False
         source = _Source(path, relative, language, content, sites)
         references, bindings = _import_references(
             source, mapping, self.root, self.external_sites

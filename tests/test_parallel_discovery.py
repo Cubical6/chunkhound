@@ -370,7 +370,7 @@ async def test_parallel_discovery_keeps_excludes_root_relative(coordinator, tmp_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("excludes", [["vendor/", "!vendor/keep.py"], ["**/vendor/**"]])
+@pytest.mark.parametrize("excludes", [["vendor/", "!other/keep.py"], ["**/vendor/**"]])
 async def test_parallel_threshold_counts_only_admitted_subtrees(
     coordinator, tmp_path, excludes: list[str]
 ):
