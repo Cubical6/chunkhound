@@ -1021,7 +1021,9 @@ async def test_git_backed_scan_checks_link_targets_only_for_additions(
     _git(project_root / "skip/inner", "init", "-q")
     (project_root / ".gitignore").write_text("skip/\n", encoding="utf-8")
     link = project_root / location / "link.py"
-    link.symlink_to(target)
+    # Windows does not follow link targets with forward slashes.
+    link.symlink_to(Path(target))
+    assert link.is_file()
 
     config = _git_config(project_root, (), "libgit2")
     config.indexing.include = PYTHON_INCLUDES
