@@ -50,6 +50,7 @@ wrote it.
 
 ## Fixed
 
+- **Research facts stay tied to supplied files** — Code research, web research, and `chunkhound map` no longer pass on a fact that names a file path outside the material it was extracted from, and log a warning when the fact is skipped.
 - **Deleted files are cleaned up after a Git worktree is removed** — After removing a linked worktree, the next scan can clean up its files and other deleted files without restarting ChunkHound.
 - **Map cites the import, not a comment above it** — `chunkhound map` now gives the line of the import, re-export or `require` itself. Before, it cited an earlier comment when that held the same text.
 - **Directory scans keep embeddings of unchanged code** — When a scan reindexes an edited file, unchanged chunks keep their embeddings and get updated line numbers, even without an embedding provider. Chunks whose text or embedding context changed lose their old vectors (#239).

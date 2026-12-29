@@ -152,6 +152,7 @@ class FactExtractor:
         Handles both new-style (source + location) and old-style
         (file_path + start_line + end_line) formats. Returns None
         for items that should be skipped (empty statement, no source).
+        Items naming a path that was not supplied are also skipped.
 
         Args:
             item: Raw fact dict from LLM response
@@ -172,11 +173,20 @@ class FactExtractor:
 
         # Parse source: accept both new-style (source + location)
         # and old-style (file_path + start_line + end_line)
-        source = (item.get("source") or "").strip() or (
-            item.get("file_path") or ""
-        ).strip()
+        raw_source = item.get("source") or ""
+        source = raw_source.strip()
+        if not source:
+            raw_source = item.get("file_path") or ""
+            source = raw_source.strip()
+        # Keep web sources trimmed so existing URL normalization still applies.
+        if raw_source in cluster_content and not source.lower().startswith(
+            ("http://", "https://")
+        ):
+            source = raw_source
+
         location_raw = (item.get("location") or "").strip()
-        url = (item.get("url") or "").strip() or None
+        raw_url = item.get("url") or ""
+        url = raw_url.strip() or None
         has_new_style_fields = any(key in item for key in ("source", "location", "url"))
         has_old_style_fields = any(
             key in item for key in ("file_path", "start_line", "end_line")
@@ -214,6 +224,17 @@ class FactExtractor:
         if not source and not url:
             logger.debug(f"Skipping fact with no source or URL: {item}")
             return None
+
+        if source not in cluster_content:
+            logger.warning(f"Skipping fact with unsupplied source path: {raw_source!r}")
+            return None
+
+        if url and not url.lower().startswith(("http://", "https://")):
+            if raw_url in cluster_content:
+                url = raw_url
+            elif url not in cluster_content:
+                logger.warning(f"Skipping fact with unsupplied URL path: {raw_url!r}")
+                return None
 
         # Parse location into line numbers or section
         start_line = 0
