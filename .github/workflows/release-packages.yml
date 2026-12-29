@@ -28,7 +28,7 @@ concurrency:
 
 jobs:
   prepare:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     outputs:
       version: ${{ steps.release.outputs.version }}
@@ -38,12 +38,12 @@ jobs:
       release_version: ${{ steps.release.outputs.release_version }}
     steps:
       - name: Checkout requested source
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: ${{ inputs.source_sha }}
           fetch-depth: 0
       - name: Install uv
-        uses: astral-sh/setup-uv@v3
+        uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
       - name: Select and validate release
         id: release
         shell: bash
@@ -94,18 +94,18 @@ jobs:
 
   build-sdist:
     needs: prepare
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: ${{ inputs.source_sha }}
           fetch-depth: 0  # hatch-vcs requires full history for version derivation
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v3
+        uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
 
       - name: Build source distribution
         env:
@@ -114,7 +114,7 @@ jobs:
         run: uv build --sdist --out-dir dist
 
       - name: Upload source distribution artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-dist-sdist
           path: dist/*.tar.gz
@@ -128,17 +128,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-26.04, windows-2025]
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: ${{ inputs.source_sha }}
           fetch-depth: 0  # hatch-vcs requires full history for version derivation
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v3
+        uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
 
       - name: Build packaged Watchman runtime wheel
         env:
@@ -148,7 +148,7 @@ jobs:
         run: uv build --wheel --clear
 
       - name: Upload runtime wheel artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-dist-${{ matrix.os }}
           path: dist/*.whl
@@ -162,17 +162,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
+        os: [ubuntu-26.04, ubuntu-24.04-arm, macos-26, windows-2025]
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: ${{ inputs.source_sha }}
           fetch-depth: 0
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v3
+        uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
 
       - name: Build native wheel
         uses: ./.github/actions/build-native-wheel
@@ -181,7 +181,7 @@ jobs:
           release-version: ${{ needs.prepare.outputs.release_version }}
 
       - name: Upload native wheel artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-dist-native-${{ matrix.os }}
           path: dist/*.whl
@@ -197,28 +197,28 @@ jobs:
       # macOS/arm64 excluded: runner cost. Coverage exists via native-dev-macos
       # in ci.yml (source-level make dev) and build-native-wheel (wheel build).
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-26.04, windows-2025]
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: ${{ inputs.source_sha }}
 
       - name: Download matching main wheel for validation
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: release-dist-${{ matrix.os }}
           path: main-dist
 
       - name: Download matching native wheel for validation
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: release-dist-native-${{ matrix.os }}
           path: native-dist
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v3
+        uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
 
       - name: Validate combined wheel installation
         run: >-
@@ -227,21 +227,21 @@ jobs:
 
   validate-artifacts:
     needs: [prepare, build-sdist, build-runtime-wheels, build-native-wheel]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
     steps:
       - name: Checkout requested source
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: ${{ inputs.source_sha }}
       - name: Download all release artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: release-dist-*
           path: artifacts
           merge-multiple: true
       - name: Install uv
-        uses: astral-sh/setup-uv@v3
+        uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
       - name: Validate all versions and rebuild final sdist
         env:
           RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
@@ -254,7 +254,7 @@ jobs:
 
   publish:
     needs: [prepare, publish-native, build-sdist, build-runtime-wheels, validate-artifacts]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     # PyPI trust must name release-packages.yml (the OIDC job_workflow_ref),
     # with the matching environment. Alpha has no approval gate; stable does.
     environment: ${{ needs.prepare.outputs.alpha == 'true' && 'pypi-alpha' || 'pypi' }}
@@ -264,15 +264,15 @@ jobs:
 
     steps:
       - name: Download main distribution artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          pattern: release-dist-{sdist,ubuntu-latest,windows-latest}
+          pattern: release-dist-{sdist,ubuntu-26.04,windows-2025}
           path: dist
           merge-multiple: true
 
       - name: Publish chunkhound to PyPI
         id: publish
-        uses: pypa/gh-action-pypi-publish@release/v1
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           packages-dir: dist
           # Tagged releases keep skip-existing; tagless automatic alphas never
@@ -287,7 +287,7 @@ jobs:
     # main moves while its artifacts are building. A later tested snapshot waits
     # for the lock and receives the next alpha serial.
     needs: [prepare, build-native-wheel, validate-release, validate-artifacts]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     # Separate environment so this job carries an OIDC token scoped to the
     # chunkhound-native PyPI project (each project needs its own trusted-publisher
     # entry referencing this environment name). Native publication is deliberately
@@ -302,19 +302,19 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: ${{ inputs.source_sha }}
 
       - name: Download native wheel artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: release-dist-native-*
           path: dist-native
           merge-multiple: true
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v3
+        uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
 
       - name: Validate native wheel versions
         env:
@@ -331,7 +331,7 @@ jobs:
 
       - name: Publish chunkhound-native to PyPI
         id: publish-native
-        uses: pypa/gh-action-pypi-publish@release/v1
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           packages-dir: dist-native
           skip-existing: ${{ needs.prepare.outputs.release_tag != '' }}
@@ -350,7 +350,7 @@ jobs:
   alert-native-prepublish-failure:
     needs: [prepare, build-native-wheel, validate-release, validate-artifacts]
     if: ${{ always() && (needs['build-native-wheel'].result == 'failure' || needs['validate-release'].result == 'failure' || needs['validate-artifacts'].result == 'failure') }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions:
       contents: read
@@ -358,7 +358,7 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: ${{ inputs.source_sha }}
 

@@ -53,7 +53,7 @@ dev:
 	rm -rf target/wheels/
 	# Clean ensures a fresh relink even when cargo's incremental cache is stale.
 	cargo clean -p chunkhound_native
-	$(RUST_DUCKDB_ENV) uv run maturin build --out target/wheels/
+	$(RUST_DUCKDB_ENV) uv run maturin build --out target/wheels/ --locked
 	uv run --no-sync python scripts/install_native.py
 	uv run --no-sync python scripts/copy_duckdb_runtime.py
 
@@ -64,7 +64,7 @@ dev-release:
 	# reuses that cache (no source changes) then fails looking for a hashed
 	# name from the previous wheel. Force a clean relink every time.
 	cargo clean -p chunkhound_native --release
-	$(RUST_DUCKDB_ENV) uv run maturin build --release --out target/wheels/
+	$(RUST_DUCKDB_ENV) uv run maturin build --release --out target/wheels/ --locked
 	uv run --no-sync python scripts/install_native.py
 	uv run --no-sync python scripts/copy_duckdb_runtime.py
 
@@ -79,7 +79,7 @@ test:
 
 rust-check:
 	cargo fmt --check
-	DUCKDB_DOWNLOAD_LIB=1 cargo clippy --all-targets -- -D warnings
+	DUCKDB_DOWNLOAD_LIB=1 cargo clippy --locked --all-targets -- -D warnings
 
 rust-test:
-	DUCKDB_DOWNLOAD_LIB=1 cargo test
+	DUCKDB_DOWNLOAD_LIB=1 cargo test --locked

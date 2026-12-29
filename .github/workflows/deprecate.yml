@@ -19,7 +19,7 @@ permissions:
 
 jobs:
   deprecate:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     environment: maintainers  # requires approval from maintainer team before proceeding
     timeout-minutes: 10
 

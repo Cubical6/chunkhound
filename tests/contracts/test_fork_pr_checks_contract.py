@@ -18,9 +18,9 @@ import yaml
 
 CI = Path(__file__).resolve().parents[2] / ".github/workflows/ci.yml"
 FULL_EVENTS = ("schedule", "workflow_dispatch", "merge_group")
-LINUX = "ubuntu-latest"
-MACOS = "macos-latest"
-WINDOWS = "windows-latest"
+LINUX = "ubuntu-26.04"
+MACOS = "macos-26"
+WINDOWS = "windows-2025"
 OS_BY_EVENT = re.compile(
     r"\$\{\{\s*fromJSON\(github\.event_name == 'pull_request'"
     r" && '([^']+)' \|\| '([^']+)'\)\s*\}\}"

@@ -39,6 +39,6 @@ runs:
         fi
         rm -rf target/wheels/
         cargo clean -p chunkhound_native --release
-        uv run --no-sync maturin build --release --out target/wheels/
+        uv run --no-sync maturin build --release --out target/wheels/ --locked
         uv run --no-sync python scripts/install_native.py
         uv run --no-sync python scripts/copy_duckdb_runtime.py
