@@ -200,6 +200,7 @@ class PHPMapping(BaseMapping):
 
         elif concept == UniversalConcept.BLOCK:
             return """
+            ;; Statements that run when the file is loaded: route files, hooks, scripts
             (namespace_definition
                 body: (_ (_) @block @namespace_statement)
             )
@@ -267,12 +268,12 @@ class PHPMapping(BaseMapping):
             ) @definition
 
             (namespace_definition
-                name: (namespace_name) @namespace_name @chunk_end
+                name: (namespace_name) @namespace_name @definition_end
                 body: (_)
             ) @definition
 
             (namespace_definition
-                "namespace" @chunk_end
+                "namespace" @definition_end
                 !name
                 body: (_)
             ) @definition
@@ -408,6 +409,9 @@ class PHPMapping(BaseMapping):
                 # A whole top-level control-flow statement already covers its body.
                 ancestor = node.parent
                 while ancestor is not None:
+                    if ancestor.type in ("function_definition", "method_declaration"):
+                        # Named definitions can be carved out of the outer chunk.
+                        break
                     parent = ancestor.parent
                     if parent is not None and (
                         parent.type == "program"
@@ -424,8 +428,8 @@ class PHPMapping(BaseMapping):
             return self.get_node_text(node, source)
         elif "definition" in captures:
             node = captures["definition"]
-            if concept == UniversalConcept.IMPORT and "chunk_end" in captures:
-                end = captures["chunk_end"].end_byte
+            if concept == UniversalConcept.IMPORT and "definition_end" in captures:
+                end = captures["definition_end"].end_byte
                 return content[node.start_byte : end].decode("utf-8")
             return self.get_node_text(node, source)
         elif captures:
@@ -606,7 +610,7 @@ class PHPMapping(BaseMapping):
                     metadata["import_type"] = "use"
                 elif import_node.type == "namespace_definition":
                     metadata["import_type"] = "namespace"
-                    if "chunk_end" in captures:
+                    if "definition_end" in captures:
                         metadata["prevent_merge_across_concepts"] = True
                 elif import_node.type == "expression_statement":
                     metadata["import_type"] = "include"
@@ -654,13 +658,14 @@ class PHPMapping(BaseMapping):
             # An immediately invoked closure has no name
             return fallback
 
-        args = arguments.named_children
-        first_children = args[0].named_children if args else []
-        if not first_children:
+        first = next(
+            (a for a in arguments.named_children if a.type == "argument"), None
+        )
+        if first is None:
             return callee
 
-        literal = first_children[0]
-        if literal.type not in {"string", "encapsed_string"}:
+        literal = first.named_child(0)
+        if literal is None or literal.type not in {"string", "encapsed_string"}:
             return callee
 
         text = " ".join(self.get_node_text(literal, source).strip()[1:-1].split())
@@ -938,6 +943,8 @@ class PHPMapping(BaseMapping):
         Resolve local PSR-4 class imports and require/include statements with a
         constant path, optionally prefixed with ``__DIR__``. Files outside the
         project are not returned.
+        Only standalone includes at file or namespace scope are treated as
+        imports; assignments and includes inside nested blocks are not.
 
         Args:
             import_text: The import statement text

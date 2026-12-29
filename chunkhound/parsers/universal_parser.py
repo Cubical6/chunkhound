@@ -1106,7 +1106,7 @@ class UniversalParser:
                 return ChunkType.METHOD
             elif kind in {"constructor", "initializer"} or "constructor" in node_type:
                 return ChunkType.CONSTRUCTOR
-            elif kind == "struct" or "struct" in node_type:
+            elif kind in {"struct", "union"} or "struct" in node_type:
                 # Structs map to CLASS in languages like Zig, Rust, Go
                 return ChunkType.CLASS
             elif kind == "enum" or "enum" in node_type:
@@ -1129,7 +1129,15 @@ class UniversalParser:
             elif kind == "field" or "field" in node_type:
                 return ChunkType.FIELD
             elif (
-                kind in {"variable", "loop_variable", "constant", "const", "define"}
+                kind
+                in {
+                    "variable",
+                    "loop_variable",
+                    "constant",
+                    "const",
+                    "static",
+                    "define",
+                }
                 or "variable" in node_type
             ):
                 return ChunkType.VARIABLE

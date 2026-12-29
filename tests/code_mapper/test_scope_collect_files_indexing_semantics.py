@@ -58,7 +58,8 @@ def test_collect_scope_files_keeps_excludes_project_relative(tmp_path: Path) -> 
 
 
 @pytest.mark.parametrize(
-    ("scope", "expected"), [("vendor/keep", ["vendor/keep/a.py"]), ("vendor", [])]
+    ("scope", "expected"),
+    [("vendor/keep", ["vendor/keep/a.py"]), ("vendor", ["vendor/keep/a.py"])],
 )
 def test_collect_scope_files_honors_exclude_negation_in_requested_scope(
     tmp_path: Path, scope: str, expected: list[str]
