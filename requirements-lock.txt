@@ -169,7 +169,7 @@ msgpack==1.2.4
     # via chunkhound (pyproject.toml)
 mss==10.2.0
     # via zendriver
-multidict==6.7.0
+multidict==6.9.1
     # via
     #   aiohttp
     #   yarl
