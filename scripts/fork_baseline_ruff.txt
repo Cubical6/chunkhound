@@ -168,7 +168,6 @@ chunkhound/parsers/mappings/toml.py: E501 | """Extract function name from a func
 chunkhound/parsers/mappings/toml.py: E501 | """Get tree-sitter query pattern for class definitions (not applicable to TOML)."""
 chunkhound/parsers/mappings/toml.py: E501 | """Get tree-sitter query pattern for comments (TOML supports comments but no tree-sitter)."""
 chunkhound/parsers/mappings/toml.py: E501 | """Get tree-sitter query pattern for function definitions (not applicable to TOML)."""
-chunkhound/parsers/mappings/toml.py: W293 Blank line contains whitespace | 
 chunkhound/parsers/mappings/tsx.py: E501 | """Get tree-sitter query for TSX function definitions including typed React components.
 chunkhound/parsers/mappings/tsx.py: E501 | Tree-sitter query string for finding comments including TSDoc and JSX comments
 chunkhound/parsers/mappings/tsx.py: E501 | Tree-sitter query string for finding function definitions and React components
@@ -271,7 +270,6 @@ chunkhound/providers/database/duckdb_provider.py: E501 | # Check if table exists
 chunkhound/providers/database/duckdb_provider.py: E501 | # Commit data changes before recreating HNSW indexes. DuckDB VSS HNSW indexes
 chunkhound/providers/database/duckdb_provider.py: E501 | # Detect dimensions from query embedding (reuse pattern from search_semantic)
 chunkhound/providers/database/duckdb_provider.py: E501 | # Embedding indexes are created per-table in _executor_ensure_embedding_table_exists()
-chunkhound/providers/database/duckdb_provider.py: E501 | # Extract dimensions from table name (e.g., "embeddings_1536" -> 1536)
 chunkhound/providers/database/duckdb_provider.py: E501 | # Get dimensions (should be consistent across all tables for same provider/model)
 chunkhound/providers/database/duckdb_provider.py: E501 | # Initialize embedding repository with provider reference for transaction awareness
 chunkhound/providers/database/duckdb_provider.py: E501 | # Prepend / so %/repo_a/% only matches repo_a as a complete directory component.
@@ -400,7 +398,6 @@ chunkhound/services/embedding_service.py: E501 | f"[{timestamp}] [ENTRY] Startin
 chunkhound/services/embedding_service.py: E501 | f"[{timestamp}] [TOP-LEVEL] Failed to generate embeddings (chunks: {len(chunk_sizes)}, total_chars: {total_chars}, max_chars: {max_size}): {e}\n"
 chunkhound/services/embedding_service.py: E501 | f"get_recommended_concurrency(), using default: {self._max_concurrent_batches}"
 chunkhound/services/embedding_service.py: E501 | max_concurrent_batches: Maximum concurrent batches (None = auto-detect from provider)
-chunkhound/services/embedding_service.py: F841 Local variable `table_name` is assigned to but never used | table_name = f"embeddings_{dims}"
 chunkhound/services/embedding_service.py: N806 Variable `MAX_CHUNKS_PER_BATCH` in function should be lowercase | MAX_CHUNKS_PER_BATCH = 300
 chunkhound/services/extraction/dev_cache.py: UP017 Use `datetime.UTC` alias | "created_at": datetime.now(timezone.utc).isoformat(),
 chunkhound/services/extraction/dev_cache.py: UP017 Use `datetime.UTC` alias | if timestamp.utcoffset() != timezone.utc.utcoffset(timestamp):
