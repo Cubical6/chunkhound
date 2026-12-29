@@ -155,10 +155,27 @@ Every line the fork changes in an upstream file can conflict at a later sync.
   open upstream pull requests on those files in the pull request under
   "Upstream check".
 - Put fork-only code, tooling and docs in files that do not exist upstream.
-- Do not reformat, rename or move upstream code.
+- Do not reformat, rename or move upstream code. The one exception is
+  `ruff format` in `chunkhound/` (see "Format" below).
 - Do not edit `CHANGELOG.md`. It stays as upstream wrote it; the fork's
   changes go in `CHANGELOG.fork.md` (below).
 - Never edit version strings.
+
+## Format
+
+All of `chunkhound/`, also the files that come from upstream, follows
+`ruff format` with the ruff version locked in `uv.lock`. Upstream does not
+format all of it, so expect sync conflicts where upstream changes a line that
+the fork only reformatted.
+
+```bash
+uv run ruff format chunkhound
+uv run ruff format --check chunkhound
+```
+
+Run the first command before you commit a change in `chunkhound/`, and after
+each upstream sync (see "Syncing upstream"). The check must report no files.
+Do not format code outside `chunkhound/` for this rule.
 
 ## Commands the fork keeps
 
@@ -215,24 +232,27 @@ git merge upstream/main
 ```
 
 1. Resolve conflicts. Upstream's version wins for code the fork did not change
-   on purpose. Where upstream fixed the same thing as a fork patch, take
-   upstream's implementation, drop the fork's and remove its entry from
+   on purpose; a change that only comes from `ruff format` is not one. Where
+   upstream fixed the same thing as a fork patch, take upstream's
+   implementation, drop the fork's and remove its entry from
    `CHANGELOG.fork.md`.
-2. Read what came in (`git log --oneline --first-parent origin/main..upstream/main`
+2. After the merge commit, run `uv run ruff format chunkhound` (see "Format")
+   and commit what it changes separately.
+3. Read what came in (`git log --oneline --first-parent origin/main..upstream/main`
    before the merge). For each open fork issue and fork branch, check whether
    upstream now covers it; close the issue or drop the branch if it does.
-3. Run the smoke suite locally and let CI run the Linux checks (see "Tests").
+4. Run the smoke suite locally and let CI run the Linux checks (see "Tests").
    When a test fails, check whether it also fails on upstream's `main` (its
    own CI runs, or the test run locally there): a failure that also occurs
    there belongs in a fork issue, not in the sync. Because the ruleset
    requires green CI, ask the user how to proceed with such a failure; do not
    change the ruleset to get around it.
-4. Open a pull request against the fork's `main` and leave it for the user to
+5. Open a pull request against the fork's `main` and leave it for the user to
    review. It is merged with a merge commit, by the user or on the user's
    explicit "merge #N": `gh pr merge <N> -R Cubical6/chunkhound --merge`.
    Never squash or rebase a sync: that discards the link to upstream's
    history, and the next sync then conflicts on everything again.
-5. After the merge, delete the sync branch (local and on `origin`) and its
+6. After the merge, delete the sync branch (local and on `origin`) and its
    worktree. Until then, keep both: the pull request still needs its branch.
 
 Upstream's `v*` tags stay local. They are needed there to derive the version,
