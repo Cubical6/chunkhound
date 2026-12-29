@@ -479,6 +479,7 @@ class SerialDatabaseProvider(ABC):
                     size_bytes=file.size_bytes,
                     mtime=file.mtime,
                     content_hash=file.content_hash,
+                    language=file.language,
                 )
                 existing_chunks = cast(
                     list[Chunk],
