@@ -50,6 +50,7 @@ wrote it.
 
 ## Fixed
 
+- **Comment names in code research** — `code_research` no longer spends symbol searches on made-up names of comments.
 - **OAuth gateway isolation** — Custom OAuth tokens are blocked from vendor hosts even when the URL is spelled differently, and misconfigured plugins no longer break built-in or other plugin logins.
 - **Deleted files are cleaned up after a Git worktree is removed** — After removing a linked worktree, the next scan can clean up its files and other deleted files without restarting ChunkHound.
 - **Map cites the import, not a comment above it** — `chunkhound map` now gives the line of the import, re-export or `require` itself. Before, it cited an earlier comment when that held the same text.
