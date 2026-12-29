@@ -398,6 +398,7 @@ def test_bad_plugin_gateway_does_not_block_oauth_logins(
     monkeypatch.setattr(Plugin, "name", name)
     monkeypatch.setattr(Plugin, "gateway", gateway)
     register(Plugin, _DummyOAuth)
+    caplog.set_level(logging.WARNING, logger="chunkhound.auth.resolve")
 
     assert type(resolve_auth(_custom_gateway_config())) is _DummyOAuth
     assert isinstance(
