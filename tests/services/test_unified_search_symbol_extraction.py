@@ -1,6 +1,7 @@
 """Tests for UnifiedSearch symbol extraction robustness."""
 
 import re
+from copy import deepcopy
 
 import pytest
 
@@ -25,13 +26,38 @@ async def test_extract_symbols_is_deterministic_first_seen_order() -> None:
     search = UnifiedSearch(db_services=None, embedding_manager=None)  # type: ignore[arg-type]
 
     chunks = [
-        {"symbol": "Beta"},
+        {"chunk_type": "comment", "symbol": "comment_line_15"},
+        {
+            "chunk_type": "comment",
+            "symbol": "moduledoc",
+            "name": "comment_name",
+            "metadata": {"kind": "function"},
+        },
+        {"chunk_type": "function", "symbol": "comment_line_15"},
+        {"chunk_type": "method", "symbol": "parse_line_7"},
+        {"chunk_type": "method", "symbol": "Buffer.Write"},
+        {
+            "chunk_type": "section",
+            "name": "Markdown heading",
+            "metadata": {"kind": "section"},
+        },
+        {"chunk_type": "array", "symbol": "return_line_12"},
+        {"symbol": "Alpha", "name": "Legacy name", "metadata": {"kind": "function"}},
         {"symbol": "Alpha"},
-        {"symbol": "Beta"},  # duplicate should be ignored
     ]
+    original_chunks = deepcopy(chunks)
 
     symbols = await search.extract_symbols_from_chunks(chunks)
-    assert symbols[:2] == ["Beta", "Alpha"]
+    assert symbols == [
+        "comment_line_15",
+        "parse_line_7",
+        "Buffer.Write",
+        "Markdown heading",
+        "return_line_12",
+        "Alpha",
+        "Legacy name",
+    ]
+    assert chunks == original_chunks
 
 
 @pytest.mark.asyncio
@@ -40,6 +66,13 @@ async def test_extract_symbols_handles_dict_parameters() -> None:
 
     chunks = [
         {
+            "chunk_type": "comment",
+            "symbol": "phpdoc_line_545",
+            "metadata": {
+                "parameters": [{"type": "CommentType", "name": "commentParam"}]
+            },
+        },
+        {
             "symbol": "AccessQuickLinkController",
             "metadata": {
                 "parameters": [
@@ -47,10 +80,19 @@ async def test_extract_symbols_handles_dict_parameters() -> None:
                     {"type": "Resource", "name": "$resource"},
                 ]
             },
-        }
+        },
     ]
 
     symbols = await search.extract_symbols_from_chunks(chunks)
+    assert symbols == [
+        "commentParam",
+        "AccessQuickLinkController",
+        "$request",
+        "$resource",
+        "CommentType",
+        "Request",
+        "Resource",
+    ]
     assert "AccessQuickLinkController" in symbols
     assert "$request" in symbols
     assert "$resource" in symbols

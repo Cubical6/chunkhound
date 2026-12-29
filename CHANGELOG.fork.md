@@ -50,6 +50,7 @@ wrote it.
 
 ## Fixed
 
+- **Comment names in code research** — `code_research` no longer spends symbol searches on made-up names of comments.
 - **Research facts keep file citations when the URL is a placeholder** — Code research, web research, and `chunkhound map` keep facts with a supplied file and line citation when the model uses `N/A` or `null` to mean no URL.
 - **Research facts stay tied to supplied files** — Code research, web research, and `chunkhound map` no longer pass on a fact that names a file path outside the material it was extracted from, and log a warning when the fact is skipped.
 - **OAuth gateway isolation** — Custom OAuth tokens are blocked from vendor hosts even when the URL is spelled differently, and misconfigured plugins no longer break built-in or other plugin logins.
