@@ -176,9 +176,7 @@ class LLMCapabilityStore:
                 f"{self._path.name}.{os.getpid()}.{time.time_ns()}.tmp"
             )
             try:
-                temporary_path.write_text(
-                    json.dumps(payload) + "\n", encoding="utf-8"
-                )
+                temporary_path.write_text(json.dumps(payload) + "\n", encoding="utf-8")
                 os.replace(temporary_path, self._path)
             finally:
                 temporary_path.unlink(missing_ok=True)

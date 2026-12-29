@@ -185,7 +185,9 @@ def add_map_subparser(subparsers: Any) -> argparse.ArgumentParser:
                 help=help_text,
             )
             map_parser.add_argument(
-                f"--no-{name}", dest=name, action="store_false",
+                f"--no-{name}",
+                dest=name,
+                action="store_false",
                 help=f"Disable {name} output.",
             )
 

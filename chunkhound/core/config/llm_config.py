@@ -82,9 +82,7 @@ class _LLMEnvSettingsSource(EnvSettingsSource):
         decoded = _decode_output_limit_source_value(field_name, value)
         if decoded is not value:
             return decoded
-        return super().prepare_field_value(
-            field_name, field, value, value_is_complex
-        )
+        return super().prepare_field_value(field_name, field, value, value_is_complex)
 
 
 class _LLMDotEnvSettingsSource(DotEnvSettingsSource):
@@ -100,9 +98,7 @@ class _LLMDotEnvSettingsSource(DotEnvSettingsSource):
         decoded = _decode_output_limit_source_value(field_name, value)
         if decoded is not value:
             return decoded
-        return super().prepare_field_value(
-            field_name, field, value, value_is_complex
-        )
+        return super().prepare_field_value(field_name, field, value, value_is_complex)
 
 
 class _LLMSecretsSettingsSource(SecretsSettingsSource):
@@ -118,9 +114,7 @@ class _LLMSecretsSettingsSource(SecretsSettingsSource):
         decoded = _decode_output_limit_source_value(field_name, value)
         if decoded is not value:
             return decoded
-        return super().prepare_field_value(
-            field_name, field, value, value_is_complex
-        )
+        return super().prepare_field_value(field_name, field, value, value_is_complex)
 
 
 NO_KEY_PROVIDERS: tuple[str, ...] = (
@@ -271,9 +265,7 @@ def parse_oauth_option_args(items: list[str]) -> dict[str, str]:
         key, separator, value = item.partition("=")
         key = key.strip()
         if not separator or not key:
-            raise ValueError(
-                f"--llm-oauth-option expects KEY=VALUE, got {item!r}"
-            )
+            raise ValueError(f"--llm-oauth-option expects KEY=VALUE, got {item!r}")
         options[key] = value
     return options
 
@@ -323,9 +315,7 @@ class LLMConfig(BaseSettings):
             _LLMDotEnvSettingsSource(
                 settings_cls,
                 env_file=getattr(dotenv_settings, "env_file", None),
-                env_file_encoding=getattr(
-                    dotenv_settings, "env_file_encoding", None
-                ),
+                env_file_encoding=getattr(dotenv_settings, "env_file_encoding", None),
             ),
             _LLMSecretsSettingsSource(
                 settings_cls,

@@ -4,7 +4,7 @@ Generates comprehensive analysis from BFS exploration results.
 """
 
 _FOLLOW_UP_FRAMING = (
-    '\n\nNote: This is a follow-up question. '
+    "\n\nNote: This is a follow-up question. "
     'The previous query was: "{previous_query}"\n'
     "Interpret the current query in the context of this previous topic."
 )

@@ -429,8 +429,10 @@ class DuckDBEmbeddingRepository:
             total_inserted = 0
             start_time = time.time()
             dropped_indexes: list[dict[str, Any]] = []
-            if use_hnsw_optimization and self._provider_instance and hasattr(
-                self._provider_instance, "get_existing_vector_indexes"
+            if (
+                use_hnsw_optimization
+                and self._provider_instance
+                and hasattr(self._provider_instance, "get_existing_vector_indexes")
             ):
                 try:
                     get_indexes = self._provider_instance.get_existing_vector_indexes

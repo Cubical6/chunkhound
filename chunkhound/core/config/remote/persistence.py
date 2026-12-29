@@ -106,7 +106,6 @@ def backup_and_write(target: Path, working_copy: dict[str, Any]) -> None:
         )
     except OSError as exc:
         sys.stderr.write(
-            f"remote-config: fatal — write {target} failed "
-            f"(errno={exc.errno}): {exc}\n"
+            f"remote-config: fatal — write {target} failed (errno={exc.errno}): {exc}\n"
         )
         sys.exit(1)

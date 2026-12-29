@@ -126,8 +126,7 @@ def _build_context_lines(query: str, previous_query: str | None) -> str:
     if previous_query:
         previous_query = _strip_prompt_tags(previous_query)
         return (
-            f"<query>{query}</query>\n"
-            f"<previous_query>{previous_query}</previous_query>"
+            f"<query>{query}</query>\n<previous_query>{previous_query}</previous_query>"
         )
     return f"<query>{query}</query>"
 
@@ -188,8 +187,7 @@ async def expand_web_queries(
                 "type": "array",
                 "items": {"type": "string"},
                 "description": (
-                    f"Array of exactly {_NUM_WEB_QUERIES} "
-                    "DuckDuckGo search queries"
+                    f"Array of exactly {_NUM_WEB_QUERIES} DuckDuckGo search queries"
                 ),
             },
         },

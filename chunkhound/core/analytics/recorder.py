@@ -145,9 +145,7 @@ def redact_action_fields(
     stays independently unit-testable."""
     if save_sensitive_data:
         return fields
-    return {
-        k: (None if k in SENSITIVE_ACTION_FIELDS else v) for k, v in fields.items()
-    }
+    return {k: (None if k in SENSITIVE_ACTION_FIELDS else v) for k, v in fields.items()}
 
 
 def start_command(

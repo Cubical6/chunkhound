@@ -632,7 +632,9 @@ Output JSON with queries array."""
         Returns:
             Deduplicated chunks
         """
-        return deduplicate_chunks(query_results, score_field="similarity", log_prefix="Exploration dedup")
+        return deduplicate_chunks(
+            query_results, score_field="similarity", log_prefix="Exploration dedup"
+        )
 
     def _merge_coverage(
         self, covered_chunks: list[dict], exploration_chunks: list[dict]
@@ -647,5 +649,8 @@ Output JSON with queries array."""
             Merged and deduplicated chunks
         """
         return merge_chunk_lists(
-            covered_chunks, exploration_chunks, score_fn=get_unified_score, log_prefix="Exploration merge"
+            covered_chunks,
+            exploration_chunks,
+            score_fn=get_unified_score,
+            log_prefix="Exploration merge",
         )

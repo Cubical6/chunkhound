@@ -175,7 +175,7 @@ def _run_git_ls_files(
 
     The fourth element is True when any `git ls-files` invocation failed: the
     listing is then incomplete, and callers must not treat the missing paths
-    as deleted. """
+    as deleted."""
     repo_root = repo_root.resolve()
     # Tracked files
     tracked = []

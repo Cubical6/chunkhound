@@ -364,12 +364,10 @@ class AntigravityCLIProvider(BaseCLIProvider):
                     for marker in self.UNSUPPORTED_FLAG_MARKERS
                 ):
                     hint = (
-                        "Antigravity CLI 1.1.9 or newer is required; "
-                        "run `agy update`."
+                        "Antigravity CLI 1.1.9 or newer is required; run `agy update`."
                     )
                 message = (
-                    f"Antigravity CLI command failed "
-                    f"(exit code {process.returncode})"
+                    f"Antigravity CLI command failed (exit code {process.returncode})"
                 )
                 if hint:
                     message = f"{message}. {hint}"

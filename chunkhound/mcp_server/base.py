@@ -278,7 +278,11 @@ class MCPServerBase(ABC):
     @staticmethod
     def _is_authoritative_fresh_instance_resync_outcome(outcome: str | None) -> bool:
         return outcome in {
-            "success", "complete", "up_to_date", "partial", "embeddings_disabled"
+            "success",
+            "complete",
+            "up_to_date",
+            "partial",
+            "embeddings_disabled",
         }
 
     def _should_skip_initial_scan_for_startup_fresh_instance(self) -> bool:

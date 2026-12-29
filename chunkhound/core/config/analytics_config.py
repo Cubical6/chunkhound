@@ -113,7 +113,9 @@ class AnalyticsConfig(BaseModel):
         if anonymize := os.getenv("CHUNKHOUND_ANALYTICS__ANONYMIZE"):
             config["anonymize"] = anonymize.strip().lower()
 
-        if save_sensitive_data := os.getenv("CHUNKHOUND_ANALYTICS__SAVE_SENSITIVE_DATA"):
+        if save_sensitive_data := os.getenv(
+            "CHUNKHOUND_ANALYTICS__SAVE_SENSITIVE_DATA"
+        ):
             config["save_sensitive_data"] = save_sensitive_data.lower() in (
                 "true",
                 "1",

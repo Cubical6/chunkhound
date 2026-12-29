@@ -85,7 +85,9 @@ _ATTRIBUTE_NODE_TYPES = frozenset({"attribute"})
 # Braces holding ``Prop = value`` are an object initializer, not a collection one.
 _OBJECT_INITIALIZER_NODE_TYPES = frozenset({"assignment_expression"})
 # Loops whose ``right`` field is a value whose type gets enumerated.
-_ITERATION_NODE_TYPES = frozenset({"foreach_statement", "for_each_statement", "enhanced_for_statement"})
+_ITERATION_NODE_TYPES = frozenset(
+    {"foreach_statement", "for_each_statement", "enhanced_for_statement"}
+)
 _METHOD_REFERENCE_NODE_TYPES = frozenset({"method_reference"})
 # Expanding a macro runs its body, and the module declaring it is a real dependency.
 _MACRO_INVOCATION_NODE_TYPES = frozenset({"macro_invocation"})
@@ -95,11 +97,20 @@ _JSX_ELEMENT_NODE_TYPES = frozenset({"jsx_opening_element", "jsx_self_closing_el
 # name is a site of its own.
 _DECORATOR_NODE_TYPES = frozenset({"decorator"})
 # Everything a grammar writes above a declaration to decorate it.
-_DECORATION_NODE_TYPES = frozenset({"decorator", "annotation", "marker_annotation", "attribute_list"})
+_DECORATION_NODE_TYPES = frozenset(
+    {"decorator", "annotation", "marker_annotation", "attribute_list"}
+)
 _DECORATOR_NAME_NODE_TYPES = frozenset({"identifier", "attribute", "member_expression"})
 # Values that are functions: ``const f = () => ...`` is as callable a target as a declared function.
 _FUNCTION_LITERAL_NODE_TYPES = frozenset(
-    {"arrow_function", "function_expression", "function", "generator_function", "lambda", "func_literal"}
+    {
+        "arrow_function",
+        "function_expression",
+        "function",
+        "generator_function",
+        "lambda",
+        "func_literal",
+    }
 )
 # ``receiver.member``, in every grammar's spelling.
 _MEMBER_ACCESS_NODE_TYPES = frozenset(
@@ -116,7 +127,12 @@ _MEMBER_ACCESS_NODE_TYPES = frozenset(
 _BASE_RECEIVER_NODE_TYPES = frozenset({"super", "base"})
 # A member is written, not read, as the ``left`` of one of these.
 _ASSIGNMENT_NODE_TYPES = frozenset(
-    {"assignment", "assignment_expression", "augmented_assignment", "augmented_assignment_expression"}
+    {
+        "assignment",
+        "assignment_expression",
+        "augmented_assignment",
+        "augmented_assignment_expression",
+    }
 )
 # A member named in a type is not read at run time: ``ReturnType<typeof api.load>``, ``x: mod.Base``.
 _TYPE_POSITION_NODE_TYPES = frozenset({"type", "type_annotation", "type_query"})
@@ -150,7 +166,14 @@ _GENERIC_TYPE_NODE_TYPES = frozenset({"generic_name", "generic_type"})
 # A body the grammar leaves as an unparsed token sequence: Rust hands a macro's
 # arguments over whole rather than parsing the calls written in them.
 _OPAQUE_ARGUMENT_NODE_TYPES = frozenset({"token_tree"})
-_CALL_TARGET_FIELD_NAMES = ("function", "constructor", "name", "field", "property", "attribute")
+_CALL_TARGET_FIELD_NAMES = (
+    "function",
+    "constructor",
+    "name",
+    "field",
+    "property",
+    "attribute",
+)
 _CONSTRUCTOR_FIELD_NAMES = ("type", "name")
 _ARGUMENT_NODE_TYPES = frozenset({"argument"})
 # Node types that bind a name to a value, and the field the value sits in. C#'s declarator
@@ -172,7 +195,13 @@ _VALUE_FIELD_BY_BINDING = {
 _FUNCTION_VALUE_HOLDER_NODE_TYPES = frozenset(_VALUE_FIELD_BY_BINDING) | {"pair"}
 # What a ``return``, a ``yield`` or C#'s expression body hands back is passed as a value.
 _VALUE_BODY_NODE_TYPES = frozenset(
-    {"return_statement", "return_expression", "yield", "yield_expression", "arrow_expression_clause"}
+    {
+        "return_statement",
+        "return_expression",
+        "yield",
+        "yield_expression",
+        "arrow_expression_clause",
+    }
 )
 _NAME_SHAPED_NODE_TYPES = frozenset(
     {
@@ -202,7 +231,9 @@ _RUNTIME_TYPE_FIELDS = {
     "let_condition": "pattern",
     "let_declaration": "pattern",
 }
-_RUNTIME_TYPE_GROUPS = frozenset({"catch_type", "match_pattern", "type_test", "constant_pattern", "case_pattern"})
+_RUNTIME_TYPE_GROUPS = frozenset(
+    {"catch_type", "match_pattern", "type_test", "constant_pattern", "case_pattern"}
+)
 # Why: Rust spells a pattern binding in lower case and a unit variant or constant in upper case.
 _LOWERCASE_BINDING_SUFFIXES = frozenset({".rs"})
 _TYPE_TEST_OPERATORS = frozenset({"instanceof", "is", "!is"})
@@ -258,14 +289,30 @@ _VALUE_GROUP_NODE_TYPES = frozenset(
     }
 )
 _TYPE_DECLARATION_NODE_TYPES = frozenset(
-    {"class_definition", "class_declaration", "interface_declaration", "record_declaration", "struct_declaration", "object_declaration"}
+    {
+        "class_definition",
+        "class_declaration",
+        "interface_declaration",
+        "record_declaration",
+        "struct_declaration",
+        "object_declaration",
+    }
 )
 _BASE_LIST_NODE_TYPES = frozenset(
-    {"base_list", "superclass", "super_interfaces", "extends_interfaces",
-     "extends_type_clause", "base_clause", "class_interface_clause"}
+    {
+        "base_list",
+        "superclass",
+        "super_interfaces",
+        "extends_interfaces",
+        "extends_type_clause",
+        "base_clause",
+        "class_interface_clause",
+    }
 )
 # C# declarations csharp-ls reports as document symbols, and the LSP kind it gives each.
-_CSHARP_NAMESPACE_NODE_TYPES = frozenset({"namespace_declaration", "file_scoped_namespace_declaration"})
+_CSHARP_NAMESPACE_NODE_TYPES = frozenset(
+    {"namespace_declaration", "file_scoped_namespace_declaration"}
+)
 _CSHARP_SYMBOL_KINDS: dict[str, int] = {
     "class_declaration": NodeType.CLASS,
     "record_declaration": NodeType.CLASS,
@@ -286,7 +333,9 @@ _CSHARP_SYMBOL_KINDS: dict[str, int] = {
     "operator_declaration": NodeType.OPERATOR,
     "conversion_operator_declaration": NodeType.OPERATOR,
 }
-_CSHARP_PARAMETER_LIST_NODE_TYPES = frozenset({"parameter_list", "bracketed_parameter_list"})
+_CSHARP_PARAMETER_LIST_NODE_TYPES = frozenset(
+    {"parameter_list", "bracketed_parameter_list"}
+)
 _CSHARP_TYPE_SYMBOL_NODE_TYPES = frozenset(
     {
         "class_declaration",
@@ -324,7 +373,12 @@ _CSHARP_UNNAMED_MEMBER_NODE_TYPES = frozenset(
 # primary-constructor call, whose ``type`` field is the base itself.
 _BASE_GROUP_NODE_TYPES = frozenset({"type_list"})
 _MEMBER_DECLARATION_NODE_TYPES = frozenset(
-    {"method_declaration", "property_declaration", "indexer_declaration", "event_declaration"}
+    {
+        "method_declaration",
+        "property_declaration",
+        "indexer_declaration",
+        "event_declaration",
+    }
 )
 # Conditional-compilation lines, blanked (not removed) so byte offsets survive.
 # Restricted to languages where ``#`` opens a directive rather than a comment.
@@ -401,14 +455,19 @@ class ParsedSource:
         if prefix.isascii():
             return point.row, point.column
         return point.row, sum(
-            2 if ord(char) > _MAX_SINGLE_UTF16_UNIT_CODE_POINT else 1 for char in prefix.decode("utf8", "replace")
+            2 if ord(char) > _MAX_SINGLE_UTF16_UNIT_CODE_POINT else 1
+            for char in prefix.decode("utf8", "replace")
         )
 
     def byte_column(self, line: int, character: int) -> int:
         """The tree-sitter column that the LSP *character* of *line* falls at."""
         if not self.line_starts or line >= len(self.line_starts):
             return character
-        end = self.line_starts[line + 1] if line + 1 < len(self.line_starts) else len(self.content)
+        end = (
+            self.line_starts[line + 1]
+            if line + 1 < len(self.line_starts)
+            else len(self.content)
+        )
         raw = self.content[self.line_starts[line] : end]
         if raw.isascii():
             return character
@@ -419,7 +478,6 @@ class ParsedSource:
             units += 2 if ord(char) > _MAX_SINGLE_UTF16_UNIT_CODE_POINT else 1
             column += len(char.encode("utf8"))
         return column + max(0, character - units)
-
 
 
 @dataclass(frozen=True)
@@ -483,7 +541,9 @@ class SourceInspector:
             content = self._read_file_bytes(file_path)
             if content is None:
                 return None
-            self._file_content_cache[file_key] = content.decode(errors="replace").splitlines()
+            self._file_content_cache[file_key] = content.decode(
+                errors="replace"
+            ).splitlines()
         return self._file_content_cache[file_key]
 
     def declared_name_at(self, file_path: Path, line: int, character: int) -> str:
@@ -496,7 +556,9 @@ class SourceInspector:
         if parsed is None:
             return ""
         row, column = line, parsed.byte_column(line, character)
-        name = parsed.tree.root_node.named_descendant_for_point_range((row, column), (row, column))
+        name = parsed.tree.root_node.named_descendant_for_point_range(
+            (row, column), (row, column)
+        )
         declaration = name.parent if name is not None else None
         if (
             name is None
@@ -521,12 +583,18 @@ class SourceInspector:
         usage_index = self._usage_index(Path(site.file))
         if usage_index is None:
             return False
-        return (site.line - 1, site.column - 1) in usage_index.construction_start_positions
+        return (
+            site.line - 1,
+            site.column - 1,
+        ) in usage_index.construction_start_positions
 
     def names_base_member(self, site: CallSite) -> bool:
         """Whether *site* names its member on the base class -- ``super.m()``, ``super.m.apply(...)`` -- so no override runs."""
         usage_index = self._usage_index(Path(site.file))
-        return usage_index is not None and (site.lsp_line, site.lsp_column) in usage_index.base_member_positions
+        return (
+            usage_index is not None
+            and (site.lsp_line, site.lsp_column) in usage_index.base_member_positions
+        )
 
     def find_call_sites(self, file_path: Path) -> list[CallSite]:
         """Find definition-query positions for identifiers used at call sites."""
@@ -544,7 +612,11 @@ class SourceInspector:
             if pos in seen:
                 continue
             seen.add(pos)
-            sites.append(CallSite.from_lsp_position(file=str(file_path), line=pos[0], column=pos[1]))
+            sites.append(
+                CallSite.from_lsp_position(
+                    file=str(file_path), line=pos[0], column=pos[1]
+                )
+            )
         return sites
 
     def find_collection_initializer_sites(self, file_path: Path) -> list[CallSite]:
@@ -561,11 +633,15 @@ class SourceInspector:
         sites: list[CallSite] = []
         seen: set[tuple[int, int]] = set()
         for node in self._walk(parsed.tree.root_node):
-            if node.type not in _CONSTRUCTOR_NODE_TYPES | _IMPLICIT_CONSTRUCTOR_NODE_TYPES:
+            if (
+                node.type
+                not in _CONSTRUCTOR_NODE_TYPES | _IMPLICIT_CONSTRUCTOR_NODE_TYPES
+            ):
                 continue
             initializer = node.child_by_field_name("initializer")
             if initializer is None or not any(
-                child.type not in _OBJECT_INITIALIZER_NODE_TYPES for child in initializer.named_children
+                child.type not in _OBJECT_INITIALIZER_NODE_TYPES
+                for child in initializer.named_children
             ):
                 continue
             target = self._call_target_node(node)
@@ -575,7 +651,11 @@ class SourceInspector:
             if position in seen:
                 continue
             seen.add(position)
-            sites.append(CallSite.from_lsp_position(file=str(file_path), line=position[0], column=position[1]))
+            sites.append(
+                CallSite.from_lsp_position(
+                    file=str(file_path), line=position[0], column=position[1]
+                )
+            )
         return sites
 
     def find_iterated_expression_sites(self, file_path: Path) -> list[CallSite]:
@@ -601,7 +681,11 @@ class SourceInspector:
             if position in seen:
                 continue
             seen.add(position)
-            sites.append(CallSite.from_lsp_position(file=str(file_path), line=position[0], column=position[1]))
+            sites.append(
+                CallSite.from_lsp_position(
+                    file=str(file_path), line=position[0], column=position[1]
+                )
+            )
         return sites
 
     def identifier_at(self, file_path: Path, line: int, character: int) -> str | None:
@@ -610,12 +694,16 @@ class SourceInspector:
         if parsed is None:
             return None
         column = parsed.byte_column(line, character)
-        node = parsed.tree.root_node.descendant_for_point_range((line, column), (line, column))
+        node = parsed.tree.root_node.descendant_for_point_range(
+            (line, column), (line, column)
+        )
         if node is None or node.start_point != (line, column) or node.child_count:
             return None
         return parsed.content[node.start_byte : node.end_byte].decode("utf8", "replace")
 
-    def declares_function_value(self, file_path: Path, line: int, character: int) -> bool:
+    def declares_function_value(
+        self, file_path: Path, line: int, character: int
+    ) -> bool:
         """Whether the declaration at this position is a name bound to a function literal.
 
         Why: ``const handler = () => ...`` is a callable target a server reports as a
@@ -623,12 +711,16 @@ class SourceInspector:
         """
         return (line, character) in self.function_values(file_path)
 
-    def function_values(self, file_path: Path) -> dict[tuple[int, int], tuple[int, int]]:
+    def function_values(
+        self, file_path: Path
+    ) -> dict[tuple[int, int], tuple[int, int]]:
         """Each name the file binds to a function literal, mapped to where that literal starts."""
         usage_index = self._usage_index(file_path)
         return usage_index.function_values if usage_index is not None else {}
 
-    def overload_implementations(self, file_path: Path) -> dict[tuple[int, int], tuple[int, int]]:
+    def overload_implementations(
+        self, file_path: Path
+    ) -> dict[tuple[int, int], tuple[int, int]]:
         """Each overload signature the file declares, by its name's position, to where its implementation is named."""
         usage_index = self._usage_index(file_path)
         return usage_index.overload_implementations if usage_index is not None else {}
@@ -636,9 +728,14 @@ class SourceInspector:
     def declares_setter(self, file_path: Path, line: int, character: int) -> bool:
         """Whether the name declared at this position is a setter, which writing the member calls."""
         usage_index = self._usage_index(file_path)
-        return usage_index is not None and (line, character) in usage_index.setter_positions
+        return (
+            usage_index is not None
+            and (line, character) in usage_index.setter_positions
+        )
 
-    def attribution_position(self, file_path: Path, line: int, character: int) -> tuple[int, int]:
+    def attribution_position(
+        self, file_path: Path, line: int, character: int
+    ) -> tuple[int, int]:
         """The position that decides which declaration a call written here belongs to.
 
         Why: a decorator, annotation or attribute runs where it is written but belongs to the
@@ -648,17 +745,23 @@ class SourceInspector:
         if parsed is None:
             return (line, character)
         row, column = line, parsed.byte_column(line, character)
-        node = self._smallest_named_node_covering_range(parsed.tree.root_node, row, column, column)
+        node = self._smallest_named_node_covering_range(
+            parsed.tree.root_node, row, column, column
+        )
         while node is not None and node.type not in _DECORATION_NODE_TYPES:
             node = node.parent
         while node is not None and node.parent is not None:
-            declared = self._declared_name(node.parent) or self._following_declaration_name(node)
+            declared = self._declared_name(
+                node.parent
+            ) or self._following_declaration_name(node)
             if declared is not None:
                 return parsed.lsp_position(declared.start_point)
             node = node.parent
         return (line, character)
 
-    def receivers_of(self, file_path: Path, sites: list[CallSite]) -> dict[tuple[int, int], tuple[CallSite, str]]:
+    def receivers_of(
+        self, file_path: Path, sites: list[CallSite]
+    ) -> dict[tuple[int, int], tuple[CallSite, str]]:
         """The *sites* that call ``receiver.member(...)`` on a bare-name receiver, by the receiver's position.
 
         Why: when the member's own definition leaves the repository -- an object typed as
@@ -673,7 +776,9 @@ class SourceInspector:
         for node in self._walk(parsed.tree.root_node):
             if node.type not in _CALL_NODE_TYPES:
                 continue
-            access = node.child_by_field_name("function") or node.child_by_field_name("name")
+            access = node.child_by_field_name("function") or node.child_by_field_name(
+                "name"
+            )
             if access is None or access.type not in _MEMBER_ACCESS_NODE_TYPES:
                 continue
             receiver = access.child_by_field_name("object")
@@ -682,7 +787,9 @@ class SourceInspector:
                 continue
             site = wanted.get(parsed.lsp_position(member.start_point))
             if site is not None:
-                name = parsed.content[member.start_byte : member.end_byte].decode("utf8", "replace")
+                name = parsed.content[member.start_byte : member.end_byte].decode(
+                    "utf8", "replace"
+                )
                 receivers[parsed.lsp_position(receiver.start_point)] = (site, name)
         return receivers
 
@@ -711,7 +818,11 @@ class SourceInspector:
                 if pos in seen:
                     continue
                 seen.add(pos)
-                sites.append(CallSite.from_lsp_position(file=str(file_path), line=pos[0], column=pos[1]))
+                sites.append(
+                    CallSite.from_lsp_position(
+                        file=str(file_path), line=pos[0], column=pos[1]
+                    )
+                )
         return sites
 
     def find_runtime_reference_sites(self, file_path: Path) -> list[CallSite]:
@@ -731,16 +842,24 @@ class SourceInspector:
             elif node.type in _RUNTIME_TYPE_GROUPS:
                 operands = [node]
             elif node.type == "catch_block":
-                operands = [child for child in node.named_children if child.type == "user_type"]
-            elif node.type in {"binary_expression", "check_expression", "is_expression"} and any(
-                child.type in _TYPE_TEST_OPERATORS for child in node.children
-            ):
+                operands = [
+                    child for child in node.named_children if child.type == "user_type"
+                ]
+            elif node.type in {
+                "binary_expression",
+                "check_expression",
+                "is_expression",
+            } and any(child.type in _TYPE_TEST_OPERATORS for child in node.children):
                 operands = node.named_children[-1:]
             else:
                 continue
             for operand in operands:
                 for name in self._runtime_reference_names(operand):
-                    if lowercase_bindings and name.type == "identifier" and not (name.text or b"")[:1].isupper():
+                    if (
+                        lowercase_bindings
+                        and name.type == "identifier"
+                        and not (name.text or b"")[:1].isupper()
+                    ):
                         continue
                     target = self._select_query_node(name)
                     if target is not None:
@@ -750,7 +869,9 @@ class SourceInspector:
             for line, column in sorted(positions)
         ]
 
-    def find_member_sites(self, file_path: Path, names: Collection[str]) -> tuple[list[CallSite], list[CallSite]]:
+    def find_member_sites(
+        self, file_path: Path, names: Collection[str]
+    ) -> tuple[list[CallSite], list[CallSite]]:
         """Positions of the members read, and of the members written, under one of *names*.
 
         Why: reading a property runs its getter and writing one its setter, and a method read
@@ -774,7 +895,10 @@ class SourceInspector:
             member = self._select_query_node(node)
             if (
                 member is None
-                or parsed.content[member.start_byte : member.end_byte].decode("utf8", "replace") not in names
+                or parsed.content[member.start_byte : member.end_byte].decode(
+                    "utf8", "replace"
+                )
+                not in names
             ):
                 continue
             pos = parsed.lsp_position(member.start_point)
@@ -785,18 +909,32 @@ class SourceInspector:
                 and parent.child_by_field_name("left") == node
             )
             (writes if written else reads).append(
-                CallSite.from_lsp_position(file=str(file_path), line=pos[0], column=pos[1])
+                CallSite.from_lsp_position(
+                    file=str(file_path), line=pos[0], column=pos[1]
+                )
             )
         return reads, writes
 
     def _method_group_candidates(self, node: TreeSitterNode) -> list[TreeSitterNode]:
         """Names in a position where naming something callable passes it as a value."""
         if node.type in _CALLABLE_USAGE_ANCESTORS and self._parent_is_call_like(node):
-            return [name for child in node.named_children for name in self._value_names(child)]
+            return [
+                name
+                for child in node.named_children
+                for name in self._value_names(child)
+            ]
 
-        if node.type == "jsx_expression" and node.parent is not None and node.parent.type == "jsx_attribute":
+        if (
+            node.type == "jsx_expression"
+            and node.parent is not None
+            and node.parent.type == "jsx_attribute"
+        ):
             # ``onClick={handler}`` passes the handler exactly as an argument would.
-            return [name for child in node.named_children for name in self._value_names(child)]
+            return [
+                name
+                for child in node.named_children
+                for name in self._value_names(child)
+            ]
 
         field = _VALUE_FIELD_BY_BINDING.get(node.type)
         if field is not None:
@@ -820,7 +958,9 @@ class SourceInspector:
             return []
         if node.type == "class_pattern":
             return node.named_children[:1] + [
-                name for child in node.named_children[1:] for name in self._runtime_reference_names(child)
+                name
+                for child in node.named_children[1:]
+                for name in self._runtime_reference_names(child)
             ]
         if node.type == "keyword_pattern":
             held = node.named_children[1:]
@@ -831,9 +971,17 @@ class SourceInspector:
         elif node.type == "struct_pattern":
             held = node.children_by_field_name("type")
             # Nested variants are dependencies too, but field names and bindings are not.
-            held += [child for child in node.named_children if child.type.endswith("_pattern")]
+            held += [
+                child
+                for child in node.named_children
+                if child.type.endswith("_pattern")
+            ]
         elif node.type in _RUNTIME_REFERENCE_WRAPPERS:
-            held = [child for child in node.named_children if child != node.child_by_field_name("condition")]
+            held = [
+                child
+                for child in node.named_children
+                if child != node.child_by_field_name("condition")
+            ]
         else:
             return []
         return [name for child in held for name in self._runtime_reference_names(child)]
@@ -898,13 +1046,20 @@ class SourceInspector:
         if parser is None:
             return None
 
-        parsed = ParsedSource(content=content, tree=self._parse_tree(parser, content, file_path.suffix.lower()))
+        parsed = ParsedSource(
+            content=content,
+            tree=self._parse_tree(parser, content, file_path.suffix.lower()),
+        )
         if parsed.tree.root_node.has_error and file_key not in self._parse_error_files:
             errors = _error_node_count(parsed.tree)
             self._parse_error_files[file_key] = errors
             # Why not fatal: syntax newer than the bundled grammar should cost the calls inside
             # the error, not the whole run; the warning keeps that loss visible.
-            logger.warning("Parsed %s with %d error node(s); calls inside them are not seen", file_path, errors)
+            logger.warning(
+                "Parsed %s with %d error node(s); calls inside them are not seen",
+                file_path,
+                errors,
+            )
         self._parsed_cache[file_key] = parsed
         self._parsed_nodes += parsed.tree.root_node.descendant_count
         self._evict_trees()
@@ -937,7 +1092,9 @@ class SourceInspector:
 
     def _evict_trees(self) -> None:
         """Drop least-recently-parsed trees until the node budget is met."""
-        while self._parsed_nodes > self._tree_node_budget and len(self._parsed_cache) > 1:
+        while (
+            self._parsed_nodes > self._tree_node_budget and len(self._parsed_cache) > 1
+        ):
             _, evicted = self._parsed_cache.popitem(last=False)
             self._parsed_nodes -= evicted.tree.root_node.descendant_count
             self._trees_evicted += 1
@@ -960,7 +1117,9 @@ class SourceInspector:
             binding = self._function_value_binding(node)
             if binding is not None:
                 name, literal = binding
-                function_values[parsed.lsp_position(name.start_point)] = parsed.lsp_position(literal.start_point)
+                function_values[parsed.lsp_position(name.start_point)] = (
+                    parsed.lsp_position(literal.start_point)
+                )
 
             setter = self._setter_name(node)
             if setter is not None:
@@ -969,16 +1128,22 @@ class SourceInspector:
             overload = self._overload_implementation(node)
             if overload is not None:
                 signature, implementation = overload
-                overload_implementations[parsed.lsp_position(signature.start_point)] = parsed.lsp_position(
-                    implementation.start_point
+                overload_implementations[parsed.lsp_position(signature.start_point)] = (
+                    parsed.lsp_position(implementation.start_point)
                 )
 
             target = self._call_target_node(node)
             if target is not None and self._runs_a_constructor(node):
-                construction_start_positions.add(parsed.lsp_position(target.start_point))
+                construction_start_positions.add(
+                    parsed.lsp_position(target.start_point)
+                )
 
             # Named as a member access, or by a call that holds its receiver itself (``parent::m()``).
-            member = self._select_query_node(node) if node.type in _MEMBER_ACCESS_NODE_TYPES else None
+            member = (
+                self._select_query_node(node)
+                if node.type in _MEMBER_ACCESS_NODE_TYPES
+                else None
+            )
             if node.type in _CALL_NODE_TYPES:
                 member = target
             if member is not None and self._names_base_receiver(node):
@@ -994,32 +1159,57 @@ class SourceInspector:
         self._usage_index_cache[file_key] = usage_index
         return usage_index
 
-    def _function_value_binding(self, node: TreeSitterNode) -> tuple[TreeSitterNode, TreeSitterNode] | None:
+    def _function_value_binding(
+        self, node: TreeSitterNode
+    ) -> tuple[TreeSitterNode, TreeSitterNode] | None:
         """The name a binding declares and the function literal it binds that name to, when it binds one."""
         if node.type not in _FUNCTION_VALUE_HOLDER_NODE_TYPES:
             return None
-        value = node.child_by_field_name(_VALUE_FIELD_BY_BINDING.get(node.type, "value"))
+        value = node.child_by_field_name(
+            _VALUE_FIELD_BY_BINDING.get(node.type, "value")
+        )
         # Go wraps both sides of a declaration in an expression_list even when it holds one.
-        if value is not None and value.type in _VALUE_GROUP_NODE_TYPES and len(value.named_children) == 1:
+        if (
+            value is not None
+            and value.type in _VALUE_GROUP_NODE_TYPES
+            and len(value.named_children) == 1
+        ):
             value = value.named_children[0]
         # ``var a = (M.a = function () {})`` binds both names to the one literal.
-        while value is not None and (value.type == "parenthesized_expression" or value.type in _VALUE_FIELD_BY_BINDING):
+        while value is not None and (
+            value.type == "parenthesized_expression"
+            or value.type in _VALUE_FIELD_BY_BINDING
+        ):
             if value.type == "parenthesized_expression":
                 value = value.named_children[0] if value.named_children else None
             else:
                 value = value.child_by_field_name(_VALUE_FIELD_BY_BINDING[value.type])
         if value is None or value.type not in _FUNCTION_LITERAL_NODE_TYPES:
             return None
-        name = node.child_by_field_name("name") or node.child_by_field_name("key") or node.child_by_field_name("left")
-        if name is not None and name.type in _VALUE_GROUP_NODE_TYPES and len(name.named_children) == 1:
+        name = (
+            node.child_by_field_name("name")
+            or node.child_by_field_name("key")
+            or node.child_by_field_name("left")
+        )
+        if (
+            name is not None
+            and name.type in _VALUE_GROUP_NODE_TYPES
+            and len(name.named_children) == 1
+        ):
             name = name.named_children[0]
         # ``this.onMove = () => ...`` binds the member.
         if name is not None and name.type in _MEMBER_ACCESS_NODE_TYPES:
             name = self._select_query_node(name)
-        return (name, value) if name is not None and name.type in _NAME_NODE_TYPES else None
+        return (
+            (name, value)
+            if name is not None and name.type in _NAME_NODE_TYPES
+            else None
+        )
 
     @staticmethod
-    def _overload_implementation(node: TreeSitterNode) -> tuple[TreeSitterNode, TreeSitterNode] | None:
+    def _overload_implementation(
+        node: TreeSitterNode,
+    ) -> tuple[TreeSitterNode, TreeSitterNode] | None:
         """The name an overload signature declares and the name of the implementation it is completed by.
 
         Why the next declarations and not the file: overloads are written consecutively right above their
@@ -1028,17 +1218,32 @@ class SourceInspector:
         if node.type not in _SIGNATURE_NODE_TYPES:
             return None
         name = node.child_by_field_name("name")
-        written = node.parent if node.parent is not None and node.parent.type == "export_statement" else node
+        written = (
+            node.parent
+            if node.parent is not None and node.parent.type == "export_statement"
+            else node
+        )
         sibling = written.next_named_sibling
         while name is not None and sibling is not None:
-            declaration = sibling.child_by_field_name("declaration") if sibling.type == "export_statement" else sibling
-            declared = declaration.child_by_field_name("name") if declaration is not None else None
+            declaration = (
+                sibling.child_by_field_name("declaration")
+                if sibling.type == "export_statement"
+                else sibling
+            )
+            declared = (
+                declaration.child_by_field_name("name")
+                if declaration is not None
+                else None
+            )
             if sibling.type == "comment":
                 sibling = sibling.next_named_sibling
                 continue
             if declared is None or declared.text != name.text:
                 return None
-            if declaration is not None and declaration.child_by_field_name("body") is not None:
+            if (
+                declaration is not None
+                and declaration.child_by_field_name("body") is not None
+            ):
                 return name, declared
             sibling = sibling.next_named_sibling
         return None
@@ -1046,12 +1251,16 @@ class SourceInspector:
     @staticmethod
     def _setter_name(node: TreeSitterNode) -> TreeSitterNode | None:
         """The name a setter declares: ``set title(value)``, or a definition decorated ``@title.setter``."""
-        if node.type == "method_definition" and any(child.type == "set" for child in node.children):
+        if node.type == "method_definition" and any(
+            child.type == "set" for child in node.children
+        ):
             return node.child_by_field_name("name")
         if node.type == "decorated_definition":
             definition = node.child_by_field_name("definition")
             decorators = [child for child in node.children if child.type == "decorator"]
-            if definition is not None and any(d.text is not None and d.text.endswith(b".setter") for d in decorators):
+            if definition is not None and any(
+                d.text is not None and d.text.endswith(b".setter") for d in decorators
+            ):
                 return definition.child_by_field_name("name")
         return None
 
@@ -1060,9 +1269,15 @@ class SourceInspector:
         """Whether *node* names its member on the base class: ``super.m``, ``super().m``, ``base.M``, ``parent::m()``."""
         access = node.child_by_field_name("function") or node
         receiver = next(
-            (found for field in ("object", "scope", "expression") if (found := access.child_by_field_name(field))),
+            (
+                found
+                for field in ("object", "scope", "expression")
+                if (found := access.child_by_field_name(field))
+            ),
             # C# leaves ``base`` in ``base.M`` under no field.
-            access.children[0] if access.type in _MEMBER_ACCESS_NODE_TYPES and access.children else None,
+            access.children[0]
+            if access.type in _MEMBER_ACCESS_NODE_TYPES and access.children
+            else None,
         )
         if receiver is None:
             return False
@@ -1081,7 +1296,11 @@ class SourceInspector:
         if suffix not in self._parser_by_suffix:
             language = factory()
             parser = Parser()
-            parser.language = language if isinstance(language, TreeSitterLanguage) else TreeSitterLanguage(language)
+            parser.language = (
+                language
+                if isinstance(language, TreeSitterLanguage)
+                else TreeSitterLanguage(language)
+            )
             self._parser_by_suffix[suffix] = parser
         return self._parser_by_suffix[suffix]
 
@@ -1115,7 +1334,14 @@ class SourceInspector:
         if node.type in _CONSTRUCTOR_INITIALIZER_NODE_TYPES:
             # ``: this(...)`` / ``: base(...)`` — the keyword is what the server
             # resolves to the delegated constructor.
-            return next((child for child in node.children if child.type in _CONSTRUCTOR_DELEGATION_KEYWORDS), None)
+            return next(
+                (
+                    child
+                    for child in node.children
+                    if child.type in _CONSTRUCTOR_DELEGATION_KEYWORDS
+                ),
+                None,
+            )
         if node.type in _IMPLICIT_CONSTRUCTOR_NODE_TYPES:
             # Target-typed ``new(...)``: the type lives on the assignment target,
             # so the only thing to query is the keyword itself. The server knows
@@ -1161,7 +1387,9 @@ class SourceInspector:
             return []
 
         def text(node: TreeSitterNode) -> str:
-            return parsed.content[node.start_byte : node.end_byte].decode("utf8", "replace")
+            return parsed.content[node.start_byte : node.end_byte].decode(
+                "utf8", "replace"
+            )
 
         declarations: list[tuple[str, list[str]]] = []
         for node in self._walk(parsed.tree.root_node):
@@ -1170,12 +1398,17 @@ class SourceInspector:
             name_node = self._declared_name(node)
             if name_node is None:
                 continue
-            bases = [text(self._select_query_node(base) or base) for base in self._base_type_nodes(node)]
+            bases = [
+                text(self._select_query_node(base) or base)
+                for base in self._base_type_nodes(node)
+            ]
             if bases:
                 declarations.append((text(name_node), bases))
         return declarations
 
-    def find_base_type_sites(self, file_path: Path) -> list[tuple[tuple[int, int], list[tuple[int, int]]]]:
+    def find_base_type_sites(
+        self, file_path: Path
+    ) -> list[tuple[tuple[int, int], list[tuple[int, int]]]]:
         """Each type the file declares, by its name's position, with the positions naming its bases.
 
         Why positions: a base is written by its simple name, which several types can share, so only a
@@ -1206,7 +1439,9 @@ class SourceInspector:
         superclasses = declaration.child_by_field_name("superclasses")
         if superclasses is not None:
             return [
-                (base.child_by_field_name("value") or base) if base.type == "subscript" else base
+                (base.child_by_field_name("value") or base)
+                if base.type == "subscript"
+                else base
                 for base in superclasses.named_children
                 if base.type != "keyword_argument"
             ]
@@ -1244,7 +1479,9 @@ class SourceInspector:
         """The name a declaration declares."""
         return node.child_by_field_name("name")
 
-    def find_member_modifiers(self, file_path: Path) -> dict[tuple[str, str], frozenset[str]]:
+    def find_member_modifiers(
+        self, file_path: Path
+    ) -> dict[tuple[str, str], frozenset[str]]:
         """C# modifiers on each ``(declaring type, member)`` the file declares.
 
         Why: whether a call can dispatch to a same-named member of a derived type
@@ -1256,7 +1493,9 @@ class SourceInspector:
             return {}
 
         def text(node: TreeSitterNode) -> str:
-            return parsed.content[node.start_byte : node.end_byte].decode("utf8", "replace")
+            return parsed.content[node.start_byte : node.end_byte].decode(
+                "utf8", "replace"
+            )
 
         modifiers: dict[tuple[str, str], frozenset[str]] = {}
         for node in self._walk(parsed.tree.root_node):
@@ -1273,8 +1512,13 @@ class SourceInspector:
                 member_name_node = member.child_by_field_name("name")
                 if member_name_node is None:
                     continue
-                found = {text(child) for child in member.children if child.type == "modifier"}
-                if any(child.type == "explicit_interface_specifier" for child in member.children):
+                found = {
+                    text(child) for child in member.children if child.type == "modifier"
+                }
+                if any(
+                    child.type == "explicit_interface_specifier"
+                    for child in member.children
+                ):
                     found.add("explicit")
                 modifiers[(type_name, text(member_name_node))] = frozenset(found)
         return modifiers
@@ -1295,20 +1539,38 @@ class SourceInspector:
             return []
 
         def text(node: TreeSitterNode) -> str:
-            raw = parsed.content[node.start_byte : node.end_byte].decode("utf8", "replace")
+            raw = parsed.content[node.start_byte : node.end_byte].decode(
+                "utf8", "replace"
+            )
             # Whitespace inside a literal is the literal; between tokens it is layout.
-            return raw if node.type in _CSHARP_LITERAL_NODE_TYPES else " ".join(raw.split())
+            return (
+                raw
+                if node.type in _CSHARP_LITERAL_NODE_TYPES
+                else " ".join(raw.split())
+            )
 
         def point(at: Point) -> dict[str, int]:
             line, character = parsed.lsp_position(at)
             return {"line": line, "character": character}
 
-        def symbol(node: TreeSitterNode, name: str, kind: int, selection: TreeSitterNode, children: list[dict]) -> dict:
+        def symbol(
+            node: TreeSitterNode,
+            name: str,
+            kind: int,
+            selection: TreeSitterNode,
+            children: list[dict],
+        ) -> dict:
             return {
                 "name": name,
                 "kind": int(kind),
-                "range": {"start": point(node.start_point), "end": point(node.end_point)},
-                "selectionRange": {"start": point(selection.start_point), "end": point(selection.end_point)},
+                "range": {
+                    "start": point(node.start_point),
+                    "end": point(node.end_point),
+                },
+                "selectionRange": {
+                    "start": point(selection.start_point),
+                    "end": point(selection.end_point),
+                },
                 "children": children,
             }
 
@@ -1326,11 +1588,22 @@ class SourceInspector:
                     loose.append(text(child))
                     continue
                 parts = [
-                    text(part) for part in child.children if part.type not in ("attribute_list", "equals_value_clause")
+                    text(part)
+                    for part in child.children
+                    if part.type not in ("attribute_list", "equals_value_clause")
                 ]
-                default = next((part for part in child.children if part.type == "equals_value_clause"), None)
+                default = next(
+                    (
+                        part
+                        for part in child.children
+                        if part.type == "equals_value_clause"
+                    ),
+                    None,
+                )
                 if default is not None:
-                    parts.extend(["=", *(text(value) for value in default.named_children[:1])])
+                    parts.extend(
+                        ["=", *(text(value) for value in default.named_children[:1])]
+                    )
                 rendered.append(" ".join(parts))
             if loose:
                 rendered.append(" ".join(loose))
@@ -1341,27 +1614,59 @@ class SourceInspector:
             params = node.child_by_field_name("type_parameters")
             if params is None:
                 return ""
-            names = [text(name) for param in params.named_children if (name := param.child_by_field_name("name"))]
+            names = [
+                text(name)
+                for param in params.named_children
+                if (name := param.child_by_field_name("name"))
+            ]
             return f"<{', '.join(names)}>"
 
         def member_name(node: TreeSitterNode, name_node: TreeSitterNode | None) -> str:
             base = text(name_node) if name_node is not None else ""
             # ``void IFoo.M()`` and ``void IBar.M()`` are two members, as the server names them.
-            explicit = next((child for child in node.children if child.type == "explicit_interface_specifier"), None)
+            explicit = next(
+                (
+                    child
+                    for child in node.children
+                    if child.type == "explicit_interface_specifier"
+                ),
+                None,
+            )
             if explicit is not None:
                 base = text(explicit) + base
             if node.type in ("method_declaration", "delegate_declaration"):
                 base += type_parameters(node)
-            params = next((child for child in node.children if child.type in _CSHARP_PARAMETER_LIST_NODE_TYPES), None)
+            params = next(
+                (
+                    child
+                    for child in node.children
+                    if child.type in _CSHARP_PARAMETER_LIST_NODE_TYPES
+                ),
+                None,
+            )
             if node.type == "indexer_declaration":
                 return f"{text(explicit) if explicit is not None else ''}this[{parameters(params) if params else ''}]"
             if node.type in ("operator_declaration", "conversion_operator_declaration"):
                 # Everything between the ``operator`` keyword and the parameters names the
                 # operator: ``+``, ``checked +``, or a conversion's target type.
-                tokens = [child for child in node.children if child.type not in ("modifier", "attribute_list")]
-                keyword = next((i for i, child in enumerate(tokens) if child.type == "operator"), len(tokens))
+                tokens = [
+                    child
+                    for child in node.children
+                    if child.type not in ("modifier", "attribute_list")
+                ]
+                keyword = next(
+                    (i for i, child in enumerate(tokens) if child.type == "operator"),
+                    len(tokens),
+                )
                 after = tokens[keyword + 1 :]
-                until = next((i for i, token in enumerate(after) if token.type in _CSHARP_PARAMETER_LIST_NODE_TYPES), 0)
+                until = next(
+                    (
+                        i
+                        for i, token in enumerate(after)
+                        if token.type in _CSHARP_PARAMETER_LIST_NODE_TYPES
+                    ),
+                    0,
+                )
                 operator = " ".join(text(token) for token in after[:until])
                 return f"operator {operator}({parameters(params) if params is not None else ''})"
             if node.type == "destructor_declaration":
@@ -1370,7 +1675,9 @@ class SourceInspector:
                 base += f"({parameters(params)})"
             return base
 
-        def declarations(nodes: list[TreeSitterNode], enclosing: str = "") -> list[dict]:
+        def declarations(
+            nodes: list[TreeSitterNode], enclosing: str = ""
+        ) -> list[dict]:
             found: list[dict] = []
             for index, node in enumerate(nodes):
                 if node.type in _CSHARP_NAMESPACE_NODE_TYPES:
@@ -1379,10 +1686,22 @@ class SourceInspector:
                         continue
                     body = node.child_by_field_name("body")
                     # A file-scoped namespace has no body: everything after it is inside it.
-                    members = body.named_children if body is not None else nodes[index + 1 :]
+                    members = (
+                        body.named_children if body is not None else nodes[index + 1 :]
+                    )
                     # The server names a namespace in full, ``A.B`` for ``namespace A { namespace B``.
-                    full_name = f"{enclosing}.{text(name_node)}" if enclosing else text(name_node)
-                    namespace = symbol(node, full_name, NodeType.NAMESPACE, name_node, declarations(members, full_name))
+                    full_name = (
+                        f"{enclosing}.{text(name_node)}"
+                        if enclosing
+                        else text(name_node)
+                    )
+                    namespace = symbol(
+                        node,
+                        full_name,
+                        NodeType.NAMESPACE,
+                        name_node,
+                        declarations(members, full_name),
+                    )
                     namespace["detail"] = full_name
                     found.append(namespace)
                     if body is None:
@@ -1393,18 +1712,41 @@ class SourceInspector:
                     continue
                 if node.type in ("field_declaration", "event_field_declaration"):
                     declaration = next(
-                        (child for child in node.named_children if child.type == "variable_declaration"), None
+                        (
+                            child
+                            for child in node.named_children
+                            if child.type == "variable_declaration"
+                        ),
+                        None,
                     )
-                    for declarator in declaration.named_children if declaration is not None else []:
+                    for declarator in (
+                        declaration.named_children if declaration is not None else []
+                    ):
                         name_node = declarator.child_by_field_name("name")
-                        if declarator.type == "variable_declarator" and name_node is not None:
-                            found.append(symbol(node, text(name_node), kind, name_node, []))
+                        if (
+                            declarator.type == "variable_declarator"
+                            and name_node is not None
+                        ):
+                            found.append(
+                                symbol(node, text(name_node), kind, name_node, [])
+                            )
                     continue
                 name_node = node.child_by_field_name("name")
                 if node.type in _CSHARP_CALLABLE_MEMBER_NODE_TYPES:
-                    if name_node is None and node.type not in _CSHARP_UNNAMED_MEMBER_NODE_TYPES:
+                    if (
+                        name_node is None
+                        and node.type not in _CSHARP_UNNAMED_MEMBER_NODE_TYPES
+                    ):
                         continue
-                    found.append(symbol(node, member_name(node, name_node), kind, name_node or node, []))
+                    found.append(
+                        symbol(
+                            node,
+                            member_name(node, name_node),
+                            kind,
+                            name_node or node,
+                            [],
+                        )
+                    )
                     continue
                 if name_node is None:
                     continue
@@ -1413,12 +1755,16 @@ class SourceInspector:
                 if node.type in _CSHARP_TYPE_SYMBOL_NODE_TYPES:
                     name += type_parameters(node)
                     body = node.child_by_field_name("body")
-                    children = declarations(body.named_children) if body is not None else []
+                    children = (
+                        declarations(body.named_children) if body is not None else []
+                    )
                 found.append(symbol(node, name, kind, name_node, children))
             return found
 
         root = parsed.tree.root_node
-        file_symbol = symbol(root, file_path.name, NodeType.FILE, root, declarations(root.named_children))
+        file_symbol = symbol(
+            root, file_path.name, NodeType.FILE, root, declarations(root.named_children)
+        )
         return [file_symbol] if file_symbol["children"] else []
 
     @staticmethod
@@ -1437,15 +1783,21 @@ class SourceInspector:
         candidates = [node]
         while candidates:
             candidate = candidates.pop()
-            if candidate.is_named and (best is None or self._node_size(candidate) < self._node_size(best)):
+            if candidate.is_named and (
+                best is None or self._node_size(candidate) < self._node_size(best)
+            ):
                 best = candidate
             candidates.extend(
-                child for child in candidate.children if self._node_covers_range(child, line, start_column, end_column)
+                child
+                for child in candidate.children
+                if self._node_covers_range(child, line, start_column, end_column)
             )
         return best
 
     @staticmethod
-    def _node_covers_range(node: TreeSitterNode, line: int, start_column: int, end_column: int) -> bool:
+    def _node_covers_range(
+        node: TreeSitterNode, line: int, start_column: int, end_column: int
+    ) -> bool:
         start = node.start_point
         end = node.end_point
         if start.row > line or end.row < line:
@@ -1460,13 +1812,17 @@ class SourceInspector:
     def _node_size(node: TreeSitterNode) -> int:
         return node.end_byte - node.start_byte
 
-    def _first_named_child_of_type(self, node: TreeSitterNode, node_types: frozenset[str]) -> TreeSitterNode | None:
+    def _first_named_child_of_type(
+        self, node: TreeSitterNode, node_types: frozenset[str]
+    ) -> TreeSitterNode | None:
         for child in self._walk(node):
             if child is not node and child.type in node_types:
                 return child
         return None
 
-    def _last_named_child_of_type(self, node: TreeSitterNode, node_types: frozenset[str]) -> TreeSitterNode | None:
+    def _last_named_child_of_type(
+        self, node: TreeSitterNode, node_types: frozenset[str]
+    ) -> TreeSitterNode | None:
         result: TreeSitterNode | None = None
         for child in self._walk(node):
             if child is not node and child.type in node_types:

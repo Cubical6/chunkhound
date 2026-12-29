@@ -254,9 +254,7 @@ async def terminate_cli_process(
             pass
         return
 
-    if process.returncode is not None and (
-        pgid is None or not reap_orphans_after_exit
-    ):
+    if process.returncode is not None and (pgid is None or not reap_orphans_after_exit):
         return
 
     if pgid is None:
@@ -274,8 +272,7 @@ async def terminate_cli_process(
 
     if pgid <= 1:
         logger.warning(
-            f"Invalid process group ID for termination: {pgid}. "
-            "Skipping group kill."
+            f"Invalid process group ID for termination: {pgid}. Skipping group kill."
         )
         try:
             process.kill()
@@ -570,9 +567,7 @@ class BaseCLIProvider(LLMProvider):
         """
         return estimate_tokens_llm(text)
 
-    def _warn_ignored_output_limit(
-        self, requested: int | None, detail: str
-    ) -> None:
+    def _warn_ignored_output_limit(self, requested: int | None, detail: str) -> None:
         """Warn once per instance when an explicit numeric cap is ignored.
 
         ``detail`` is the provider-specific explanation; the trailing sentence is

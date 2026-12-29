@@ -144,7 +144,8 @@ class EmbeddingConfig(BaseSettings):
     )
 
     base_url: str | None = Field(
-        default=None, description="Base URL for the embedding API",
+        default=None,
+        description="Base URL for the embedding API",
         json_schema_extra={
             "docs": (
                 "Custom embedding endpoint. Required for self-hosted OpenAI-compatible "
@@ -168,7 +169,8 @@ class EmbeddingConfig(BaseSettings):
 
     # Azure OpenAI Configuration
     api_version: str | None = Field(
-        default=None, description="Azure OpenAI API version (e.g., '2024-02-01')",
+        default=None,
+        description="Azure OpenAI API version (e.g., '2024-02-01')",
         json_schema_extra={
             "docs": (
                 "Azure OpenAI API version: `YYYY-MM-DD` or "
@@ -259,8 +261,7 @@ class EmbeddingConfig(BaseSettings):
     max_concurrent_batches: int | None = Field(
         default=None,
         description=(
-            "Max concurrent embedding batches "
-            "(auto-detected from provider if not set)"
+            "Max concurrent embedding batches (auto-detected from provider if not set)"
         ),
     )
 

@@ -212,9 +212,7 @@ class RustProgressBridge:
                 info="done",
             )
             _pr.reset(self._index_task, start=True)
-            _pr.update(
-                self._index_task, completed=1, info="included in compaction"
-            )
+            _pr.update(self._index_task, completed=1, info="included in compaction")
             _pr.reset(self._compact_task, start=True)
             _pr.update(
                 self._compact_task, info="compacting (includes index rebuild)..."
@@ -243,9 +241,7 @@ class RustProgressBridge:
             if self.compact_ran:
                 if self.compact_size_before is not None:
                     try:
-                        self.compact_size_after = os.path.getsize(
-                            self._compact_db_file
-                        )
+                        self.compact_size_after = os.path.getsize(self._compact_db_file)
                         pct = (
                             (self.compact_size_before - self.compact_size_after)
                             / self.compact_size_before
@@ -264,9 +260,7 @@ class RustProgressBridge:
                         self._compact_info = "done"
                 else:
                     self._compact_info = "done"
-                _pr.update(
-                    self._compact_task, completed=1, info=self._compact_info
-                )
+                _pr.update(self._compact_task, completed=1, info=self._compact_info)
             else:
                 # write-index path: the compact bar was already resolved
                 # to "not needed" above; only the index bar (still running

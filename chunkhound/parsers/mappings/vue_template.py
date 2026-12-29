@@ -57,25 +57,25 @@ def parse_vue_directive(directive: str) -> ParsedVueDirective:
         return ParsedVueDirective("", None, [], directive)
 
     # Shorthands: @click, :prop, #slot
-    if directive.startswith(('@', ':', '#')):
+    if directive.startswith(("@", ":", "#")):
         prefix = directive[0]
         rest = directive[1:]
-        if '.' in rest:
-            arg, *mods = rest.split('.')
+        if "." in rest:
+            arg, *mods = rest.split(".")
             return ParsedVueDirective(prefix, arg, mods, directive)
         return ParsedVueDirective(prefix, rest, [], directive)
 
     # Long form or v-model with modifiers (v-on:click, v-model.trim, v-bind:prop)
-    if '.' in directive:
-        first, *rest = directive.split('.')
-        if ':' in first:
-            base, arg = first.split(':', 1)
+    if "." in directive:
+        first, *rest = directive.split(".")
+        if ":" in first:
+            base, arg = first.split(":", 1)
             return ParsedVueDirective(base, arg, rest, directive)
         return ParsedVueDirective(first, None, rest, directive)
 
     # Plain directives with argument (v-on:click, v-bind:prop) or no argument
-    if ':' in directive:
-        base, arg = directive.split(':', 1)
+    if ":" in directive:
+        base, arg = directive.split(":", 1)
         return ParsedVueDirective(base, arg, [], directive)
 
     return ParsedVueDirective(directive, None, [], directive)
@@ -236,7 +236,9 @@ class VueTemplateMapping(BaseMapping):
         """
         return ""
 
-    def _parse_directive_attribute(self, directive_attr_text: str) -> dict[str, str] | None:
+    def _parse_directive_attribute(
+        self, directive_attr_text: str
+    ) -> dict[str, str] | None:
         """Parse a Vue directive attribute into its components.
 
         Args:
@@ -281,18 +283,26 @@ class VueTemplateMapping(BaseMapping):
         # Handle v-on: and @ syntax
         if directive_part.startswith("@") or directive_part.startswith("v-on:"):
             if directive_part.startswith("@"):
-                argument = directive_part[1:].split(".")[0]  # Remove @ and any .modifiers
+                argument = directive_part[1:].split(".")[
+                    0
+                ]  # Remove @ and any .modifiers
                 directive = "@"
             else:
-                argument = directive_part[5:].split(".")[0]  # Remove v-on: and any .modifiers
+                argument = directive_part[5:].split(".")[
+                    0
+                ]  # Remove v-on: and any .modifiers
                 directive = "v-on"
         # Handle v-bind: and : syntax
         elif directive_part.startswith(":") or directive_part.startswith("v-bind:"):
             if directive_part.startswith(":"):
-                argument = directive_part[1:].split(".")[0]  # Remove : and any .modifiers
+                argument = directive_part[1:].split(".")[
+                    0
+                ]  # Remove : and any .modifiers
                 directive = ":"
             else:
-                argument = directive_part[7:].split(".")[0]  # Remove v-bind: and any .modifiers
+                argument = directive_part[7:].split(".")[
+                    0
+                ]  # Remove v-bind: and any .modifiers
                 directive = "v-bind"
         # Handle v-slot: and # syntax
         # Note: Unlike @ / : / v-on / v-bind, we do not strip .modifiers here.
@@ -334,7 +344,9 @@ class VueTemplateMapping(BaseMapping):
             # Handle directive_attribute nodes
             if "definition" in captures:
                 directive_attr_node = captures["definition"]
-                directive_attr_text = self.get_node_text(directive_attr_node, source).strip()
+                directive_attr_text = self.get_node_text(
+                    directive_attr_node, source
+                ).strip()
 
                 parsed = self._parse_directive_attribute(directive_attr_text)
                 if parsed:
@@ -453,7 +465,9 @@ class VueTemplateMapping(BaseMapping):
             # Handle directive_attribute nodes
             if "definition" in captures:
                 directive_attr_node = captures["definition"]
-                directive_attr_text = self.get_node_text(directive_attr_node, source).strip()
+                directive_attr_text = self.get_node_text(
+                    directive_attr_node, source
+                ).strip()
 
                 parsed = self._parse_directive_attribute(directive_attr_text)
                 if parsed:

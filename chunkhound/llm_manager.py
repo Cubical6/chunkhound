@@ -309,9 +309,7 @@ class LLMManager:
             output_limits_enabled=self._synthesis_config.get(
                 "output_limits_enabled", False
             ),
-            fallback_tokens=self._synthesis_config.get(
-                "output_limit_fallback", 64_000
-            ),
+            fallback_tokens=self._synthesis_config.get("output_limit_fallback", 64_000),
         )
         logger.info(
             f"Initialized synthesis LLM provider: "

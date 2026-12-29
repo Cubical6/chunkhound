@@ -912,9 +912,7 @@ Output a single unified query that captures the essential information need."""
                     f"Gap fill complete: '{gap.query[:60]}...' → {len(result)} chunks"
                 )
             except Exception as exc:
-                logger.warning(
-                    f"Gap fill failed for '{gap.query[:60]}...': {exc}"
-                )
+                logger.warning(f"Gap fill failed for '{gap.query[:60]}...': {exc}")
                 gap_results.append([])
 
         return gap_results

@@ -44,6 +44,4 @@ def exit_when_parent_dies() -> None:
         # interpreter shutdown, which would wait on the blocked queue reader.
         os._exit(1)
 
-    threading.Thread(
-        target=_watch, name="chunkhound-parent-watch", daemon=True
-    ).start()
+    threading.Thread(target=_watch, name="chunkhound-parent-watch", daemon=True).start()

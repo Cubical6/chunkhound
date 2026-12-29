@@ -96,9 +96,7 @@ class OpenAILLMProvider(OpenAICompatibleProvider):
         # Resolve the selected route once so capability metadata and SDK
         # construction cannot disagree about an environment-provided endpoint.
         resolved_base_url = base_url or os.getenv("OPENAI_BASE_URL")
-        self._uses_custom_endpoint = not is_official_openai_endpoint(
-            resolved_base_url
-        )
+        self._uses_custom_endpoint = not is_official_openai_endpoint(resolved_base_url)
         super().__init__(
             api_key=api_key,
             model=model,
@@ -279,8 +277,7 @@ class OpenAILLMProvider(OpenAICompatibleProvider):
                     )
 
                 raise RuntimeError(
-                    "LLM response incomplete "
-                    f"(reason={incomplete_reason or 'unknown'})"
+                    f"LLM response incomplete (reason={incomplete_reason or 'unknown'})"
                 )
 
             # Validate content is not None or empty (reached only if not incomplete)

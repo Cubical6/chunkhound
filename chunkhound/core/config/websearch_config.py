@@ -161,10 +161,7 @@ class WebSearchConfig(BaseSettings):
         parser.add_argument(
             "--websearch-backends",
             type=str,
-            help=(
-                "Comma-separated ordered search engines (default: "
-                "duckduckgo,bing)"
-            ),
+            help=("Comma-separated ordered search engines (default: duckduckgo,bing)"),
         )
         parser.add_argument(
             "--websearch-selection",
@@ -185,9 +182,7 @@ class WebSearchConfig(BaseSettings):
         raw_backends = os.getenv("CHUNKHOUND_WEBSEARCH_BACKENDS")
         if "backends" not in config and raw_backends:
             config["backends"] = [
-                part.strip()
-                for part in raw_backends.split(",")
-                if part.strip()
+                part.strip() for part in raw_backends.split(",") if part.strip()
             ]
 
         if selection := os.getenv("CHUNKHOUND_WEBSEARCH_SELECTION"):
@@ -205,10 +200,7 @@ class WebSearchConfig(BaseSettings):
         """Extract websearch config from CLI arguments."""
         overrides: dict[str, Any] = {}
 
-        if (
-            hasattr(args, "websearch_backends")
-            and args.websearch_backends is not None
-        ):
+        if hasattr(args, "websearch_backends") and args.websearch_backends is not None:
             overrides["backends"] = [
                 part.strip()
                 for part in args.websearch_backends.split(",")

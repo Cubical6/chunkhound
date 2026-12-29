@@ -330,7 +330,7 @@ class DatabaseConfig(BaseModel):
             "--fragmentation-threshold-pct",
             type=float,
             help="Compaction trigger: %% overhead above estimated live DB size "
-                 "(default: 30%%)",
+            "(default: 30%%)",
         )
 
         parser.add_argument(
@@ -365,7 +365,9 @@ class DatabaseConfig(BaseModel):
         if read_only := os.getenv("CHUNKHOUND_DATABASE__READ_ONLY"):
             config["read_only"] = read_only.lower() in ("true", "1", "yes")
 
-        if threshold_pct := os.getenv("CHUNKHOUND_DATABASE__FRAGMENTATION_THRESHOLD_PCT"):
+        if threshold_pct := os.getenv(
+            "CHUNKHOUND_DATABASE__FRAGMENTATION_THRESHOLD_PCT"
+        ):
             try:
                 config["fragmentation_threshold_pct"] = float(threshold_pct)
             except ValueError:
@@ -413,12 +415,14 @@ class DatabaseConfig(BaseModel):
             overrides["max_disk_usage_mb"] = args.max_disk_usage_gb * 1024.0
         if getattr(args, "read_only", False):
             overrides["read_only"] = True
-        if hasattr(args, "fragmentation_threshold_pct") and args.fragmentation_threshold_pct is not None:
-            overrides["fragmentation_threshold_pct"] = float(args.fragmentation_threshold_pct)
         if (
-            hasattr(args, "db_execute_timeout")
-            and args.db_execute_timeout is not None
+            hasattr(args, "fragmentation_threshold_pct")
+            and args.fragmentation_threshold_pct is not None
         ):
+            overrides["fragmentation_threshold_pct"] = float(
+                args.fragmentation_threshold_pct
+            )
+        if hasattr(args, "db_execute_timeout") and args.db_execute_timeout is not None:
             overrides["execute_timeout_seconds"] = float(args.db_execute_timeout)
         return overrides
 
@@ -428,7 +432,9 @@ class DatabaseConfig(BaseModel):
         if self.max_disk_usage_mb is not None:
             parts.append(f"max_disk_usage_mb={self.max_disk_usage_mb}")
         if self.fragmentation_threshold_pct is not None:
-            parts.append(f"fragmentation_threshold_pct={self.fragmentation_threshold_pct}")
+            parts.append(
+                f"fragmentation_threshold_pct={self.fragmentation_threshold_pct}"
+            )
         if self.execute_timeout_seconds is not None:
             parts.append(f"execute_timeout_seconds={self.execute_timeout_seconds}")
         return f"DatabaseConfig({', '.join(parts)})"

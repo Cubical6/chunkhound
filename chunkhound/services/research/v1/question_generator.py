@@ -153,7 +153,9 @@ class QuestionGenerator:
                 f"(budget: {max_tokens_for_context})"
             )
             source_content = (
-                "\n\n".join(source_context) if source_context else "No source material loaded"
+                "\n\n".join(source_context)
+                if source_context
+                else "No source material loaded"
             )
         elif chunks:
             # Build context from chunks when file_contents not available

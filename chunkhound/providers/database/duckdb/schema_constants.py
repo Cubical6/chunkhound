@@ -49,12 +49,15 @@ def duckdb_identifier_key(name: str) -> str:
 
 
 def has_hnsw_rebuild_journal(conn: Any) -> bool:
-    return conn.execute(
-        "SELECT 1 FROM information_schema.tables "
-        "WHERE table_catalog = current_database() AND table_schema = 'main' "
-        "AND table_type = 'BASE TABLE' AND lower(table_name) = ?",
-        [HNSW_REBUILD_TABLE],
-    ).fetchone() is not None
+    return (
+        conn.execute(
+            "SELECT 1 FROM information_schema.tables "
+            "WHERE table_catalog = current_database() AND table_schema = 'main' "
+            "AND table_type = 'BASE TABLE' AND lower(table_name) = ?",
+            [HNSW_REBUILD_TABLE],
+        ).fetchone()
+        is not None
+    )
 
 
 # ── Files table ─────────────────────────────────────────────────────────
@@ -110,9 +113,7 @@ VALID_SCHEMAS: set[str] = {"main"}
 def _assert_allowed_identifier(value: str, allowed: set[str], kind: str) -> None:
     """Raise ValueError when *value* is not in the *allowed* set."""
     if value not in allowed:
-        raise ValueError(
-            f"Invalid {kind} {value!r}; expected one of {sorted(allowed)}"
-        )
+        raise ValueError(f"Invalid {kind} {value!r}; expected one of {sorted(allowed)}")
 
 
 def _embedding_tables_where_clause(
@@ -126,9 +127,7 @@ def _embedding_tables_where_clause(
     if catalog is not None:
         _assert_allowed_identifier(catalog, VALID_CATALOGS, "catalog")
         filters.append(f"table_catalog = '{catalog}'")
-    filters.append(
-        f"lower(table_name) SIMILAR TO '{EMBEDDING_TABLE_SIMILAR_PATTERN}'"
-    )
+    filters.append(f"lower(table_name) SIMILAR TO '{EMBEDDING_TABLE_SIMILAR_PATTERN}'")
     return " AND ".join(filters)
 
 
@@ -150,7 +149,7 @@ def _embedding_indexes_where_clause(
 # Consume quoted segments (including doubled quotes) before looking at USING.
 # Keep the identifier boundaries and SQL whitespace in sync with hnsw.rs.
 _INDEX_DDL_TOKEN = re.compile(
-    r'''"(?:[^"]|"")*"?|'(?:[^']|'')*'?'''
+    r""""(?:[^"]|"")*"?|'(?:[^']|'')*'?"""
     r"|(?P<using>(?<![a-z0-9_$\x80-\U0010ffff])USING)",
     re.IGNORECASE | re.ASCII,
 )
@@ -172,9 +171,7 @@ def is_hnsw_index(index_name: str, create_sql: str | None) -> bool:
     return duckdb_identifier_key(index_name).startswith(("hnsw_", "idx_hnsw_"))
 
 
-def hnsw_index_names(
-    conn: Any, table_name: str | None = None
-) -> list[tuple[str, str]]:
+def hnsw_index_names(conn: Any, table_name: str | None = None) -> list[tuple[str, str]]:
     """Read (index name, table name) pairs without consulting VSS metrics."""
     results = conn.execute(
         "SELECT index_name, table_name, sql FROM duckdb_indexes() "

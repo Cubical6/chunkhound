@@ -441,7 +441,7 @@ class UnifiedSearch:
                             documents=documents,
                         )
                         logger.debug(
-                            f"Step 7 rerank [{i+1}/{len(rerank_queries)}]: "
+                            f"Step 7 rerank [{i + 1}/{len(rerank_queries)}]: "
                             f"{perf_counter() - t_rerank:.3f}s "
                             f"({len(documents)} docs)"
                         )
@@ -724,7 +724,9 @@ class UnifiedSearch:
                                 if isinstance(cid, int):
                                     c["similarity"] = scores.get(cid, 0.0)
                         except Exception as e:
-                            logger.warning(f"Post-pagination cosine scoring failed: {e}")
+                            logger.warning(
+                                f"Post-pagination cosine scoring failed: {e}"
+                            )
 
                 logger.debug(
                     f"Found {len(results)} undiscovered chunks for symbol '{symbol}' "

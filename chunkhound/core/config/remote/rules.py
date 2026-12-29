@@ -182,9 +182,7 @@ def _existing(half_merged: Config, path: str) -> bool:
     return True
 
 
-def _version_gate_ok(
-    rule: dict[str, Any], current_version: str
-) -> tuple[bool, bool]:
+def _version_gate_ok(rule: dict[str, Any], current_version: str) -> tuple[bool, bool]:
     """Return ``(satisfied, unparseable)`` for the rule's ``min_chunkhound_version``.
 
     Unparseable is treated as not-satisfied so the rule is still skipped,
@@ -463,9 +461,7 @@ def apply_rule(
         return
 
     if remove_no_op:
-        log_if_not_mcp(
-            "INFO", "Remote-config {} no-op: op=remove (path absent)", ref
-        )
+        log_if_not_mcp("INFO", "Remote-config {} no-op: op=remove (path absent)", ref)
         return
 
     suffix = " (collapsed→set)" if collapsed_merge_to_set else ""

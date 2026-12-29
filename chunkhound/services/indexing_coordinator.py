@@ -208,8 +208,7 @@ async def run_batch_compaction_boundary(
     if status == "skipped":
         return
     raise RuntimeError(
-        "Batch database compaction failed: "
-        f"{compaction.get('error', compaction)}"
+        f"Batch database compaction failed: {compaction.get('error', compaction)}"
     )
 
 
@@ -771,9 +770,14 @@ class IndexingCoordinator(BaseService):
         results: list[ParsedFileResult] = []
         for file_path, content_hash in files:
             try:
-                file_size, file_mtime, language_value, chunks, error, skip = (
-                    await asyncio.to_thread(_stat_and_parse, file_path)
-                )
+                (
+                    file_size,
+                    file_mtime,
+                    language_value,
+                    chunks,
+                    error,
+                    skip,
+                ) = await asyncio.to_thread(_stat_and_parse, file_path)
             except OSError as exc:
                 # The path disappeared (or cannot be stat'd) before we read it.
                 # Report an error rather than writing a skip row for a file that
@@ -1065,9 +1069,7 @@ class IndexingCoordinator(BaseService):
             # spans awaits lets a Rust handover close the connection inside it.
             try:
                 file_model = File(
-                    path=FilePath(
-                        self._get_relative_path(result.file_path).as_posix()
-                    ),
+                    path=FilePath(self._get_relative_path(result.file_path).as_posix()),
                     size_bytes=result.file_size,
                     mtime=result.file_mtime,
                     language=result.language,
@@ -1323,9 +1325,7 @@ class IndexingCoordinator(BaseService):
             except Exception:
                 force_reindex = False
 
-            files_to_process: list[tuple[Path, str | None]] = [
-                (p, None) for p in files
-            ]
+            files_to_process: list[tuple[Path, str | None]] = [(p, None) for p in files]
             skipped_unchanged = 0
 
             # Phase 2.6: decide on Python's own connection whether
@@ -1346,9 +1346,7 @@ class IndexingCoordinator(BaseService):
                     files_to_process=files_to_process,
                     cleanup_scope=cleanup_scope,
                 )
-                files_to_process = _normalize_to_path_tuples(
-                    rust_plan.files_to_process
-                )
+                files_to_process = _normalize_to_path_tuples(rust_plan.files_to_process)
                 rust_do_cleanup = rust_plan.do_cleanup
             skip_rust = rust_plan is not None and rust_plan.skip
 
@@ -1516,9 +1514,7 @@ class IndexingCoordinator(BaseService):
                 from chunkhound.pipeline_bridge import PARSE_TIMEOUT_ERROR_PREFIX
 
                 for err in rust_result.errors:
-                    if (err.get("error") or "").startswith(
-                        PARSE_TIMEOUT_ERROR_PREFIX
-                    ):
+                    if (err.get("error") or "").startswith(PARSE_TIMEOUT_ERROR_PREFIX):
                         agg_skipped_timeout.append(str(err.get("file")))
                     else:
                         agg_errors.append(err)
@@ -2254,9 +2250,10 @@ class IndexingCoordinator(BaseService):
 
     def _prepare_parallel_discovery(
         self, directory: Path, exclude_patterns: list[str]
-    ) -> tuple[
-        list[tuple[Path, dict[str, Any]]], dict[Path, list[str]], list[str], int
-    ] | None:
+    ) -> (
+        tuple[list[tuple[Path, dict[str, Any]]], dict[Path, list[str]], list[str], int]
+        | None
+    ):
         """Select the top-level directories and matcher inputs for workers."""
         raw_db_excludes, db_excludes = self._discovery_db_excludes(directory)
         effective_excludes = self._combined_discovery_excludes(
@@ -3380,4 +3377,3 @@ class IndexingCoordinator(BaseService):
         # caller disables orphan cleanup for this run.
         incomplete = bool(scan_error_sink and scan_error_sink[0] > 0)
         return DiscoveryResult(files, incomplete=incomplete)
-
