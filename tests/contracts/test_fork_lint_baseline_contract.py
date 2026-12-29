@@ -226,6 +226,45 @@ def test_pull_request_diagnostics(
         assert output.count("New error: ") == 1, output
 
 
+@pytest.mark.parametrize("setting", ("fix", "fix-only"))
+def test_pull_request_ruff_does_not_apply_configured_fixes(
+    repo: Path, gate: _Gate, setting: str
+) -> None:
+    base = _git(repo, "rev-parse", "HEAD")
+    config = (repo / "pyproject.toml").read_text(encoding="utf-8")
+    config = config.replace("[tool.ruff]\n", f"[tool.ruff]\n{setting} = true\n")
+    _put(repo, "pyproject.toml", config)
+    unused = "chunkhound/unused.py"
+    _put(repo, unused, "import os\n")
+    _merge_checkout(repo, base, _commit(repo))
+    _expect(gate.run(repo, "pull_request"), 1, f"New error: {unused}:1: F401")
+    assert (repo / unused).read_text(encoding="utf-8") == "import os\n"
+
+
+def test_mypy_names_new_error_beside_listed_unicode_separator(
+    repo: Path, gate: _Gate
+) -> None:
+    _put(
+        repo,
+        "chunkhound/payload.py",
+        "from typing import TypedDict\n\n\n"
+        "class Payload(TypedDict):\n"
+        "    value: int\n\n\n"
+        'payload: Payload = {"value": 1}\n'
+        'payload["\\u2028"]\n',
+    )
+    baseline = repo / MYPY_LIST
+    baseline.unlink()
+    _expect(_update(repo), 0)
+    before = baseline.read_bytes()
+    assert 'has no key "\u2028"'.encode("utf-8") in before
+    _put(repo, TYPE_FILE, WRONG_TYPE + "\n\n" + UNTYPED)
+    message = f"New error: {TYPE_FILE}:1: error: Incompatible types"
+    _expect(gate.run(repo, "schedule"), 1, message)
+    _expect(_update(repo), 1, message)
+    assert baseline.read_bytes() == before
+
+
 def _upstream(repo: Path) -> Path:
     """Model upstream with a separate repository on the shared original commit."""
     upstream = shutil.copytree(repo, repo.with_name("upstream"))
@@ -340,6 +379,25 @@ def test_known_errors_do_not_mask_crash(
     )
 
 
+def test_mypy_rejects_inflated_summary(repo: Path, gate: _Gate, tmp_path: Path) -> None:
+    known = (repo / MYPY_LIST).read_text(encoding="utf-8").rstrip("\n")
+    raw = known.replace(":0:", ":1:", 1)
+    shim = tmp_path / "shim"
+    _put(shim, "mypy/__init__.py", "")
+    _put(
+        shim,
+        "mypy/__main__.py",
+        f"print({raw!r})\n"
+        "print('Found 2 errors in 1 file (checked 5 source files)')\n"
+        "raise SystemExit(1)\n",
+    )
+    _expect(
+        gate.run(repo, "schedule", PYTHONPATH=str(shim)),
+        1,
+        "mypy: exit 1 (summary, raw and normalized counts disagree)",
+    )
+
+
 def test_update_prunes_without_adopting_new_errors(repo: Path) -> None:
     old_ruff = (repo / RUFF_LIST).read_bytes()
     old_mypy = (repo / MYPY_LIST).read_bytes()
@@ -386,6 +444,19 @@ def test_update_adopts_only_errors_in_formatted_upstream(repo: Path) -> None:
         text = (repo / path).read_text(encoding="utf-8")
         assert admitted in text
         assert "chunkhound/fork_" not in text
+
+
+def test_update_upstream_requires_both_baselines(repo: Path) -> None:
+    upstream_commit = _git(repo, "rev-parse", "without-lists")
+    old_ruff = (repo / RUFF_LIST).read_bytes()
+    (repo / MYPY_LIST).unlink()
+    _put(repo, LONG_FILE, 'VALUE = "short"\n')
+    _put(repo, TYPE_FILE, WRONG_TYPE + "\n\n" + UNTYPED)
+    _expect(
+        _update(repo, "--upstream", upstream_commit), 1, f"Missing baseline: {MYPY_LIST}"
+    )
+    assert not (repo / MYPY_LIST).exists()
+    assert (repo / RUFF_LIST).read_bytes() == old_ruff
 
 
 def test_update_rejects_unmerged_upstream(repo: Path) -> None:

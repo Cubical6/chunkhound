@@ -203,8 +203,9 @@ uv run --no-sync python scripts/fork_lint_baseline.py check
   a line with a listed error makes that error new. Renaming a file, or moving
   code to another file, does the same for every listed error in it. Fix those
   errors in that pull request.
-- Two pull requests that both shorten a list can conflict. Merge `main`, take
-  either side of the list and run `update` again.
+- Two pull requests that both change a list can conflict. Merge `main`, take
+  `main`'s side of the list and run `update` again, in a sync with `--upstream`.
+  Your own side can miss an entry that `main` gained in a sync.
 
 ## Commands the fork keeps
 

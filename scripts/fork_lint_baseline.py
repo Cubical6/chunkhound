@@ -23,13 +23,6 @@ UPDATE_COMMAND = "uv run --no-sync python scripts/fork_lint_baseline.py update"
 UPSTREAM_URL = "https://github.com/chunkhound/chunkhound.git"
 TOOL_TIMEOUT = 180
 GIT_TIMEOUT = 120
-MYPY_BASELINE_OPTIONS = (
-    "--sort-baseline",
-    "--hide-stats",
-    "--no-colors",
-    "--ignore-categories",
-    "note",
-)
 # What: mypy's final error tally. Why: extract the count across singular and
 # plural summaries. Example: "Found 1 error in 1 file (checked 2 source files)".
 MYPY_ERROR_SUMMARY = re.compile(
@@ -88,9 +81,14 @@ def check_format(root: Path, *, fix: bool = False) -> None:
         raise tool_failure("ruff format" if fix else "ruff format --check", result)
 
 
+def baseline_lines(text: str) -> list[str]:
+    """Read baseline records in order without splitting on Unicode separators."""
+    return [line for line in text.split("\n") if line]
+
+
 def entries(text: str) -> Counter[str]:
-    """Read baseline records without treating Unicode separators as newlines."""
-    return Counter(line for line in text.split("\n") if line)
+    """Count every occurrence in the baseline."""
+    return Counter(baseline_lines(text))
 
 
 def write_entries(path: Path, baseline: Counter[str]) -> None:
@@ -103,7 +101,7 @@ def write_entries(path: Path, baseline: Counter[str]) -> None:
 
 
 @dataclass(frozen=True)
-class RuffFinding:
+class Finding:
     """Keep a source location alongside a line-independent identity."""
 
     key: str
@@ -111,13 +109,17 @@ class RuffFinding:
 
 
 @dataclass(frozen=True)
-class RuffDiagnostics:
-    """Retain Ruff findings for both comparison and reporting."""
+class Diagnostics:
+    """Retain findings for both comparison and reporting."""
 
-    entries: Counter[str]
-    findings: list[RuffFinding]
+    findings: list[Finding]
 
-    def new_lines(self, _root: Path, allowed: Counter[str]) -> list[str]:
+    @property
+    def entries(self) -> Counter[str]:
+        """Count each normalized finding for baseline comparison."""
+        return Counter(finding.key for finding in self.findings)
+
+    def new_lines(self, allowed: Counter[str]) -> list[str]:
         """Name each finding not covered by an allowed occurrence."""
         remaining = allowed.copy()
         lines = []
@@ -129,7 +131,7 @@ class RuffDiagnostics:
         return lines
 
 
-def ruff_findings(root: Path, output: str) -> list[RuffFinding]:
+def ruff_findings(root: Path, output: str) -> list[Finding]:
     """Identify Ruff findings by their source text instead of line number."""
     diagnostics = json.loads(output)
     if not isinstance(diagnostics, list):
@@ -151,18 +153,26 @@ def ruff_findings(root: Path, output: str) -> list[RuffFinding]:
         source = sources[path][row - 1].strip()
         rule = code if code == "E501" else f"{code} {message}"
         findings.append(
-            RuffFinding(
+            Finding(
                 f"{relative}: {rule} | {source}", f"{relative}:{row}: {code} {message}"
             )
         )
     return findings
 
 
-def collect_ruff(root: Path, *, upstream: bool) -> RuffDiagnostics:
-    """Collect Ruff diagnostics and reject incomplete output."""
+def collect_ruff(root: Path, *, upstream: bool) -> Diagnostics:
+    """Collect complete Ruff diagnostics without modifying the tree."""
     paths = [path for path in LINT_PATHS if not upstream or (root / path).exists()]
     result = run_tool(
-        root, "ruff", "check", "--no-cache", "--output-format", "json", *paths
+        root,
+        "ruff",
+        "check",
+        "--no-cache",
+        "--no-fix",
+        "--no-fix-only",
+        "--output-format",
+        "json",
+        *paths,
     )
     if result.returncode not in (0, 1):
         raise tool_failure("ruff check", result)
@@ -174,42 +184,10 @@ def collect_ruff(root: Path, *, upstream: bool) -> RuffDiagnostics:
         raise tool_failure("ruff check", result, "invalid diagnostics") from None
     if bool(findings) != (result.returncode == 1):
         raise tool_failure("ruff check", result, "exit status and error count disagree")
-    return RuffDiagnostics(Counter(finding.key for finding in findings), findings)
+    return Diagnostics(findings)
 
 
-@dataclass(frozen=True)
-class MypyDiagnostics:
-    """Retain mypy's original output alongside the normalized entries."""
-
-    entries: Counter[str]
-    output: str
-
-    def new_lines(self, root: Path, allowed: Counter[str]) -> list[str]:
-        """Recover original mypy lines using the same normalization as collection."""
-        count = (self.entries - allowed).total()
-        if not count:
-            return []
-        with TemporaryDirectory() as temp:
-            path = Path(temp) / "baseline.txt"
-            write_entries(path, self.entries & allowed)
-            result = run_tool(
-                root,
-                "mypy_baseline",
-                "filter",
-                *MYPY_BASELINE_OPTIONS,
-                "--baseline-path",
-                str(path),
-                stdin=self.output,
-            )
-        lines = [
-            line for line in result.stdout.split("\n") if MYPY_ERROR_LINE.match(line)
-        ]
-        if result.returncode != min(count, 100) or len(lines) != count:
-            raise tool_failure("mypy_baseline filter", result, "unexpected diagnostics")
-        return lines
-
-
-def collect_mypy(root: Path) -> MypyDiagnostics:
+def collect_mypy(root: Path) -> Diagnostics:
     """Normalize mypy output and make sure no errors disappear in translation."""
     if not (root / VERSION).is_file():
         raise CheckError(f"Missing {VERSION.as_posix()}; run uv sync --locked")
@@ -236,11 +214,17 @@ def collect_mypy(root: Path) -> MypyDiagnostics:
         raise tool_failure("mypy", result, "exit status and summary disagree")
     with TemporaryDirectory() as temp:
         path = Path(temp) / "baseline.txt"
+        # The fresh list must preserve mypy's order, regardless of project settings.
         synced = run_tool(
             root,
             "mypy_baseline",
             "sync",
-            *MYPY_BASELINE_OPTIONS,
+            "--config",
+            os.devnull,
+            "--hide-stats",
+            "--no-colors",
+            "--ignore-categories",
+            "note",
             "--baseline-path",
             str(path),
             stdin=result.stdout,
@@ -249,17 +233,18 @@ def collect_mypy(root: Path) -> MypyDiagnostics:
             raise tool_failure("mypy_baseline sync", synced)
         if not path.is_file():
             raise tool_failure("mypy_baseline sync", synced, "baseline not produced")
-        baseline = entries(path.read_text(encoding="utf-8"))
-    if baseline.total() != expected:
-        raise tool_failure("mypy", result, "summary and normalized error count disagree")
-    return MypyDiagnostics(baseline, result.stdout)
+        normalized = baseline_lines(path.read_text(encoding="utf-8"))
+    raw = [line for line in result.stdout.split("\n") if MYPY_ERROR_LINE.match(line)]
+    if len(normalized) != expected or len(raw) != len(normalized):
+        raise tool_failure("mypy", result, "summary, raw and normalized counts disagree")
+    return Diagnostics(
+        [Finding(key, line) for key, line in zip(normalized, raw, strict=True)]
+    )
 
 
-def collect(
-    root: Path, *, upstream: bool = False
-) -> dict[str, RuffDiagnostics | MypyDiagnostics]:
+def collect(root: Path, *, upstream: bool = False) -> dict[str, Diagnostics]:
     """Run both diagnostic tools even when one fails."""
-    diagnostics: dict[str, RuffDiagnostics | MypyDiagnostics] = {}
+    diagnostics: dict[str, Diagnostics] = {}
     for name in LISTS:
         try:
             if name == "ruff":
@@ -353,9 +338,7 @@ def check_growth(root: Path, event: str, merge_group_base: str) -> bool:
     return False
 
 
-def upstream_diagnostics(
-    root: Path, revision: str
-) -> dict[str, RuffDiagnostics | MypyDiagnostics]:
+def upstream_diagnostics(root: Path, revision: str) -> dict[str, Diagnostics]:
     """Collect diagnostics from a formatted copy of an already merged commit."""
     commit = git(
         root, "rev-parse", "--verify", "--end-of-options", f"{revision}^{{commit}}"
@@ -387,28 +370,31 @@ def name_entries(label: str, baseline: Counter[str]) -> None:
         print(f"{label}: {entry}")
 
 
-def read_baseline(root: Path, path: str) -> Counter[str]:
-    """Read a stored baseline without silently treating it as empty if absent."""
+def read_baseline(
+    root: Path, path: str, *, missing: Counter[str] | None = None
+) -> Counter[str]:
+    """Require a stored baseline unless bootstrapping with current findings."""
     try:
         return entries((root / path).read_text(encoding="utf-8"))
     except FileNotFoundError:
+        if missing is not None:
+            return missing
         raise CheckError(f"Missing baseline: {path}; run {UPDATE_COMMAND}") from None
 
 
-def check_list(
-    root: Path, path: str, current: RuffDiagnostics | MypyDiagnostics | None
-) -> bool:
+def check_list(root: Path, path: str, current: Diagnostics | None) -> bool:
     """Compare a committed baseline with the current diagnostics."""
     old = read_baseline(root, path)
     if current is None:
         return False
-    obsolete = old - current.entries
+    found = current.entries
+    obsolete = old - found
     name_entries("Obsolete baseline entry", obsolete)
-    for line in current.new_lines(root, old):
+    for line in current.new_lines(old):
         print(f"New error: {line}")
     if obsolete:
         print(f"Remove obsolete entries with {UPDATE_COMMAND}")
-    return old == current.entries
+    return old == found
 
 
 def check(root: Path, event: str | None, merge_group_base: str) -> bool:
@@ -441,6 +427,11 @@ def update(root: Path, upstream: str | None) -> bool:
     diagnostics = collect(root)
     if len(diagnostics) != len(LISTS):
         return False
+    found = {name: current.entries for name, current in diagnostics.items()}
+    baselines = {
+        name: read_baseline(root, path, missing=found[name] if upstream is None else None)
+        for name, path in LISTS.items()
+    }
     upstream_errors = {}
     if upstream is not None:
         upstream_errors = upstream_diagnostics(root, upstream)
@@ -450,21 +441,17 @@ def update(root: Path, upstream: str | None) -> bool:
     updated_lists = {}
     pending = {}
     for name, path in LISTS.items():
-        current = diagnostics[name]
-        baseline = root / path
-        try:
-            old = entries(baseline.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            old = current.entries
-        removed = old - current.entries
-        updated = old & current.entries
+        old = baselines[name]
+        current = found[name]
+        removed = old - current
+        updated = old & current
         if upstream_errors:
-            added = (current.entries - old) & (upstream_errors[name].entries - old)
+            added = (current - old) & (upstream_errors[name].entries - old)
             updated += added
             name_entries("Added upstream baseline entry", added)
         name_entries("Removed baseline entry", removed)
-        updated_lists[baseline] = updated
-        pending[name] = current.new_lines(root, updated)
+        updated_lists[root / path] = updated
+        pending[name] = diagnostics[name].new_lines(updated)
     for baseline, updated in updated_lists.items():
         write_entries(baseline, updated)
     for lines in pending.values():
