@@ -1,0 +1,617 @@
+chunkhound/__init__.py: E501 | """Local-first engineering research for coding agents: an automatically maintained semantic index plus deep research built for code."""
+chunkhound/api/__init__.py: F401 `chunkhound.version.__version__` imported but unused; consider removing, adding to `__all__`, or using a redundant alias | from chunkhound.version import __version__
+chunkhound/api/cli/commands/search.py: E501 | "--commit-range/--commit-hash/--last-n cannot be combined with --single-hop/--multi-hop."
+chunkhound/api/cli/commands/search.py: E501 | # NOTE: this path bypasses search_impl, so diff injection (_inject_diff_service)
+chunkhound/api/cli/commands/search.py: E501 | # Show similarity score when available (semantic always; regex when query scoring is active)
+chunkhound/api/cli/commands/search.py: E501 | f"--regex ignores git diff flags ({used}); diff search requires semantic mode."
+chunkhound/api/cli/parsers/run_parser.py: E501 | # Debug ignores: print ignore context for troubleshooting without breaking JSON output
+chunkhound/api/cli/utils/rich_output.py: E501 | # Note: escape() not needed here since this is typically internal progress messages
+chunkhound/api/cli/utils/rich_output.py: E501 | f"Initial stats: {stats.get('files', 0)} files, {stats.get('chunks', 0)} chunks, {stats.get('embeddings', 0)} embeddings",
+chunkhound/api/cli/utils/rich_output.py: E501 | f"[dim]Initial stats: {stats.get('files', 0)} files, {stats.get('chunks', 0)} chunks, {stats.get('embeddings', 0)} embeddings[/dim]"
+chunkhound/api/cli/utils/rich_output.py: E501 | title=f"[bold yellow]Skipped Due to Timeout ({len(skipped_timeouts)})[/bold yellow]",
+chunkhound/api/cli/utils/validation.py: W293 Blank line contains whitespace | 
+chunkhound/autodoc/architecture/loader.py: UP047 Generic function `_enum` should use type parameters | def _enum(enum: type[_E], data: dict[str, Any], key: str) -> _E:
+chunkhound/code_mapper/c4/contract.py: UP040 Type alias `ContractElementKind` uses `TypeAlias` annotation instead of the `type` keyword | ContractElementKind: TypeAlias = Literal[
+chunkhound/code_mapper/c4/contract.py: UP040 Type alias `ContractSourceKind` uses `TypeAlias` annotation instead of the `type` keyword | ContractSourceKind: TypeAlias = Literal["code", "config", "doc"]
+chunkhound/code_mapper/c4/decisions.py: UP046 Generic class `_ChoiceQuestion` uses `Generic` subclass instead of type parameters | class _ChoiceQuestion(Generic[SubjectT]):
+chunkhound/code_mapper/c4/decisions.py: UP046 Generic class `_DecisionRun` uses `Generic` subclass instead of type parameters | class _DecisionRun(Generic[SubjectT]):
+chunkhound/code_mapper/c4/model.py: UP040 Type alias `CoverageStatus` uses `TypeAlias` annotation instead of the `type` keyword | CoverageStatus: TypeAlias = Literal["covered", "undescribed", "not_computed", "none"]
+chunkhound/code_mapper/c4/model.py: UP040 Type alias `ElementKind` uses `TypeAlias` annotation instead of the `type` keyword | ElementKind: TypeAlias = Literal[
+chunkhound/code_mapper/c4/model.py: UP040 Type alias `HistoryKind` uses `TypeAlias` annotation instead of the `type` keyword | HistoryKind: TypeAlias = Literal["continuation", "split", "merge", "new", "removed"]
+chunkhound/code_mapper/c4/model.py: UP040 Type alias `Marker` uses `TypeAlias` annotation instead of the `type` keyword | Marker: TypeAlias = Literal[
+chunkhound/code_mapper/c4/model.py: UP040 Type alias `ReferenceKind` uses `TypeAlias` annotation instead of the `type` keyword | ReferenceKind: TypeAlias = Literal["import", "call", "inherit"]
+chunkhound/code_mapper/c4/model.py: UP040 Type alias `ReferenceStatus` uses `TypeAlias` annotation instead of the `type` keyword | ReferenceStatus: TypeAlias = Literal["counts", "type_only", "unused"]
+chunkhound/code_mapper/c4/model.py: UP040 Type alias `RunKind` uses `TypeAlias` annotation instead of the `type` keyword | RunKind: TypeAlias = Literal["full", "trial"]
+chunkhound/code_mapper/c4/model.py: UP040 Type alias `SourceKind` uses `TypeAlias` annotation instead of the `type` keyword | SourceKind: TypeAlias = Literal["code", "configuration", "documentation", "topic"]
+chunkhound/code_mapper/c4/model.py: UP040 Type alias `Status` uses `TypeAlias` annotation instead of the `type` keyword | Status: TypeAlias = Literal["found", "documented"]
+chunkhound/code_mapper/c4/runtime.py: UP036 Version block is outdated for minimum Python version | if sys.version_info >= (3, 11):
+chunkhound/core/__init__.py: E501 | concerns and provide a clean separation between business logic and implementation details.
+chunkhound/core/__init__.py: F401 `chunkhound.version.__version__` imported but unused; consider removing, adding to `__all__`, or using a redundant alias | from chunkhound.version import __version__
+chunkhound/core/config/database_config.py: E501 | # Skip directory creation for in-memory databases (":memory:" is invalid on Windows)
+chunkhound/core/config/database_config.py: E501 | # database file rather than a directory layout. Create the parent and return as-is.
+chunkhound/core/config/database_config.py: E501 | description="Maximum database size in MB before indexing is stopped (None = no limit)",
+chunkhound/core/config/database_config.py: N805 First argument of a method should be named `self` | def validate_path(cls, v: Path | None) -> Path | None:
+chunkhound/core/config/database_config.py: N805 First argument of a method should be named `self` | def validate_provider(cls, v: str) -> str:
+chunkhound/core/config/fetchurl_config.py: E501 | help="Token cap applied to the truncate-option input before the LLM (default: 15000)",
+chunkhound/core/config/indexing_config.py: E501 | # 2) User provided exclude list (detect either explicit flag or any deviation from defaults)
+chunkhound/core/config/indexing_config.py: E501 | description="Enable parallel directory traversal for large codebases (auto-disabled for <4 top-level dirs)",
+chunkhound/core/config/indexing_config.py: E501 | description="Minimum top-level directories required to activate parallel discovery",
+chunkhound/core/config/indexing_config.py: E501 | description="Realtime backend for filesystem monitoring: watchman|watchdog|polling",
+chunkhound/core/config/indexing_config.py: E501 | description="Skip structured config files (JSON/YAML/TOML) larger than this (KB)",
+chunkhound/core/config/indexing_config.py: E501 | help="Skip cleanup of orphaned database records for files no longer present",
+chunkhound/core/config/indexing_config.py: N805 First argument of a method should be named `self` | def validate_patterns(cls, v: list[str]) -> list[str]:
+chunkhound/core/config/llm_config.py: E501 | """Return roles that rely on a custom OpenAI endpoint without valid model selection."""
+chunkhound/core/config/llm_config.py: E501 | """Return whether this config targets a non-official OpenAI-compatible endpoint."""
+chunkhound/core/config/llm_config.py: E501 | f"explicit model selection required for registry provider roles: {roles_text}"
+chunkhound/core/config/llm_config.py: E501 | help="Override provider for Code Mapper HyDE planning (falls back to synthesis)",
+chunkhound/core/config/research_config.py: E501 | help="Research algorithm version (v1=BFS exploration, v2=hybrid v1 synthesis + wide coverage exploration, v3=parallel BFS + wide coverage)",
+chunkhound/core/decision_log.py: UP017 Use `datetime.UTC` alias | "ts": datetime.now(timezone.utc).isoformat(),
+chunkhound/core/exceptions/core.py: E501 | context: Optional dictionary with error context (e.g., file paths, chunk IDs)
+chunkhound/core/exceptions/core.py: E501 | message = f"Database disk usage limit exceeded: {current_size_mb:.1f} MB >= {limit_mb:.1f} MB"
+chunkhound/core/exceptions/core.py: E501 | operation: Database operation that failed (e.g., "insert", "query", "update")
+chunkhound/core/models/embedding.py: E501 | f"Chunk IDs count ({len(chunk_ids)}) must match embeddings count ({len(self.embeddings)})",
+chunkhound/core/models/embedding.py: E501 | f"Embedding vector length ({len(embedding)}) must match dimensions ({self.dims})",
+chunkhound/core/models/embedding.py: E501 | f"Vector length ({len(self.vector)}) must match dimensions ({self.dims})",
+chunkhound/core/models/embedding.py: E501 | metadata, vector data, and provides methods for working with embeddings in a type-safe manner.
+chunkhound/core/models/embedding.py: E501 | return f"Embedding(chunk_id={self.chunk_id}, {self.provider_model_key}, dims={self.dims})"
+chunkhound/core/models/embedding.py: E501 | return f"EmbeddingResult({self.count} embeddings, {self.provider_model_key}, dims={self.dims})"
+chunkhound/core/types/common.py: I001 Import block is un-sorted or un-formatted | from enum import Enum
+chunkhound/interfaces/__init__.py: E501 | """Interfaces package for ChunkHound - abstract protocols for provider implementations."""
+chunkhound/interfaces/database_provider.py: E501 | """Batch cosine similarity between a query embedding and stored chunk embeddings.
+chunkhound/interfaces/database_provider.py: E501 | """DatabaseProvider protocol for ChunkHound - abstract interface for database implementations."""
+chunkhound/interfaces/database_provider.py: E501 | """Delete multiple files and their chunks/embeddings completely (asynchronous)."""
+chunkhound/interfaces/database_provider.py: E501 | """Get all chunks with their metadata including file paths (provider-agnostic)."""
+chunkhound/interfaces/database_provider.py: E501 | """Get set of chunk IDs that already have embeddings for given provider/model."""
+chunkhound/interfaces/database_provider.py: E501 | """Upsert a file record with skip_reason to prevent re-scanning (asynchronous)."""
+chunkhound/interfaces/database_provider.py: E501 | Dict mapping chunk_id to cosine similarity score (0.0 for missing embeddings).
+chunkhound/interfaces/database_provider.py: E501 | batch_size: Optional batch size for database operations (uses provider default if None)
+chunkhound/interfaces/database_provider.py: E501 | operation: Optional operation context (e.g., "post-chunking", "post-indexing")
+chunkhound/interfaces/database_provider.py: E501 | path_filter: Optional relative path to limit search scope (e.g., 'src/', 'tests/')
+chunkhound/interfaces/database_provider.py: E501 | path_filter: Optional relative path to limit search scope (e.g., 'src/', 'tests/')
+chunkhound/interfaces/embedding_provider.py: E501 | """EmbeddingProvider protocol for ChunkHound - abstract interface for embedding implementations."""
+chunkhound/interfaces/embedding_provider.py: E501 | """Model name (e.g., 'text-embedding-3-small', 'sentence-transformers/all-MiniLM-L6-v2')."""
+chunkhound/interfaces/embedding_provider.py: E501 | Examples: VoyageAI=40 (2000 RPM), OpenAI=8 (tier-based), Ollama=16 (local GPU)
+chunkhound/interfaces/embedding_provider.py: F401 `chunkhound.core.exceptions.embedding.EmbeddingConfigurationError` imported but unused | EmbeddingConfigurationError,
+chunkhound/interfaces/embedding_provider.py: F401 `chunkhound.core.exceptions.embedding.EmbeddingDimensionError` imported but unused | EmbeddingDimensionError,
+chunkhound/interfaces/embedding_provider.py: F401 `chunkhound.core.exceptions.embedding.EmbeddingProviderError` imported but unused | EmbeddingProviderError,
+chunkhound/interfaces/language_parser.py: E501 | """LanguageParser protocol for ChunkHound - abstract interface for language parsing implementations."""
+chunkhound/parser.py: E501 | """Parse incrementally using TreeCache if available, fallback to direct parsing."""
+chunkhound/parser.py: E501 | """Tree-sitter based code parser using the registry system for all language support."""
+chunkhound/parsers/mapping_adapter.py: E501 | # Check for additional definition patterns (e.g., field_declaration for Java)
+chunkhound/parsers/mapping_adapter.py: E501 | # File-level and large container nodes that should never be returned as definitions
+chunkhound/parsers/mapping_adapter.py: E501 | # These would create oversized chunks containing entire files or large code sections
+chunkhound/parsers/mapping_adapter.py: N806 Variable `FILE_LEVEL_NODES` in function should be lowercase | FILE_LEVEL_NODES = {
+chunkhound/parsers/mappings/_shared/js_family_extraction.py: E501 | # Captured by LEXICAL_DECLARATION_CONFIG in `_shared/js_query_patterns.py`.
+chunkhound/parsers/mappings/_shared/js_family_extraction.py: E501 | # `lexical_declaration` doesn't include "variable" in its node type, so we
+chunkhound/parsers/mappings/_shared/js_query_patterns.py: E501 | value: [(object) (array) (number) (string) (true) (false) (null) (undefined)] @init
+chunkhound/parsers/mappings/_shared/js_query_patterns.py: E501 | value: [(object) (array) (number) (string) (true) (false) (null) (undefined)] @init
+chunkhound/parsers/mappings/bash.py: E501 | """Get tree-sitter query pattern for class definitions (not applicable to Bash)."""
+chunkhound/parsers/mappings/bash.py: W293 Blank line contains whitespace | 
+chunkhound/parsers/mappings/bash.py: W293 Blank line contains whitespace | 
+chunkhound/parsers/mappings/bash.py: W293 Blank line contains whitespace | 
+chunkhound/parsers/mappings/bash.py: W293 Blank line contains whitespace | 
+chunkhound/parsers/mappings/bash.py: W293 Blank line contains whitespace | 
+chunkhound/parsers/mappings/bash.py: W293 Blank line contains whitespace | 
+chunkhound/parsers/mappings/bash.py: W293 Blank line contains whitespace | 
+chunkhound/parsers/mappings/cpp.py: E501 | # Get the identifier (variable name) - may be nested in pointer_declarator
+chunkhound/parsers/mappings/cpp.py: E501 | # Look for type_parameter_declaration and template_template_parameter_declaration
+chunkhound/parsers/mappings/css.py: E501 | # :root/:* var blocks are STRUCTURE (namespace); plain rule sets are blocks.
+chunkhound/parsers/mappings/css.py: E501 | # DEFINITION↔STRUCTURE is a valid pair for OOP languages (class+method);
+chunkhound/parsers/mappings/css.py: E501 | # Prevent :root/:* var blocks from merging with adjacent rule-set chunks.
+chunkhound/parsers/mappings/css.py: E501 | (Bootstrap theme tokens) by checking whether any selector part is ``:root`` or ``*``.
+chunkhound/parsers/mappings/dart.py: E501 | # In Dart AST: const/final keywords are at the same level as static_final_declaration_list
+chunkhound/parsers/mappings/dart.py: E501 | # This works for both top-level (parent: program) and class-level (parent: declaration) scopes
+chunkhound/parsers/mappings/groovy.py: E501 | """Clean Groovy comment text by removing comment markers and Groovydoc formatting.
+chunkhound/parsers/mappings/groovy.py: E501 | # Extract class path: import com.example.Foo; or import static com.example.Foo.bar;
+chunkhound/parsers/mappings/groovy.py: E501 | # For field_declaration and local_variable_declaration, extract variable name
+chunkhound/parsers/mappings/groovy.py: E501 | # Try to extract type from "Type varName" or just "varName" format
+chunkhound/parsers/mappings/groovy.py: E501 | 1. Static final fields: class-level constants (requires both 'static' and 'final')
+chunkhound/parsers/mappings/groovy.py: E501 | List of constant dictionaries with 'name', 'value', and optional 'type' keys,
+chunkhound/parsers/mappings/hcl.py: E501 | # Capture attribute key/value pairs and object elements (but not blocks here)
+chunkhound/parsers/mappings/hcl.py: E501 | # Only use explicit HCL blocks as containers (avoid noisy body/object captures)
+chunkhound/parsers/mappings/hcl.py: E501 | List of dicts with 'name', 'value', and optional 'type' keys, or None if not applicable
+chunkhound/parsers/mappings/hcl.py: E501 | Structure: identifier (type), then 0..n labels (string_lit or identifier) until `{`.
+chunkhound/parsers/mappings/html.py: E402 Module level import not at top of file | from chunkhound.core.types.common import Language
+chunkhound/parsers/mappings/html.py: E402 Module level import not at top of file | from chunkhound.parsers.mappings._shared.css_family_helpers import (
+chunkhound/parsers/mappings/html.py: E402 Module level import not at top of file | from chunkhound.parsers.mappings.base import BaseMapping
+chunkhound/parsers/mappings/html.py: E402 Module level import not at top of file | from chunkhound.parsers.universal_engine import UniversalConcept
+chunkhound/parsers/mappings/html.py: E402 Module level import not at top of file | from tree_sitter import Node, Parser as _TSParser
+chunkhound/parsers/mappings/html.py: E501 | (#match? @tag_name "^(section|article|main|header|footer|nav|aside|form|table|details|dialog|figure|fieldset)$")
+chunkhound/parsers/mappings/html.py: I001 Import block is un-sorted or un-formatted | from tree_sitter import Node, Parser as _TSParser
+chunkhound/parsers/mappings/java.py: E501 | # For field_declaration and local_variable_declaration, extract variable name
+chunkhound/parsers/mappings/json.py: E501 | """Extract function name from a function definition node (not applicable to JSON)."""
+chunkhound/parsers/mappings/json.py: E501 | """Get tree-sitter query pattern for class definitions (not applicable to JSON)."""
+chunkhound/parsers/mappings/json.py: E501 | """Get tree-sitter query pattern for comments (JSON doesn't support comments)."""
+chunkhound/parsers/mappings/json.py: E501 | """Get tree-sitter query pattern for function definitions (not applicable to JSON)."""
+chunkhound/parsers/mappings/json.py: E501 | # Store formatted version in metadata for cases where pretty-printed JSON is needed
+chunkhound/parsers/mappings/json.py: W293 Blank line contains whitespace | 
+chunkhound/parsers/mappings/json.py: W293 Blank line contains whitespace | 
+chunkhound/parsers/mappings/json.py: W293 Blank line contains whitespace | 
+chunkhound/parsers/mappings/json.py: W293 Blank line contains whitespace | 
+chunkhound/parsers/mappings/json.py: W293 Blank line contains whitespace | 
+chunkhound/parsers/mappings/json.py: W293 Blank line contains whitespace | 
+chunkhound/parsers/mappings/jsx.py: E501 | """Get tree-sitter query for JSX function definitions including React components.
+chunkhound/parsers/mappings/jsx.py: E501 | Tree-sitter query string for finding function definitions and React components
+chunkhound/parsers/mappings/kotlin.py: E501 | # Note: interfaces are represented as class_declaration in Kotlin's tree-sitter
+chunkhound/parsers/mappings/lua.py: E501 | # Navigate: variable_declaration -> assignment_statement -> variable_list -> identifier
+chunkhound/parsers/mappings/lua.py: E501 | # Navigate: variable_declaration -> assignment_statement -> variable_list -> identifier
+chunkhound/parsers/mappings/makefile.py: E501 | """Extract class name from a class definition node (not applicable to Makefiles)."""
+chunkhound/parsers/mappings/makefile.py: E501 | """Get tree-sitter query pattern for class definitions (not applicable to Makefiles)."""
+chunkhound/parsers/mappings/makefile.py: W293 Blank line contains whitespace | 
+chunkhound/parsers/mappings/makefile.py: W293 Blank line contains whitespace | 
+chunkhound/parsers/mappings/makefile.py: W293 Blank line contains whitespace | 
+chunkhound/parsers/mappings/makefile.py: W293 Blank line contains whitespace | 
+chunkhound/parsers/mappings/makefile.py: W293 Blank line contains whitespace | 
+chunkhound/parsers/mappings/makefile.py: W293 Blank line contains whitespace | 
+chunkhound/parsers/mappings/markdown.py: E501 | # Combine heading and code block queries - these are the main "definitions" in markdown
+chunkhound/parsers/mappings/markdown.py: E501 | # Link reference definitions only (inline links/images aren't reliably parseable)
+chunkhound/parsers/mappings/markdown.py: E501 | In Markdown, sections (defined by headers) are the closest equivalent to classes.
+chunkhound/parsers/mappings/matlab.py: E501 | # not assignments inside function bodies (those are extracted via function_definition)
+chunkhound/parsers/mappings/objc.py: E501 | # System includes (#include <...> or #import <...>) - external, return empty list
+chunkhound/parsers/mappings/objc.py: E501 | ; Note: Tree-sitter queries search entire tree by default (top-level, function-scoped, nested blocks)
+chunkhound/parsers/mappings/objc.py: E501 | ; This pattern matches declarations at ALL nesting levels (top-level, methods, nested blocks, etc.)
+chunkhound/parsers/mappings/objc.py: E501 | import_text: The import statement text (e.g., '#include "file.h"' or '#import "file.h"')
+chunkhound/parsers/mappings/php.py: E501 | # First argument is the constant name (usually a string)
+chunkhound/parsers/mappings/swift.py: E501 | # Check if it's an extension (uses class_declaration with extension keyword child)
+chunkhound/parsers/mappings/swift.py: E501 | # For class_declaration (handles classes, structs, enums, actors, extensions)
+chunkhound/parsers/mappings/swift.py: E501 | # For class_declaration, check the keyword child to determine actual type
+chunkhound/parsers/mappings/swift.py: E501 | # Note: class_declaration is used for classes, structs, enums, actors, and extensions
+chunkhound/parsers/mappings/swift.py: E501 | # Other types (struct, enum, class) don't get prefixes in symbol names
+chunkhound/parsers/mappings/swift.py: E501 | Access modifier string (public, private, internal, fileprivate, open) or None
+chunkhound/parsers/mappings/swift.py: E501 | List of dictionaries with "name", "value", and optionally "type" keys, or None
+chunkhound/parsers/mappings/text.py: E501 | """Extract function name from a function definition node (not applicable to text)."""
+chunkhound/parsers/mappings/text.py: E501 | """Get tree-sitter query pattern for class definitions (not applicable to text)."""
+chunkhound/parsers/mappings/text.py: E501 | """Get tree-sitter query pattern for comments (text files don't have formal comments)."""
+chunkhound/parsers/mappings/text.py: E501 | """Get tree-sitter query pattern for function definitions (not applicable to text)."""
+chunkhound/parsers/mappings/text.py: E501 | return f"Document with {len(paragraphs)} paragraphs:\n\n{paragraphs[0][:200]}..."
+chunkhound/parsers/mappings/toml.py: E501 | """Extract function name from a function definition node (not applicable to TOML)."""
+chunkhound/parsers/mappings/toml.py: E501 | """Get tree-sitter query pattern for class definitions (not applicable to TOML)."""
+chunkhound/parsers/mappings/toml.py: E501 | """Get tree-sitter query pattern for comments (TOML supports comments but no tree-sitter)."""
+chunkhound/parsers/mappings/toml.py: E501 | """Get tree-sitter query pattern for function definitions (not applicable to TOML)."""
+chunkhound/parsers/mappings/toml.py: W293 Blank line contains whitespace | 
+chunkhound/parsers/mappings/tsx.py: E501 | """Get tree-sitter query for TSX function definitions including typed React components.
+chunkhound/parsers/mappings/tsx.py: E501 | Tree-sitter query string for finding comments including TSDoc and JSX comments
+chunkhound/parsers/mappings/tsx.py: E501 | Tree-sitter query string for finding function definitions and React components
+chunkhound/parsers/mappings/tsx.py: W291 Trailing whitespace | ; Regular hook variable declarations
+chunkhound/parsers/mappings/tsx.py: W291 Trailing whitespace | name: (identifier) @component.name
+chunkhound/parsers/mappings/tsx.py: W291 Trailing whitespace | open_tag: (jsx_opening_element
+chunkhound/parsers/mappings/typescript.py: E501 | # Find the method name (can be identifier, string, computed_property_name)
+chunkhound/parsers/mappings/typescript.py: E501 | # For functions, check if they're likely React components starting with uppercase
+chunkhound/parsers/mappings/typescript.py: E501 | List of access modifiers (public, private, protected, static, readonly, etc.)
+chunkhound/parsers/mappings/vue_template.py: E501 | # Normalize bare v-slot/# and v-else the same way valued forms are normalized
+chunkhound/parsers/mappings/vue_template.py: E501 | **Note on v-model metadata shape**: Previous versions of ChunkHound used a single `model_modifier` string field (populated from the tree-sitter `directive_argument` node). This was semantically incorrect for several forms (e.g. `v-model:foo`, `v-model:foo.trim`, and cases with multiple modifiers). The current shape (`modifiers` as a list + separate `model_argument`) is more accurate and was introduced as part of the Python 3.14 / tree-sitter grammar compatibility work.
+chunkhound/parsers/mappings/vue_template.py: E501 | - `directive_type`: One of `"event_handler"`, `"property_binding"`, `"v-model"`, `"slot"`, `"v-if"`, `"v-else-if"`, `"v-else"`, `"v-for"`, `"interpolation"`, or `"component_usage"`.
+chunkhound/parsers/mappings/vue_template.py: E501 | - `event_name`, `property_name`, `slot_name`: The base name (modifiers are stripped for events and bindings).
+chunkhound/parsers/mappings/vue_template.py: E501 | - `modifiers`: List of modifiers (e.g. `["trim", "number"]`). Empty list when none present.
+chunkhound/parsers/mappings/vue_template.py: E501 | Dict with keys: 'directive', 'argument', 'value' or None if not a valid directive
+chunkhound/parsers/mappings/vue_template.py: E501 | directive_attr_text: The raw directive attribute text (e.g., 'v-if="condition"')
+chunkhound/parsers/mappings/vue_template.py: I001 Import block is un-sorted or un-formatted | from pathlib import Path
+chunkhound/parsers/mappings/vue_template.py: UP006 Use `list` instead of `List` for type annotation | modifiers: List[str]
+chunkhound/parsers/mappings/vue_template.py: UP035 `typing.List` is deprecated, use `list` instead | from typing import Any, List, Optional
+chunkhound/parsers/mappings/vue_template.py: UP045 Use `X | None` for type annotations | argument: Optional[str]
+chunkhound/parsers/mappings/yaml.py: E501 | """Extract function name from a function definition node (not applicable to YAML)."""
+chunkhound/parsers/mappings/yaml.py: E501 | """Get tree-sitter query pattern for class definitions (not applicable to YAML)."""
+chunkhound/parsers/mappings/yaml.py: E501 | """Get tree-sitter query pattern for function definitions (not applicable to YAML)."""
+chunkhound/parsers/mappings/yaml.py: W293 Blank line contains whitespace | 
+chunkhound/parsers/mappings/yaml.py: W293 Blank line contains whitespace | 
+chunkhound/parsers/mappings/yaml.py: W293 Blank line contains whitespace | 
+chunkhound/parsers/mappings/yaml.py: W293 Blank line contains whitespace | 
+chunkhound/parsers/mappings/yaml.py: W293 Blank line contains whitespace | 
+chunkhound/parsers/mappings/yaml.py: W293 Blank line contains whitespace | 
+chunkhound/parsers/mappings/yaml.py: W293 Blank line contains whitespace | 
+chunkhound/parsers/parser_factory.py: I001 Import block is un-sorted or un-formatted | import logging
+chunkhound/providers/__init__.py: E501 | """Providers package for ChunkHound - concrete implementations of abstract interfaces."""
+chunkhound/providers/database/duckdb/chunk_repository.py: E501 | """Get all chunks with their metadata including file paths (provider-agnostic)."""
+chunkhound/providers/database/duckdb/chunk_repository.py: E501 | INSERT INTO chunks (file_id, chunk_type, symbol, code, start_line, end_line,
+chunkhound/providers/database/duckdb/chunk_repository.py: E501 | INSERT INTO chunks (file_id, chunk_type, symbol, code, start_line, end_line,
+chunkhound/providers/database/duckdb/chunk_repository.py: E501 | start_byte, end_byte, language, created_at, updated_at, metadata
+chunkhound/providers/database/duckdb/chunk_repository.py: E501 | start_byte, end_byte, language, created_at, updated_at, metadata
+chunkhound/providers/database/duckdb/connection_manager.py: E402 Module level import not at top of file | from chunkhound.core.exceptions import DatabaseError
+chunkhound/providers/database/duckdb/connection_manager.py: E402 Module level import not at top of file | from chunkhound.utils import work_lock
+chunkhound/providers/database/duckdb/connection_manager.py: E402 Module level import not at top of file | from chunkhound.utils.duckdb_paths import (
+chunkhound/providers/database/duckdb/connection_manager.py: E402 Module level import not at top of file | from chunkhound.utils.logging_guard import log_if_not_mcp
+chunkhound/providers/database/duckdb/connection_manager.py: E402 Module level import not at top of file | from chunkhound.utils.windows_constants import _unlink_compacted
+chunkhound/providers/database/duckdb/connection_manager.py: E402 Module level import not at top of file | from loguru import logger
+chunkhound/providers/database/duckdb/connection_manager.py: E402 Module level import not at top of file | import duckdb
+chunkhound/providers/database/duckdb/connection_manager.py: E501 | # Note: Schema and index creation is now handled by DuckDBProvider's executor
+chunkhound/providers/database/duckdb/connection_manager.py: E501 | # and VSS is not yet loaded — that crash is a C++ abort, not a catchable exception.
+chunkhound/providers/database/duckdb/embedding_repository.py: E501 | """Create the dimension-specific embedding table when no provider is available."""
+chunkhound/providers/database/duckdb/embedding_repository.py: E501 | """Get set of chunk IDs that already have embeddings for given provider/model."""
+chunkhound/providers/database/duckdb/embedding_repository.py: E501 | "insert_embeddings_batch failed while enforcing strict HNSW restore: "
+chunkhound/providers/database/duckdb/embedding_repository.py: E501 | "📈 Recreating exact HNSW indexes after bulk embedding upsert"
+chunkhound/providers/database/duckdb/embedding_repository.py: E501 | # Continue - data is inserted, just no index optimization for search
+chunkhound/providers/database/duckdb/embedding_repository.py: E501 | # Create the missing HNSW index for semantic search functionality
+chunkhound/providers/database/duckdb/embedding_repository.py: E501 | # Note: _ensure_embedding_table_exists automatically creates standard HNSW indexes
+chunkhound/providers/database/duckdb/embedding_repository.py: E501 | For large batches (>= batch_size threshold), uses the Context7-recommended optimization:
+chunkhound/providers/database/duckdb/embedding_repository.py: E501 | embeddings_data: List of dicts with keys: chunk_id, provider, model, embedding, dims
+chunkhound/providers/database/duckdb/embedding_repository.py: E501 | f"✅ Created missing HNSW index for {provider}/{model} ({dims}D)"
+chunkhound/providers/database/duckdb/embedding_repository.py: E501 | f"✅ Parameterized UPSERT completed in {insert_time:.3f}s ({total_inserted / insert_time:.1f} emb/s)"
+chunkhound/providers/database/duckdb/embedding_repository.py: E501 | f"✅ Small parameterized UPSERT batch completed in {small_time:.3f}s ({len(embeddings_data) / small_time:.1f} emb/s)"
+chunkhound/providers/database/duckdb/embedding_repository.py: E501 | f"❌ Failed to create HNSW index for {provider}/{model} ({dims}D): {e}"
+chunkhound/providers/database/duckdb/embedding_repository.py: E501 | f"🎯 Standard batch insert: {total_inserted} embeddings in {insert_time:.3f}s ({total_inserted / insert_time:.1f} embeddings/sec)"
+chunkhound/providers/database/duckdb/embedding_repository.py: E501 | f"🏆 HNSW-optimized batch insert: {total_inserted} embeddings in {insert_time:.3f}s ({total_inserted / insert_time:.1f} embeddings/sec) - Expected 10-20x speedup achieved!"
+chunkhound/providers/database/duckdb/embedding_repository.py: E501 | f"🔄 Starting optimized batch insert of {actual_batch_size} embeddings (HNSW threshold: {hnsw_threshold})"
+chunkhound/providers/database/duckdb/embedding_repository.py: E501 | f"🔍 No HNSW index found for {dims}D embeddings, creating one now"
+chunkhound/providers/database/duckdb/embedding_repository.py: E501 | f"🔍 Small batch: preserving HNSW indexes for semantic search ({actual_batch_size} < {hnsw_threshold})"
+chunkhound/providers/database/duckdb/embedding_repository.py: E501 | f"🔧 Large batch detected ({actual_batch_size} embeddings >= {hnsw_threshold}), applying HNSW optimization"
+chunkhound/providers/database/duckdb/embedding_repository.py: E501 | f"🚀 Large batch: using HNSW optimization ({actual_batch_size} >= {hnsw_threshold})"
+chunkhound/providers/database/duckdb/file_repository.py: E501 | """DuckDB file repository implementation for ChunkHound - handles file CRUD operations."""
+chunkhound/providers/database/duckdb/file_repository.py: E501 | INSERT INTO files (path, name, extension, size, modified_time, language)
+chunkhound/providers/database/duckdb/file_repository.py: E501 | SELECT id, path, name, extension, size, modified_time, language, created_at, updated_at
+chunkhound/providers/database/duckdb/file_repository.py: E501 | SELECT id, path, name, extension, size, modified_time, language, created_at, updated_at
+chunkhound/providers/database/duckdb/schema_constants.py: E501 | """Return the canonical unique upsert-contract index name for one embedding table."""
+chunkhound/providers/database/duckdb/schema_constants.py: E501 | Input like ``"id INTEGER PRIMARY KEY ..., path TEXT ..."`` → ``["id", "path", ...]``.
+chunkhound/providers/database/duckdb_provider.py: E402 Module level import not at top of file | from chunkhound.providers.database.duckdb.schema_constants import (
+chunkhound/providers/database/duckdb_provider.py: E501 | """A DuckDB database was reopened under a different indexed root than the one it was claimed for."""
+chunkhound/providers/database/duckdb_provider.py: E501 | """Close database connection with optional checkpointing - delegate to connection manager."""
+chunkhound/providers/database/duckdb_provider.py: E501 | """Create database indexes for performance optimization - delegate to connection manager."""
+chunkhound/providers/database/duckdb_provider.py: E501 | """Create database schema for files, chunks, and embeddings - delegate to connection manager."""
+chunkhound/providers/database/duckdb_provider.py: E501 | """Delete a file and all its chunks/embeddings completely - delegate to file repository."""
+chunkhound/providers/database/duckdb_provider.py: E501 | """Delete all embeddings for a specific chunk - delegate to embedding repository."""
+chunkhound/providers/database/duckdb_provider.py: E501 | """DuckDB provider implementation for ChunkHound - concrete database provider using DuckDB.
+chunkhound/providers/database/duckdb_provider.py: E501 | """Ensure embedding table exists for given dimensions - delegate to connection manager."""
+chunkhound/providers/database/duckdb_provider.py: E501 | """Execute bulk operation with automatic HNSW index management and transaction safety.
+chunkhound/providers/database/duckdb_provider.py: E501 | """Executor method for bulk operations with index management - runs in DB thread."""
+chunkhound/providers/database/duckdb_provider.py: E501 | """Executor method for get_all_chunks_with_metadata query - runs in DB thread."""
+chunkhound/providers/database/duckdb_provider.py: E501 | """Executor: batch cosine similarity between query embedding and stored chunk embeddings."""
+chunkhound/providers/database/duckdb_provider.py: E501 | """Get all chunks with their metadata including file paths - delegate to chunk repository."""
+chunkhound/providers/database/duckdb_provider.py: E501 | """Get embedding for specific chunk, provider, and model - delegate to embedding repository."""
+chunkhound/providers/database/duckdb_provider.py: E501 | """Get information about the database connection - delegate to connection manager."""
+chunkhound/providers/database/duckdb_provider.py: E501 | """Get list of all embedding tables (dimension-specific) - delegate to connection manager."""
+chunkhound/providers/database/duckdb_provider.py: E501 | """Get set of chunk IDs that already have embeddings for given provider/model - delegate to embedding repository."""
+chunkhound/providers/database/duckdb_provider.py: E501 | """Insert multiple chunks in batch using optimized DuckDB bulk loading - delegate to chunk repository.
+chunkhound/providers/database/duckdb_provider.py: E501 | """Perform health check and return status information - delegate to connection manager."""
+chunkhound/providers/database/duckdb_provider.py: E501 | """Rebuild all embedding tables together so the shared sequence can be reseeded."""
+chunkhound/providers/database/duckdb_provider.py: E501 | """Safely extract file ID from either dict or File model - delegate to file repository."""
+chunkhound/providers/database/duckdb_provider.py: E501 | "Migrating chunks table: removing unused 'size' and 'signature' columns"
+chunkhound/providers/database/duckdb_provider.py: E501 | "SELECT path FROM files WHERE path LIKE ? ESCAPE '\\' ORDER BY path",
+chunkhound/providers/database/duckdb_provider.py: E501 | #     logger.debug(f"Table {table} has chunk_id={chunk_id} but with different provider/model: {all_for_chunk}")
+chunkhound/providers/database/duckdb_provider.py: E501 | # Add metadata column if it doesn't exist (for databases without size/signature migration)
+chunkhound/providers/database/duckdb_provider.py: E501 | # Check if table exists for these dimensions (reuse existing validation pattern)
+chunkhound/providers/database/duckdb_provider.py: E501 | # Commit data changes before recreating HNSW indexes. DuckDB VSS HNSW indexes
+chunkhound/providers/database/duckdb_provider.py: E501 | # Detect dimensions from query embedding (reuse pattern from search_semantic)
+chunkhound/providers/database/duckdb_provider.py: E501 | # Embedding indexes are created per-table in _executor_ensure_embedding_table_exists()
+chunkhound/providers/database/duckdb_provider.py: E501 | # Extract dimensions from table name (e.g., "embeddings_1536" -> 1536)
+chunkhound/providers/database/duckdb_provider.py: E501 | # Get dimensions (should be consistent across all tables for same provider/model)
+chunkhound/providers/database/duckdb_provider.py: E501 | # Initialize embedding repository with provider reference for transaction awareness
+chunkhound/providers/database/duckdb_provider.py: E501 | # Prepend / so %/repo_a/% only matches repo_a as a complete directory component.
+chunkhound/providers/database/duckdb_provider.py: E501 | # SQLite/DuckDB doesn't support DROP COLUMN directly, need to recreate table
+chunkhound/providers/database/duckdb_provider.py: E501 | # do not support CreateDeltaIndex, so committing a transaction that contains an
+chunkhound/providers/database/duckdb_provider.py: E501 | # logger.debug(f"Found embedding in table {table} for chunk_id={chunk_id}")
+chunkhound/providers/database/duckdb_provider.py: E501 | # logger.debug(f"Looking for embedding: chunk_id={chunk_id}, provider='{provider}', model='{model}'")
+chunkhound/providers/database/duckdb_provider.py: E501 | (path, name, extension, size, modified_time, content_hash, language, skip_reason)
+chunkhound/providers/database/duckdb_provider.py: E501 | )  # CURRENT_TIMESTAMP parses as a column name in SET clauses; use now() instead
+chunkhound/providers/database/duckdb_provider.py: E501 | INSERT INTO files (path, name, extension, size, modified_time, content_hash, language)
+chunkhound/providers/database/duckdb_provider.py: E501 | SELECT id, path, name, extension, size, modified_time, language, content_hash, created_at, updated_at
+chunkhound/providers/database/duckdb_provider.py: E501 | SELECT id, path, name, extension, size, modified_time, language, created_at, updated_at
+chunkhound/providers/database/duckdb_provider.py: E501 | f"Available provider/model combinations for this chunk: {all_providers_models}"
+chunkhound/providers/database/duckdb_provider.py: E501 | f"CREATE SEQUENCE {self._quote_duckdb_identifier(sequence_name)} START {next_value}"
+chunkhound/providers/database/duckdb_provider.py: E501 | f"DROP INDEX IF EXISTS {self._quote_duckdb_identifier(custom_index_name)}"
+chunkhound/providers/database/duckdb_provider.py: E501 | f"DROP INDEX IF EXISTS {self._quote_duckdb_identifier(standard_index_name)}"
+chunkhound/providers/database/duckdb_provider.py: E501 | f"INSERT INTO {qtname} ({elist}) SELECT {elist} FROM src.{qtname}"
+chunkhound/providers/database/duckdb_provider.py: E501 | f"No embedding found for chunk_id={chunk_id}, provider='{provider}', model='{model}'"
+chunkhound/providers/database/duckdb_provider.py: E501 | f"No embeddings table found for {query_dims} dimensions ({table_name})"
+chunkhound/providers/database/duckdb_provider.py: E501 | f"No embeddings table found for {query_dims} dimensions ({table_name})"
+chunkhound/providers/database/duckdb_provider.py: E501 | f"SELECT COALESCE(MAX(id), 0) FROM {self._quote_duckdb_identifier(table_name)}"
+chunkhound/providers/database/duckdb_provider.py: E501 | f"SELECT COALESCE(MAX(id), 0) FROM {self._quote_duckdb_identifier(table_name)}"
+chunkhound/providers/database/duckdb_provider.py: E501 | f"{duplicate_count} duplicate legacy embedding rows during migration"
+chunkhound/providers/database/duckdb_provider.py: E501 | f"{mutation_label} cannot run while another DuckDB transaction is active"
+chunkhound/providers/database/duckdb_provider.py: E501 | f"{mutation_label} failed: {e}; rollback failed: {rollback_error}"
+chunkhound/providers/database/duckdb_provider.py: E501 | f"{mutation_label} failed: {e}; rollback failed: {rollback_error}"
+chunkhound/providers/database/duckdb_provider.py: E501 | f"{mutation_label} left {remaining_embedding_count} stale embedding rows "
+chunkhound/providers/database/duckdb_provider.py: E501 | f"{table_name} ({embedding.chunk_id}, {embedding.provider}, {embedding.model})"
+chunkhound/providers/database/duckdb_provider.py: E501 | updated_at = now()  -- CURRENT_TIMESTAMP parses as a column name in ON CONFLICT SET; use now() instead
+chunkhound/providers/database/duckdb_provider.py: F841 Local variable `all_for_chunk` is assigned to but never used | all_for_chunk = conn.execute(
+chunkhound/providers/database/duckdb_provider.py: I001 Import block is un-sorted or un-formatted | from chunkhound.providers.database.duckdb.schema_constants import (
+chunkhound/providers/database/duckdb_provider.py: I001 Import block is un-sorted or un-formatted | import json
+chunkhound/providers/database/duckdb_provider.py: UP032 Use f-string instead of `format` call | """
+chunkhound/providers/database/duckdb_provider.py: W291 Trailing whitespace | FROM information_schema.columns
+chunkhound/providers/database/duckdb_provider.py: W291 Trailing whitespace | SELECT
+chunkhound/providers/database/duckdb_provider.py: W291 Trailing whitespace | SELECT DISTINCT chunk_id
+chunkhound/providers/database/duckdb_provider.py: W291 Trailing whitespace | SELECT column_name
+chunkhound/providers/database/duckdb_provider.py: W291 Trailing whitespace | WHERE table_name = 'chunks'
+chunkhound/providers/database/serial_database_provider.py: E501 | """Async: batch cosine similarity between query embedding and stored chunk embeddings."""
+chunkhound/providers/database/serial_database_provider.py: E501 | # Don't raise the exception, just log it - allows test initialization to continue
+chunkhound/providers/database/serial_database_provider.py: E501 | # NOTE: ProviderRegistry.register_provider expects an instance, not a factory.
+chunkhound/providers/database/serial_database_provider.py: E501 | f"Directory processing complete: {files_processed}/{len(unique_files)} files, "
+chunkhound/providers/database/serial_executor.py: E501 | """Fast-fail new work while compaction or the Rust pipeline owns the database."""
+chunkhound/providers/database/serial_executor.py: E501 | """Publish Rust-pipeline-owns-the-file state to callers before they enqueue work."""
+chunkhound/providers/embeddings/batch_utils.py: E501 | single_text_fallback: Whether to use first chunk as fallback for oversized single text
+chunkhound/providers/embeddings/batch_utils.py: E731 Do not assign a `lambda` expression, use a `def` | with_anthropic_token_handling = lambda: with_token_limit_handling(
+chunkhound/providers/embeddings/batch_utils.py: E731 Do not assign a `lambda` expression, use a `def` | with_generic_token_handling = lambda: with_token_limit_handling(
+chunkhound/providers/embeddings/batch_utils.py: E731 Do not assign a `lambda` expression, use a `def` | with_openai_token_handling = lambda: with_token_limit_handling(openai_token_limit_check)
+chunkhound/providers/embeddings/openai_provider.py: E501 | """Ensure the OpenAI client is initialized (must be called from async context)."""
+chunkhound/providers/embeddings/openai_provider.py: E501 | """OpenAI embedding provider implementation for ChunkHound - concrete embedding provider using OpenAI API."""
+chunkhound/providers/embeddings/openai_provider.py: E501 | """Rerank documents using configured rerank model with automatic batch splitting.
+chunkhound/providers/embeddings/openai_provider.py: E501 | """Validate output_dims config and reject missing dims for client-side truncation."""
+chunkhound/providers/embeddings/openai_provider.py: E501 | "For production use, explicitly set rerank_format to 'cohere' or 'tei'."
+chunkhound/providers/embeddings/openai_provider.py: E501 | "Invalid rerank response: results must have 'relevance_score' or 'score' field"
+chunkhound/providers/embeddings/openai_provider.py: E501 | "Using rerank_format='auto' may cause first request to fail if format guess is wrong. "
+chunkhound/providers/embeddings/openai_provider.py: E501 | # Add Authorization header if API key is set (required for TEI with --api-key)
+chunkhound/providers/embeddings/openai_provider.py: E501 | # Cohere includes top_n in request, but we apply this uniformly for consistency
+chunkhound/providers/embeddings/openai_provider.py: E501 | # Double-check pattern: check if another task already detected the format
+chunkhound/providers/embeddings/openai_provider.py: E501 | # IMPORTANT: Create the client in async context to avoid TaskGroup errors on Ubuntu
+chunkhound/providers/embeddings/openai_provider.py: E501 | # Normalize response format: TEI servers may return bare array or wrapped dict
+chunkhound/providers/embeddings/openai_provider.py: E501 | # Note: Bare array responses are normalized to {"results": [...]} before this point
+chunkhound/providers/embeddings/openai_provider.py: E501 | # OpenAI client requires a string value, provide placeholder for custom endpoints
+chunkhound/providers/embeddings/openai_provider.py: E501 | # Results from _rerank_single_batch are already sorted descending by score
+chunkhound/providers/embeddings/openai_provider.py: E501 | # This ensures the event loop is running when the client initializes its httpx instance
+chunkhound/providers/embeddings/openai_provider.py: E501 | # azure_endpoint is validated by is_azure_openai_endpoint before this method is called
+chunkhound/providers/embeddings/openai_provider.py: E501 | Supports both wrapped dict format (Cohere/proxies) and bare array format (real TEI servers).
+chunkhound/providers/embeddings/openai_provider.py: E501 | f"({num_batches - failed_batches} succeeded), returning {len(all_results)} results"
+chunkhound/providers/embeddings/openai_provider.py: E501 | f"API connection error, retrying in {self._retry_delay} seconds: {error_details}"
+chunkhound/providers/embeddings/openai_provider.py: E501 | f"Applying client-side truncation: {cast(int, raw_dim)}→{output_dims}"
+chunkhound/providers/embeddings/openai_provider.py: E501 | f"Auto-detecting format, trying Cohere first (model: {self._rerank_model})"
+chunkhound/providers/embeddings/openai_provider.py: E501 | f"Discovered native embedding dimension: {self._discovered_native_dims}"
+chunkhound/providers/embeddings/openai_provider.py: E501 | f"Generating embeddings for {len(texts)} texts (attempt {attempt + 1})"
+chunkhound/providers/embeddings/openai_provider.py: E501 | f"Model '{self._model}' has client_side_truncation=True but output_dims is not set."
+chunkhound/providers/embeddings/openai_provider.py: E501 | f"OpenAI API returned incomplete embeddings, missing indices: {missing}"
+chunkhound/providers/embeddings/openai_provider.py: E501 | f"Rerank service returned error {e.response.status_code}: {e.response.text}"
+chunkhound/providers/embeddings/openai_provider.py: E501 | f"Skipping result {i}: index {index} out of bounds (num_documents={num_documents})"
+chunkhound/providers/embeddings/openai_provider.py: E501 | f"Skipping result {i}: missing required fields (index, {score_field})"
+chunkhound/providers/embeddings/openai_provider.py: E501 | f"Successfully reranked {len(documents)} documents, got {len(rerank_results)} results"
+chunkhound/providers/embeddings/openai_provider.py: E501 | f"Unexpected embedding dimensions: {len(test_embedding)} != {self.dims}"
+chunkhound/providers/embeddings/openai_provider.py: E501 | f"Using Cohere format for reranking {len(documents)} documents with model {self._rerank_model}"
+chunkhound/providers/embeddings/openai_provider.py: E501 | f"[OpenAI-Provider] Failed to generate embeddings (texts: {len(validated_texts)}, total_chars: {total_chars}, max_chars: {max_chars}): {e}"
+chunkhound/providers/embeddings/openai_provider.py: E501 | f"num_documents is {num_documents} (zero or negative), returning empty results"
+chunkhound/providers/embeddings/openai_provider.py: E501 | rerank_batch_size: Max documents per rerank batch (overrides model defaults, bounded by model caps)
+chunkhound/providers/embeddings/openai_provider.py: E501 | rerank_format: Reranking API format - 'cohere', 'tei', or 'auto' (default: 'auto')
+chunkhound/providers/embeddings/openai_provider.py: I001 Import block is un-sorted or un-formatted | import asyncio
+chunkhound/providers/llm/pi_cli_provider.py: UP041 Replace aliased errors with `TimeoutError` | except asyncio.TimeoutError as error:
+chunkhound/registry/__init__.py: E402 Module level import not at top of file | from chunkhound.services.embedding_service import EmbeddingService
+chunkhound/registry/__init__.py: E402 Module level import not at top of file | from chunkhound.services.indexing_coordinator import IndexingCoordinator
+chunkhound/registry/__init__.py: E402 Module level import not at top of file | from chunkhound.services.search_service import SearchService
+chunkhound/registry/__init__.py: E501 | "[REGISTRY] Attempting to get embedding provider for IndexingCoordinator"
+chunkhound/registry/__init__.py: E501 | "[REGISTRY] Embeddings disabled; search service will run without embeddings"
+chunkhound/registry/__init__.py: E501 | "[REGISTRY] Embeddings explicitly disabled, skipping embedding provider setup"
+chunkhound/registry/__init__.py: E501 | "[REGISTRY] No embedding config found, skipping embedding provider setup"
+chunkhound/registry/__init__.py: E501 | # Use get_db_path() to get the actual database location (includes provider-specific transformations)
+chunkhound/registry/__init__.py: E501 | f"[REGISTRY] Attempting to get provider '{name}', available providers: {list(self._providers.keys())}"
+chunkhound/registry/__init__.py: E501 | f"[REGISTRY] Creating IndexingCoordinator with embedding_provider={embedding_provider}"
+chunkhound/registry/__init__.py: E501 | f"[REGISTRY] Found embedding config: provider={self._config.embedding.provider}"
+chunkhound/registry/__init__.py: E501 | f"[REGISTRY] No embedding provider configured for IndexingCoordinator: {e}"
+chunkhound/registry/__init__.py: E501 | f"[REGISTRY] No provider registered for {name}, available: {list(self._providers.keys())}"
+chunkhound/registry/__init__.py: E501 | f"[REGISTRY] Successfully got embedding provider: {type(embedding_provider)}"
+chunkhound/registry/__init__.py: E501 | f"[REGISTRY] Successfully retrieved provider '{name}': {type(self._providers[name])}"
+chunkhound/services/__init__.py: E501 | """Service layer for ChunkHound - business logic coordination and dependency injection."""
+chunkhound/services/clustering_service.py: E741 Ambiguous variable name: `l` | num_native_clusters = len([l for l in unique_labels if l >= 0])
+chunkhound/services/deep_research_service.py: E402 Module level import not at top of file | from chunkhound.services.research.shared.models import (
+chunkhound/services/deep_research_service.py: E501 | The actual implementation has been moved to chunkhound.services.research.v1.pluggable_research_service.
+chunkhound/services/embedding_service.py: E501 | """Create batches that respect provider token limits using provider-agnostic logic.
+chunkhound/services/embedding_service.py: E501 | # - DB writes complete in ~50-100ms, avoiding idle time between batch completions
+chunkhound/services/embedding_service.py: E501 | # - Larger batches = fewer serialized DB writes (DB is single-threaded bottleneck)
+chunkhound/services/embedding_service.py: E501 | # Filter out chunks that already have embeddings or would be empty after normalization
+chunkhound/services/embedding_service.py: E501 | f"(chunks: {len(batch_sizes)}, total_chars: {total_chars:,}, max_chars: {max_chars:,}): {result}"
+chunkhound/services/embedding_service.py: E501 | f"(chunks: {len(batch_sizes)}, total_chars: {total_chars:,}, max_chars: {max_chars:,}): {result}\n"
+chunkhound/services/embedding_service.py: E501 | f"Batch constraints: max_tokens={max_tokens}, max_documents={max_documents}, "
+chunkhound/services/embedding_service.py: E501 | f"Batch {batch_num + 1} completed: {stored_count} embeddings stored"
+chunkhound/services/embedding_service.py: E501 | f"Batch {batch_num}: Expected {len(chunk_ids)} embeddings, got {len(embedding_results)}"
+chunkhound/services/embedding_service.py: E501 | f"Deleted existing embeddings for {len(chunk_ids)} chunks from {deleted_count} tables"
+chunkhound/services/embedding_service.py: E501 | f"Filtered {len(filtered_chunks)} chunks (out of {len(chunk_ids)}) need embeddings"
+chunkhound/services/embedding_service.py: E501 | f"No embedding provider, using default concurrency: {self._max_concurrent_batches}"
+chunkhound/services/embedding_service.py: E501 | f"Processing batch {batch_num + 1}/{len(batches)} with {len(batch)} chunks"
+chunkhound/services/embedding_service.py: E501 | f"Processing {len(batches)} token-aware batches (avg {avg_batch_size:.1f} chunks each)"
+chunkhound/services/embedding_service.py: E501 | f"Token limit exceeded for batch {batch_num + 1}, splitting and retrying "
+chunkhound/services/embedding_service.py: E501 | f"[EmbSvc-BatchProcess] Batch {batch_num + 1} failed (chunks: {len(batch)}, max_chars: {max_size}): {e}"
+chunkhound/services/embedding_service.py: E501 | f"[EmbSvc-L101] Failed to generate embeddings (chunks: {len(chunk_sizes)}, total_chars: {total_chars}, max_chars: {max_size}): {e}"
+chunkhound/services/embedding_service.py: E501 | f"[{timestamp}] [BATCH-PROCESS] Batch {batch_num + 1} failed (chunks: {len(batch)}, max_chars: {max_size}): {e}\n"
+chunkhound/services/embedding_service.py: E501 | f"[{timestamp}] [EMBEDDING-DEBUG] Stack: {' -> '.join(traceback.format_stack()[-5:])}\n"
+chunkhound/services/embedding_service.py: E501 | f"[{timestamp}] [ENTRY] Starting embedding generation for {len(chunk_ids)} chunks\n"
+chunkhound/services/embedding_service.py: E501 | f"[{timestamp}] [TOP-LEVEL] Failed to generate embeddings (chunks: {len(chunk_sizes)}, total_chars: {total_chars}, max_chars: {max_size}): {e}\n"
+chunkhound/services/embedding_service.py: E501 | f"get_recommended_concurrency(), using default: {self._max_concurrent_batches}"
+chunkhound/services/embedding_service.py: E501 | max_concurrent_batches: Maximum concurrent batches (None = auto-detect from provider)
+chunkhound/services/embedding_service.py: F841 Local variable `table_name` is assigned to but never used | table_name = f"embeddings_{dims}"
+chunkhound/services/embedding_service.py: N806 Variable `MAX_CHUNKS_PER_BATCH` in function should be lowercase | MAX_CHUNKS_PER_BATCH = 300
+chunkhound/services/extraction/dev_cache.py: UP017 Use `datetime.UTC` alias | "created_at": datetime.now(timezone.utc).isoformat(),
+chunkhound/services/extraction/dev_cache.py: UP017 Use `datetime.UTC` alias | if timestamp.utcoffset() != timezone.utc.utcoffset(timestamp):
+chunkhound/services/extraction/runner.py: UP046 Generic class `ExtractionResult` uses `Generic` subclass instead of type parameters | class ExtractionResult(Generic[PartT]):
+chunkhound/services/extraction/runner.py: UP046 Generic class `Valid` uses `Generic` subclass instead of type parameters | class Valid(Generic[PartT]):
+chunkhound/services/extraction/runner.py: UP047 Generic function `run_extraction` should use type parameters | async def run_extraction(
+chunkhound/services/indexing_coordinator.py: E501 | """Discover files in directory matching patterns with efficient exclude filtering.
+chunkhound/services/indexing_coordinator.py: E501 | """Process all supported files in a directory with batch optimization and consistency checks.
+chunkhound/services/indexing_coordinator.py: E501 | "Failed to record skipped file in DB; next run will re-evaluate",
+chunkhound/services/indexing_coordinator.py: E501 | "Failed to record skipped file in DB; next run will re-evaluate",
+chunkhound/services/indexing_coordinator.py: E501 | # Build a fast set of immediate children to prune, but do a general prune inside walker too
+chunkhound/services/indexing_coordinator.py: E501 | # Build a repo-aware engine so we can control whether the workspace (non-repo)
+chunkhound/services/indexing_coordinator.py: E501 | # Build the ignore engine only now (avoid heavy pre-build when parallel succeeds)
+chunkhound/services/indexing_coordinator.py: E501 | # Check if parallel succeeded (returns files) or signaled fallback (returns None)
+chunkhound/services/indexing_coordinator.py: E501 | # Fallback for Python versions without is_relative_to or resolution issues
+chunkhound/services/indexing_coordinator.py: E501 | # Generate embeddings (progress tracking handled by missing embeddings phase)
+chunkhound/services/indexing_coordinator.py: E501 | # If the repo root is an ancestor of the requested directory, limit to that subdir
+chunkhound/services/indexing_coordinator.py: E501 | # If the requested directory is an ancestor of the repo root, list the whole repo (start at rr)
+chunkhound/services/indexing_coordinator.py: E501 | # In concurrent scenarios, the executor thread may have an aborted transaction
+chunkhound/services/indexing_coordinator.py: E501 | # Note: Embedding generation is handled separately via generate_missing_embeddings()
+chunkhound/services/indexing_coordinator.py: E501 | # Parser setup() already called during registration - no need to call again
+chunkhound/services/indexing_coordinator.py: E501 | # Prepare ignore engine parameters (defer heavy engine build unless sequential path is taken)
+chunkhound/services/indexing_coordinator.py: E501 | # RATIONALE: Embeddings must be checkpointed to be visible to semantic search
+chunkhound/services/indexing_coordinator.py: E501 | # Record startup profile if enabled (before heavy parse+store dominates totals)
+chunkhound/services/indexing_coordinator.py: E501 | # Remove any files that are inside detected repo roots to avoid duplicates
+chunkhound/services/indexing_coordinator.py: E501 | # from a previous operation. Try insertion, and if we get a transaction error,
+chunkhound/services/indexing_coordinator.py: E501 | - Scales workers based on number of subdirectories (max: max_discovery_workers)
+chunkhound/services/indexing_coordinator.py: E501 | Falls back (returns None) when Git is missing, errors occur, or no repos are found.
+chunkhound/services/indexing_coordinator.py: E501 | List of file paths that match include patterns and don't match exclude patterns
+chunkhound/services/indexing_coordinator.py: E501 | exclude_patterns: File patterns to exclude (optional - will load from config if None)
+chunkhound/services/indexing_coordinator.py: E501 | exclude_patterns: Optional file patterns to exclude from embedding generation
+chunkhound/services/indexing_coordinator.py: E501 | exclude_patterns: Patterns to exclude (applied to both files and directories)
+chunkhound/services/indexing_coordinator.py: E501 | f"Add paths to .gitignore or set ignore patterns to exclude them permanently."
+chunkhound/services/indexing_coordinator.py: E501 | f"Filtered {empty_count} empty text chunks before embedding generation"
+chunkhound/services/indexing_coordinator.py: E501 | f"Git discovery returned: {len(files_git) if files_git is not None else 'None'} files"
+chunkhound/services/indexing_coordinator.py: E501 | f"Parallel discovery failed for {directory}, falling back to sequential:\n"
+chunkhound/services/indexing_coordinator.py: E501 | f"Skipped {len(agg_skipped_paths)} file(s) during parsing ({breakdown}). "
+chunkhound/services/indexing_coordinator.py: E501 | f"These are now recorded in the DB and won't be re-scanned unless their content changes. "
+chunkhound/services/indexing_coordinator.py: E501 | f"[IndexCoord] Failed to generate embeddings (chunks: {len(text_sizes)}, max_chars: {max_chars}): {e}"
+chunkhound/services/indexing_coordinator.py: E501 | parallel_discovery: Enable parallel directory traversal (default: from config)
+chunkhound/services/indexing_coordinator.py: E501 | patterns: File patterns to include (REQUIRED - must be provided by configuration layer)
+chunkhound/services/prompts/__init__.py: N812 Lowercase `get_system_message` imported as non-lowercase `SYNTHESIS_SYSTEM_BUILDER` | from .synthesis import get_system_message as SYNTHESIS_SYSTEM_BUILDER
+chunkhound/services/prompts/followup_generation.py: E501 | # User prompt template with variables: gist_section, root_query, query, ancestors, source_content, chunks_preview, constants_section, max_questions, target_instruction
+chunkhound/services/prompts/followup_generation.py: E501 | Use exact names. If the source fully answers the question, return fewer questions or empty array."""
+chunkhound/services/prompts/query_expansion.py: E501 | - Use different words with same meaning (e.g., "implement" → "build/create", "authentication" → "login/verification")
+chunkhound/services/prompts/question_filtering.py: E501 | # User prompt template with variables: root_query, current_query, questions_str, max_questions
+chunkhound/services/prompts/question_filtering.py: E501 | Return ONLY the question numbers (comma-separated, e.g., "1,3") for the most relevant questions.
+chunkhound/services/prompts/question_synthesis.py: E501 | - Focus on structural angles: component interactions, how things work, edge cases, performance, verification
+chunkhound/services/prompts/question_synthesis.py: E501 | - Questions must be specific and reference concrete elements from the source material (specific names where relevant)
+chunkhound/services/prompts/question_synthesis.py: E501 | - You MAY return up to {target_count} questions if there are that many distinct aspects to explore
+chunkhound/services/prompts/question_synthesis.py: E501 | Input: "How is data validated?", "Where is validation defined?", "What validation rules exist?"
+chunkhound/services/prompts/question_synthesis.py: E501 | Output: {{"reasoning": "Input questions cover validation details but miss architecture and error flow. Synthesizing broader questions.", "questions": ["What is the complete validation architecture from input to storage?", "How do validation errors propagate and get handled throughout the system?"]}}
+chunkhound/services/prompts/question_synthesis.py: E501 | USER_TEMPLATE = """TASK: Synthesize research questions to explore distinct unexplored aspects.
+chunkhound/services/prompts/synthesis.py: E501 | First, analyze the source material using Chain of Draft (minimal draft notes, 5-7 words per insight):
+chunkhound/services/prompts/synthesis.py: E501 | Provide comprehensive analysis answering the question using ALL source material provided.
+chunkhound/services/prompts/synthesis.py: E501 | Then produce full analysis with complete details, reference citations [N], step-by-step breakdown.
+chunkhound/services/prompts/synthesis.py: E501 | return f"""Expert researcher synthesizing complete analysis. All relevant source material from BFS exploration provided.
+chunkhound/services/realtime/__init__.py: I001 Import block is un-sorted or un-formatted | from .adapters import (
+chunkhound/services/realtime/pipeline.py: I001 Import block is un-sorted or un-formatted | from __future__ import annotations
+chunkhound/services/research/shared/budget_calculator.py: E501 | f"Adaptive budgets for depth {depth}/{max_depth} ({'leaf' if is_leaf else 'internal'}): "
+chunkhound/services/research/shared/budget_calculator.py: E501 | f"file={file_content_tokens:,}, input={llm_input_tokens:,}, output={answer_tokens:,}, "
+chunkhound/services/research/shared/budget_calculator.py: E501 | f"input={input_tokens:,}, output={OUTPUT_TOKENS_WITH_REASONING:,}, total={total_tokens:,}"
+chunkhound/services/research/shared/chunk_context_builder.py: E501 | ...     {"start_line": 1, "end_line": 10, "symbol": "main", "content": "def main():..."}
+chunkhound/services/research/shared/chunk_range.py: E501 | # Heuristic: function signatures often have (...) or start with keywords
+chunkhound/services/research/shared/chunk_range.py: E501 | # If this chunk is marked as a complete function/class/method, use its exact boundaries
+chunkhound/services/research/shared/citation_manager.py: E501 | including reference mapping, citation remapping, validation, and source footer generation.
+chunkhound/services/research/shared/context_manager.py: E501 | """Check if chunk is 100% duplicate of any previously explored data in BFS graph.
+chunkhound/services/research/shared/context_manager.py: E501 | """Detect if node has new information vs all previously explored nodes in BFS graph.
+chunkhound/services/research/shared/context_manager.py: E501 | # Check each chunk against global explored data (entire BFS graph, not just ancestors)
+chunkhound/services/research/shared/context_manager.py: E501 | Kept for backward compatibility but not actively used in BFS duplicate detection.
+chunkhound/services/research/shared/context_manager.py: E501 | Markdown tree structure of explored files and chunks, or None if no exploration yet
+chunkhound/services/research/shared/context_manager.py: E501 | This allows sibling nodes and future nodes to detect duplicates across the entire BFS graph,
+chunkhound/services/research/shared/context_manager.py: E501 | explored_data: Global explored data from entire BFS graph (not just ancestors)
+chunkhound/services/research/shared/context_manager.py: E501 | global_explored_data: Global state with files_fully_read and chunk_ranges from ALL processed nodes
+chunkhound/services/research/shared/depth_exploration.py: E501 | # Calculate average score per file using unified priority: rerank_score > similarity > score.
+chunkhound/services/research/shared/depth_exploration.py: E501 | # Note: Depth exploration uses inline instruction in prompt, not separate section
+chunkhound/services/research/shared/depth_exploration.py: E501 | # This keeps file ranking consistent whether chunks came from Phase 1 (rerank_score),
+chunkhound/services/research/shared/depth_exploration.py: E501 | f"({generation_metrics.success_count}/{generation_metrics.total_operations} files succeeded)"
+chunkhound/services/research/shared/depth_exploration.py: E501 | f"Step 1.5.6: Import resolution: added {import_chunks_added} chunks "
+chunkhound/services/research/shared/depth_exploration.py: E501 | f"from {len({c.get('file_path') for c in import_chunks})} import files"
+chunkhound/services/research/shared/depth_exploration.py: I001 Import block is un-sorted or un-formatted | from chunkhound.core.config.research_config import ResearchConfig
+chunkhound/services/research/shared/elbow_detection.py: E501 | f"Kneedle: Elbow not significant (distance={distances[elbow_idx]:.4f} < 0.01)"
+chunkhound/services/research/shared/evidence_ledger/clustered_extractor.py: E501 | # Convert ClusterGroup objects to extraction format with proportional fact allocation
+chunkhound/services/research/shared/evidence_ledger/clustered_extractor.py: E501 | cluster_metadata: Clustering statistics (num_clusters, avg_tokens_per_cluster, etc.)
+chunkhound/services/research/shared/evidence_ledger/clustered_extractor.py: E501 | f"(bounds: [{min_tokens_per_cluster:,}, {max_tokens_per_cluster:,}]) for fact extraction"
+chunkhound/services/research/shared/evidence_ledger/prompts.py: E501 | Confidence: DEFINITE (cite directly) > LIKELY (confident) > INFERRED (qualify) > UNCERTAIN (verify)
+chunkhound/services/research/shared/evidence_ledger/prompts.py: E501 | FACT_EXTRACTION_SYSTEM = """You extract atomic facts from source material for research synthesis.
+chunkhound/services/research/shared/exploration/bfs_exploration_strategy.py: E501 | # Mark as "explored" if we've seen 50+ lines (heuristic to prevent re-exploration)
+chunkhound/services/research/shared/exploration/bfs_exploration_strategy.py: E501 | f"{batch_relative_idx} (valid range: 0-{len(batch_file_paths) - 1}), "
+chunkhound/services/research/shared/exploration/bfs_exploration_strategy.py: E501 | f"{log_prefix} node failed for '{node.query[:50]}...': {children_result}"
+chunkhound/services/research/shared/exploration/elbow_filter.py: E501 | """Get score for elbow detection, preferring rerank_score over similarity over score.
+chunkhound/services/research/shared/exploration/parallel_strategy.py: E501 | f"Both exploration strategies failed. BFS: {bfs_result}, Wide: {wide_result}"
+chunkhound/services/research/shared/exploration/wide_coverage_strategy.py: E501 | """Execute wide coverage exploration without elbow filtering (for parallel mode).
+chunkhound/services/research/shared/failure_tracker.py: E501 | item_description: Description of the failed item (e.g., file path, query text)
+chunkhound/services/research/shared/file_reader.py: E501 | # Extract chunk with smart boundaries (convert 1-indexed to 0-indexed)
+chunkhound/services/research/shared/file_reader.py: E501 | # FAIL-FAST: Validate that at least some files were loaded if chunks were provided
+chunkhound/services/research/shared/file_reader.py: E501 | # This prevents silent data loss where searches find chunks but synthesis gets no code
+chunkhound/services/research/shared/file_reader.py: E501 | # Use smart boundary detection to expand to complete functions/classes
+chunkhound/services/research/shared/file_reader.py: E501 | The FileReader class is responsible for efficiently loading file contents while respecting
+chunkhound/services/research/shared/file_reader.py: E501 | This module provides token-budget-aware file reading functionality for the deep research service.
+chunkhound/services/research/shared/file_reader.py: E501 | continue  # (0,0) = out-of-bounds chunk; skip rather than emit garbled slice
+chunkhound/services/research/shared/file_reader.py: E501 | f"DATA LOSS DETECTED: Found {len(chunks)} chunks across {len(files_to_chunks)} files "
+chunkhound/services/research/shared/file_reader.py: E501 | f"File reading complete: Loaded {len(file_contents)} files with {total_tokens:,} tokens "
+chunkhound/services/research/shared/file_reader.py: E501 | f"Skipping chunk with invalid boundaries in {file_path}: "
+chunkhound/services/research/shared/gap_detection.py: E501 | # Note: Gap detection uses inline instruction in prompt, not separate section
+chunkhound/services/research/shared/models.py: E501 | # Consider increasing these values. Quality validation warnings will indicate budget pressure.
+chunkhound/services/research/shared/models.py: E501 | # Follow-up question generation output budget (what LLM generates for follow-up questions)
+chunkhound/services/research/shared/models.py: E501 | # NOTE: High budgets needed for reasoning models (o1/o3/GPT-5) which use internal "thinking" tokens
+chunkhound/services/research/shared/models.py: E501 | # NOTE: Reduced from 17.5k/32k to balance cost vs quality. If root synthesis appears rushed or
+chunkhound/services/research/shared/models.py: E501 | # Prevents file diversity collapse where deep BFS exploration causes score accumulation in few files
+chunkhound/services/research/shared/models.py: E501 | # The actual generated questions are concise, but the model needs reasoning budget to evaluate relevance
+chunkhound/services/research/shared/models.py: E501 | # This allows reasoning models to use thinking tokens while producing appropriately sized output
+chunkhound/services/research/shared/models.py: E501 | # WHY: Each utility operation produces small output but requires reasoning budget for quality
+chunkhound/services/research/shared/models.py: E501 | # WHY: OUTPUT_TOKENS_WITH_REASONING is FIXED at 30k for all queries (reasoning models need this)
+chunkhound/services/research/shared/models.py: E501 | # WHY: Reasoning models consume 5-15k tokens for internal reasoning before producing 100-500 tokens of output
+chunkhound/services/research/shared/models.py: E501 | OUTPUT_TOKENS_WITH_REASONING = 30_000  # Fixed output budget for reasoning models (18k output + 12k reasoning buffer)
+chunkhound/services/research/shared/query_expander.py: E501 | "description": f"Array of exactly {NUM_LLM_EXPANDED_QUERIES} expanded search queries (semantically complete sentences)",
+chunkhound/services/research/shared/query_expander.py: E501 | f"LLM returned {len(expanded) if expanded else 0} queries, expected {NUM_LLM_EXPANDED_QUERIES}, using original query only"
+chunkhound/services/research/shared/query_expander.py: E501 | f"Query expansion budget: {QUERY_EXPANSION_TOKENS:,} tokens (model: {llm.model})"
+chunkhound/services/research/shared/unified_search.py: E501 | f"Symbol '{symbol}': {consecutive_dry_pages} consecutive "
+chunkhound/services/research/v1/__init__.py: E402 Module level import not at top of file | from chunkhound.services.research.v1.quality_validator import QualityValidator
+chunkhound/services/research/v1/__init__.py: E402 Module level import not at top of file | from chunkhound.services.research.v1.question_generator import QuestionGenerator
+chunkhound/services/research/v1/__init__.py: E402 Module level import not at top of file | from chunkhound.services.research.v1.synthesis_engine import SynthesisEngine
+chunkhound/services/research/v1/pluggable_research_service.py: E501 | "- Mention classes/functions (e.g., 'DeepResearchService._single_pass_synthesis')\n"
+chunkhound/services/research/v1/pluggable_research_service.py: E501 | "No chunks or files aggregated; skipping synthesis and returning guidance"
+chunkhound/services/research/v1/pluggable_research_service.py: E501 | "description": f"Array of exactly {num_queries} expanded search queries (semantically complete sentences)",
+chunkhound/services/research/v1/pluggable_research_service.py: E501 | # Extract chunk with smart boundaries (convert 1-indexed to 0-indexed)
+chunkhound/services/research/v1/pluggable_research_service.py: E501 | # FAIL-FAST: Validate that at least some files were loaded if chunks were provided
+chunkhound/services/research/v1/pluggable_research_service.py: E501 | # Pass pre-filtered chunks to synthesis (elbow detection done in exploration strategies)
+chunkhound/services/research/v1/pluggable_research_service.py: E501 | # Store exploration strategy (required - pluggable algorithm for chunk discovery)
+chunkhound/services/research/v1/pluggable_research_service.py: E501 | # This prevents silent data loss where searches find chunks but synthesis gets no code
+chunkhound/services/research/v1/pluggable_research_service.py: E501 | # Use default threshold (0.0) since v1 doesn't use elbow detection for exploration cutoff
+chunkhound/services/research/v1/pluggable_research_service.py: E501 | # Use smart boundary detection to expand to complete functions/classes
+chunkhound/services/research/v1/pluggable_research_service.py: E501 | Input budget is determined by elbow detection (relevance-based filtering), not repo size.
+chunkhound/services/research/v1/pluggable_research_service.py: E501 | Output budget is FIXED at 30k tokens for reasoning models (includes thinking + output).
+chunkhound/services/research/v1/pluggable_research_service.py: E501 | Per algorithm: Limit overall data to adaptive budget (or legacy MAX_FILE_CONTENT_TOKENS).
+chunkhound/services/research/v1/pluggable_research_service.py: E501 | continue  # (0,0) = out-of-bounds chunk; skip rather than pass bad slice to LLM
+chunkhound/services/research/v1/pluggable_research_service.py: E501 | f"Aggregating {len(chunks)} chunks and {len(file_contents)} files from exploration"
+chunkhound/services/research/v1/pluggable_research_service.py: E501 | f"DATA LOSS DETECTED: Found {len(chunks)} chunks across {len(files_to_chunks)} files "
+chunkhound/services/research/v1/pluggable_research_service.py: E501 | f"Evidence: {evidence_ledger.constants_count} constants, {evidence_ledger.facts_count} facts",
+chunkhound/services/research/v1/pluggable_research_service.py: E501 | f"Exploration complete: {exploration_stats.get('chunks_total', len(expanded_chunks))} total chunks, "
+chunkhound/services/research/v1/pluggable_research_service.py: E501 | f"File reading complete: Loaded {len(file_contents)} files with {total_tokens:,} tokens "
+chunkhound/services/research/v1/pluggable_research_service.py: E501 | f"LLM returned {len(expanded) if expanded else 0} queries, expected {num_queries}, using original query only"
+chunkhound/services/research/v1/pluggable_research_service.py: E501 | f"Query expansion budget: {QUERY_EXPANSION_TOKENS:,} tokens (model: {llm.model})"
+chunkhound/services/research/v1/pluggable_research_service.py: E501 | max_tokens: Maximum tokens for file contents (uses adaptive budget if provided)
+chunkhound/services/research/v1/pluggable_research_service.py: E501 | progress: Optional TreeProgressDisplay instance for terminal UI (None for MCP)
+chunkhound/services/research/v1/quality_validator.py: E501 | # Answer missing inline citations - footer provides separate comprehensive listing
+chunkhound/services/research/v1/quality_validator.py: E501 | # Remove standalone "No information found" lines from body (keep in "Missing:" context)
+chunkhound/services/research/v1/quality_validator.py: E501 | - Quality validation: Check for theoretical placeholders, citation density, and vague measurements
+chunkhound/services/research/v1/quality_validator.py: E501 | f"({answer_lines} lines), density={citation_density:.1f} citations/100 lines"
+chunkhound/services/research/v1/quality_validator.py: E501 | f"({citation_count} total citations). Consider reviewing prompt emphasis."
+chunkhound/services/research/v1/quality_validator.py: E501 | f"Citation metrics: {citation_count} citations found in {answer_length:,} chars "
+chunkhound/services/research/v1/quality_validator.py: E501 | f"LLM answer suspiciously short ({answer_length} chars) and missing "
+chunkhound/services/research/v1/quality_validator.py: E501 | f"Low citation density: {citation_count} citations in {answer_tokens} tokens"
+chunkhound/services/research/v1/quality_validator.py: E501 | f"QUALITY: Low citation density ({citation_count} citations in {answer_tokens} tokens). "
+chunkhound/services/research/v1/quality_validator.py: E501 | f"QUALITY: Output is verbose ({answer_tokens:,} tokens vs {target_tokens:,} target). "
+chunkhound/services/research/v1/quality_validator.py: E501 | r"(?:More|Additional) (?:research|investigation|analysis|context) (?:is|would be) (?:needed|required)[,.]?\s*",
+chunkhound/services/research/v1/quality_validator.py: E501 | r"The (?:exact|precise|specific) (?:implementation|details?|mechanism|values?) (?:is|are) not (?:provided|documented|shown|clear|available) in the (?:code|analysis)[,.]?\s*",
+chunkhound/services/research/v1/question_generator.py: E501 | "All synthesized questions were empty, falling back to first N nodes"
+chunkhound/services/research/v1/question_generator.py: E501 | "description": "Brief explanation of synthesis strategy and why these questions explore different unexplored aspects",
+chunkhound/services/research/v1/question_generator.py: E501 | "description": f"Array of 0-{MAX_FOLLOWUP_QUESTIONS} follow-up questions",
+chunkhound/services/research/v1/question_generator.py: E501 | "description": f"Array of 1 to {target_count} synthesized research questions, each exploring a distinct aspect",
+chunkhound/services/research/v1/question_generator.py: E501 | f"- {chunk.get('file_path', 'unknown')}:{chunk.get('start_line', '?')}-{chunk.get('end_line', '?')} ({chunk.get('symbol', 'no symbol')})"
+chunkhound/services/research/v1/question_generator.py: E501 | f"After quality filtering, {len(filtered_nodes)} questions remain (<= target {target_count}), skipping synthesis"
+chunkhound/services/research/v1/question_generator.py: E501 | f"Filtered {len(questions)} follow-ups to {len(filtered)} relevant ones"
+chunkhound/services/research/v1/question_generator.py: E501 | f"Question filtering budget: {QUESTION_FILTERING_TOKENS:,} tokens (model: {llm.model})"
+chunkhound/services/research/v1/question_generator.py: E501 | f"Question synthesis budget: {QUESTION_SYNTHESIS_TOKENS:,} tokens (model: {llm.model})"
+chunkhound/services/research/v1/question_generator.py: E501 | f"Reasoning provided: '{reasoning}'. Falling back to truncated node list."
+chunkhound/services/research/v1/question_generator.py: E501 | f"Source: {path}\n{'=' * 60}\n{content[:chars_to_include]}...\n{'=' * 60}"
+chunkhound/services/research/v1/question_generator.py: E501 | f"Synthesized {len(nodes)} questions into {len(synthesized_nodes)} new research directions"
+chunkhound/services/research/v1/question_generator.py: E501 | max_input_tokens: Maximum tokens for LLM input (uses adaptive budget if provided)
+chunkhound/services/research/v1/synthesis_engine.py: E501 | # Cap cluster target to half of TARGET_OUTPUT_TOKENS (clusters combine in reduce)
+chunkhound/services/research/v1/synthesis_engine.py: E501 | # Proportional output budget: each cluster gets output proportional to its input share
+chunkhound/services/research/v1/synthesis_engine.py: E501 | # The LLM needs to know how much content it's integrating to prioritize effectively
+chunkhound/services/research/v1/synthesis_engine.py: E501 | - You are synthesizing {len(cluster_results)} cluster analyses totaling ~{total_input_tokens:,} tokens
+chunkhound/services/research/v1/synthesis_engine.py: E501 | NOTE: All citation numbers [N] in the cluster analyses have been remapped to match the global Source References table above. Simply preserve these citations as you integrate the analyses.
+chunkhound/services/research/v1/synthesis_engine.py: E501 | all_chunks: All chunks from clusters (will be filtered to match synthesized files)
+chunkhound/services/research/v1/synthesis_engine.py: E501 | chunks: All chunks from BFS traversal (will be filtered to match budgeted files)
+chunkhound/services/research/v1/synthesis_engine.py: E501 | f"(input: {total_input_tokens:,} tokens, output budget: {max_output_tokens:,} tokens, "
+chunkhound/services/research/v1/synthesis_engine.py: E501 | f"(minimum: {MIN_SYNTHESIS_LENGTH}). finish_reason={response.finish_reason}. "
+chunkhound/services/research/v1/synthesis_engine.py: E501 | f"(minimum: {MIN_SYNTHESIS_LENGTH}). finish_reason={response.finish_reason}."
+chunkhound/services/research/v1/synthesis_engine.py: E501 | f"(minimum: {MIN_SYNTHESIS_LENGTH}, finish_reason={response.finish_reason})"
+chunkhound/services/research/v1/synthesis_engine.py: E501 | f"({len(cluster.file_paths)} files, {len(cluster_chunks)} chunks filtered from {original_chunk_count}, "
+chunkhound/services/research/v1/synthesis_engine.py: E501 | f"Found {len(invalid_citations)} invalid citation references after reduce: "
+chunkhound/services/research/v1/synthesis_engine.py: E501 | f"Found {original_chunk_count} chunks but received 0 files for synthesis. "
+chunkhound/services/research/v1/synthesis_engine.py: E501 | f"LLM reduce synthesis failed: generated only {answer_length} characters "
+chunkhound/services/research/v1/synthesis_engine.py: E501 | f"Reduce synthesis complete: {llm.estimate_tokens(answer):,} tokens generated"
+chunkhound/services/research/v1/synthesis_engine.py: E501 | f"Reduce synthesis returned suspiciously short answer: {answer_length} chars"
+chunkhound/services/research/v1/synthesis_engine.py: E501 | f"Single-pass synthesis complete: {llm.estimate_tokens(answer):,} tokens generated"
+chunkhound/services/research/v1/synthesis_engine.py: E501 | f"Synthesis called with empty files dict despite {original_chunk_count} chunks. "
+chunkhound/services/research/v1/synthesis_engine.py: E501 | f"{len(budgeted_chunks)} chunks (filtered from {original_chunk_count} total, "
+chunkhound/services/research/v1/synthesis_engine.py: E501 | system = f"""You are integrating {total_input_tokens:,} tokens of cluster analyses into a final answer.
+chunkhound/services/research/v1/synthesis_engine.py: E501 | total_input_tokens: Sum of all cluster tokens (for proportional budget allocation)
+chunkhound/tools/eval/language_samples.py: E501 | "    .map((v) => ({ value: v, score: score(v), signal: RankSignal.Medium }))\n"
+chunkhound/tools/eval/language_samples.py: E501 | "export function rerank<T>(values: T[], score: (v: T) => number): RankedResult<T>[] {\n"
+chunkhound/tools/eval/language_samples.py: E501 | '    const res = await fetch(url, { method: "POST", body: JSON.stringify(params) });\n'
+chunkhound/tools/eval/language_samples.py: E741 Ambiguous variable name: `l` | return sorted(langs, key=lambda l: l.value)
+chunkhound/tools/eval/metrics.py: E741 Ambiguous variable name: `l` | for language in sorted(result.languages, key=lambda l: l.value):
+chunkhound/tools/eval/search.py: E501 | "Semantic search requires a configured embedding provider.\n"
+chunkhound/tools/eval/search.py: E501 | help="Evaluation mode: mixed corpus or one corpus per language (default: mixed)",
+chunkhound/tools/eval_cluster.py: E501 | # Configure registry and database services (ensures SerialDatabaseProvider invariants)
+chunkhound/tree_cache.py: E501 | f"TreeCache initialized: max_entries={max_entries}, max_memory_mb={max_memory_mb}"
+chunkhound/utils/chunk_deduplication.py: E501 | """Deduplicate chunks using hash-based exact match + interval tree substring detection.
+chunkhound/utils/chunk_deduplication.py: E501 | # Build interval tree: sorted list of (start_line, end_line, chunk) for DEFINITION/STRUCTURE
+chunkhound/utils/chunk_deduplication.py: E501 | # Check each BLOCK chunk for substring containment in overlapping DEFINITION/STRUCTURE
+chunkhound/utils/chunk_deduplication.py: E501 | language: Optional language for language-specific exemptions (Language enum or string)
+chunkhound/utils/chunk_deduplication.py: F601 Dictionary key literal `"BLOCK"` repeated | "BLOCK": 1,
+chunkhound/utils/file_patterns.py: E501 | """Worker function for parallel directory traversal (must be module-level for pickling).
+chunkhound/utils/file_patterns.py: E501 | # ROLE: Provides picklable helper functions for both sequential and parallel file discovery
+chunkhound/utils/file_patterns.py: E501 | MULTIPROCESSING: This function must remain at module level to be picklable by ProcessPoolExecutor.
+chunkhound/utils/git_safe.py: UP022 Prefer `capture_output` over sending `stdout` and `stderr` to `PIPE` | proc = subprocess.run(
+chunkhound/utils/git_safe.py: UP022 Prefer `capture_output` over sending `stdout` and `stderr` to `PIPE` | proc = subprocess.run(
+chunkhound/utils/project_detection.py: E501 | f"Error: Specified project directory does not exist or is not accessible: {project_root}",
+chunkhound/watchman/__init__.py: I001 Import block is un-sorted or un-formatted | from .scope import (

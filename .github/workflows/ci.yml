@@ -319,12 +319,33 @@ jobs:
         if: steps.tests.outcome == 'failure'
         run: uv run python scripts/check_flaky_annotations.py test-results.xml
 
+  # Fork addition: enforce Python formatting and prevent new lint and type errors.
+  lint-baseline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/ci-python-setup
+        with:
+          python-version: "3.14"
+          build-rust-extension: "false"
+      - name: Check lint and type baselines
+        shell: bash
+        env:
+          MERGE_GROUP_BASE: ${{ github.event.merge_group.base_sha }}
+        run: >-
+          uv run --no-sync python scripts/fork_lint_baseline.py check
+          --event "$GITHUB_EVENT_NAME" --merge-group-base "$MERGE_GROUP_BASE"
+
   # Fork addition: always run the required check so GitHub cannot count a
   # skipped gate as passing when a dependency fails, is cancelled or is skipped.
   pr-checks:
     needs:
       - tests
       - test-collection
+      - lint-baseline
       - site-build
       - site-build-validation
       - site-tests
