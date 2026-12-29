@@ -44,6 +44,7 @@ def _shards(*runners: str, count: int = 3) -> Counter[_Leg]:
 PR_LEGS = {
     "tests": _shards(LINUX, count=6),
     "test-collection": Counter([_Leg(LINUX)]),
+    "lint-baseline": Counter([_Leg(LINUX)]),
     "site-build": Counter([_Leg(LINUX)]),
     "site-build-validation": Counter([_Leg(LINUX)]),
     "site-tests": _shards(LINUX),

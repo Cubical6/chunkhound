@@ -70,12 +70,13 @@ fn has_hnsw_method(after_using: &str) -> bool {
 
 impl DuckDbHnswBackend {
     fn hnsw_index_names(conn: &Connection) -> Result<Vec<(String, String)>, DbError> {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare(&format!(
             "SELECT index_name, table_name, sql
              FROM duckdb_indexes()
-             WHERE lower(table_name) SIMILAR TO 'embeddings_[0-9]+'
+             WHERE lower(table_name) SIMILAR TO '{}'
              AND schema_name = 'main' AND database_name = current_database()",
-        )?;
+            Self::embedding_table_similar_pattern()
+        ))?;
         let rows: Vec<(String, String, Option<String>)> = stmt
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
             .collect::<Result<_, _>>()?;
@@ -542,6 +543,22 @@ pub(super) fn ensure_hnsw_indexes(conn: &Connection, has_vss: bool) -> Result<()
 mod hnsw_tests {
     use super::*;
     use crate::db::DbBackend;
+
+    #[test]
+    fn embedding_discovery_includes_uppercase_tables_but_not_views() {
+        let conn = Connection::open_in_memory().expect("open");
+        let cols = DuckDbHnswBackend::embedding_columns_ddl(3);
+        conn.execute_batch(&format!(
+            r#"CREATE SEQUENCE embeddings_id_seq START 1;
+               CREATE TABLE "EMBEDDINGS_3" ({cols});
+               CREATE VIEW embeddings_4 AS SELECT * FROM "EMBEDDINGS_3";"#,
+        ))
+        .expect("create embedding table and view");
+        assert_eq!(
+            DuckDbHnswBackend::discover_embedding_tables(&conn).expect("discover tables"),
+            vec![("EMBEDDINGS_3".to_owned(), 3)]
+        );
+    }
 
     #[test]
     fn hnsw_discovery_ignores_method_text_in_plain_index_names() {

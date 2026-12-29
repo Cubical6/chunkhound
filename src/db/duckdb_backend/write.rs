@@ -233,7 +233,7 @@ impl DuckDbHnswBackend {
         let insert_batch_size = insert_batch_size.max(1);
         let mut total = 0u64;
         for (dims, items) in &by_dims {
-            let table = format!("embeddings_{dims}");
+            let table = Self::embedding_table_name(*dims);
 
             for chunk_slice in items.chunks(insert_batch_size) {
                 let row_ph = std::iter::repeat_n("(?,?,?,?::FLOAT[{dims}],?)", chunk_slice.len())
@@ -285,7 +285,7 @@ impl DuckDbHnswBackend {
         }
         let emb_tables: Vec<(String, u32)> = known_dims
             .iter()
-            .map(|&dims| (format!("embeddings_{dims}"), dims))
+            .map(|&dims| (Self::embedding_table_name(dims), dims))
             .collect();
 
         // Phase 1: atomically delete embeddings + chunks together.
@@ -430,7 +430,7 @@ impl DuckDbHnswBackend {
 
         let emb_tables: Vec<_> = known_dims
             .iter()
-            .map(|dims| format!("embeddings_{dims}"))
+            .map(|&dims| Self::embedding_table_name(dims))
             .collect();
         conn.execute_batch("BEGIN")?;
         let result = (|| -> Result<(), DbError> {
