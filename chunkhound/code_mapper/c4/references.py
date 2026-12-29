@@ -18,6 +18,7 @@ from chunkhound.code_mapper.c4.codeboarding import (
 from chunkhound.code_mapper.c4.model import Reference, ReferenceKind, ReferenceStatus
 from chunkhound.core.detection.language_detector import detect_language
 from chunkhound.core.types.common import Language
+from chunkhound.parsers.mappings.php_names import split_use_statement
 from chunkhound.parsers.parser_factory import ParserFactory
 from chunkhound.services.research.shared.import_context import ImportContextService
 
@@ -132,7 +133,10 @@ def _js_package_root(text: str) -> str | None:
 
 
 def _import_parts(language: Language, text: str) -> list[str]:
-    """Resolve each Python binding independently so multi-imports cannot cross-link."""
+    """Resolve each binding independently so multi-imports cannot cross-link."""
+    if language == Language.PHP:
+        parts = split_use_statement(text)
+        return [text] if parts is None else parts
     node = _python_import(text) if language == Language.PYTHON else None
     if node is not None:
         parts = []

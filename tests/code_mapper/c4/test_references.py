@@ -1,10 +1,12 @@
 """Static evidence is complete, binding-based, and safe on damaged source."""
 
+import json
 from pathlib import Path
 
 import pytest
 
 from chunkhound.code_mapper.c4.files import list_scope_files
+from chunkhound.code_mapper.c4.model import ReferenceKind, ReferenceStatus
 from chunkhound.code_mapper.c4.references import scan_references
 from chunkhound.core.config.config import Config
 from chunkhound.core.config.indexing_config import IndexingConfig
@@ -74,6 +76,87 @@ async def test_static_reference_rules(fixture_repo: Path) -> None:
         "requests": [("shop/payments.py", 3)],
         "Vendor\\Client": [("client.php", 2)],
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("body", "rows", "external"),
+    [
+        pytest.param(
+            "use Demo\\{Task, Missing};\nMissing::run();\nTask::run();\n",
+            [
+                (2, "package:Demo\\Missing", "import", "counts"),
+                (2, "src/Task.php", "import", "counts"),
+                (3, "package:Demo\\Missing", "call", "counts"),
+                (4, "src/Task.php", "call", "counts"),
+            ],
+            ["Demo\\Missing"],
+            id="group-hit-and-miss",
+        ),
+        pytest.param(
+            "use Demo\\Task, Other\\Missing;\nMissing::run();\nTask::run();\n",
+            [
+                (2, "package:Other\\Missing", "import", "counts"),
+                (2, "src/Task.php", "import", "counts"),
+                (3, "package:Other\\Missing", "call", "counts"),
+                (4, "src/Task.php", "call", "counts"),
+            ],
+            ["Other\\Missing"],
+            id="comma-hit-and-miss",
+        ),
+        pytest.param(
+            "use Demo\\{Task as Run, Missing as Gone};\nRun::run();\n",
+            [
+                (2, "package:Demo\\Missing", "import", "unused"),
+                (2, "src/Task.php", "import", "counts"),
+                (3, "src/Task.php", "call", "counts"),
+            ],
+            ["Demo\\Missing"],
+            id="unused-alias",
+        ),
+        pytest.param(
+            "use Demo\\{Task as Run};\nRun::run();\n",
+            [
+                (2, "src/Task.php", "import", "counts"),
+                (3, "src/Task.php", "call", "counts"),
+            ],
+            [],
+            id="single-item-group",
+        ),
+        pytest.param(
+            "use function A\\f, B\\g;\n",
+            [
+                (2, "package:A\\f", "import", "unused"),
+                (2, "package:B\\g", "import", "unused"),
+            ],
+            ["A\\f", "B\\g"],
+            id="function-list",
+        ),
+        pytest.param(
+            "use function A\\f;\n",
+            [(2, "package:A\\f", "import", "unused")],
+            ["A\\f"],
+            id="unchanged-single-function",
+        ),
+    ],
+)
+async def test_php_import_bindings_keep_independent_evidence(
+    tmp_path: Path,
+    body: str,
+    rows: list[tuple[int, str, ReferenceKind, ReferenceStatus]],
+    external: list[str],
+) -> None:
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "Task.php").write_text("<?php class Task {}", encoding="utf-8")
+    (tmp_path / "composer.json").write_text(
+        json.dumps({"autoload": {"psr-4": {"Demo\\": "src/"}}}), encoding="utf-8"
+    )
+    (tmp_path / "entry.php").write_text("<?php\n" + body, encoding="utf-8")
+
+    scan = await scan_references(project_root=tmp_path, files=["entry.php"])
+
+    assert [(r.line, r.to, r.kind, r.status) for r in scan.references] == rows
+    assert scan.external_sites == {key: [("entry.php", 2)] for key in external}
 
 
 @pytest.mark.asyncio
