@@ -696,9 +696,7 @@ def _merge_lines(draft: C4Draft, trial: bool) -> list[str]:
         pending = len(merge.pending_groups)
         if trial or not (merge.placed_groups or pending):
             continue
-        unplaced = (
-            f"{pending} not placed ({merge.failure_reason}), " if pending else ""
-        )
+        unplaced = f"{pending} not placed ({merge.failure_reason}), " if pending else ""
         lines.append(
             f"C4-merge {container}: {merge.placed_groups + pending} building blocks, "
             f"{merge.placed_groups} placed, {unplaced}"

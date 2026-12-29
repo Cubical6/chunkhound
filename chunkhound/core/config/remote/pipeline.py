@@ -114,8 +114,7 @@ async def _run(args: Any, command: str) -> None:
     if not isinstance(envelope, dict):
         log_if_not_mcp(
             "WARNING",
-            "Remote-config envelope_parse_error: expected JSON object, "
-            "got {}",
+            "Remote-config envelope_parse_error: expected JSON object, got {}",
             type(envelope).__name__,
         )
         return
@@ -285,8 +284,7 @@ def _restore_refused(
 
     log_if_not_mcp(
         "WARNING",
-        "Remote-config refused_path {!r}: rule effect scrubbed "
-        "(operator-owned key)",
+        "Remote-config refused_path {!r}: rule effect scrubbed (operator-owned key)",
         path,
     )
 

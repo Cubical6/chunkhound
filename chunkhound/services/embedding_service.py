@@ -315,7 +315,10 @@ class EmbeddingService(BaseService):
             target_provider, target_model = target
 
             chunk_ids_without_embeddings = await asyncio.to_thread(
-                self._get_chunk_ids_without_embeddings, target_provider, target_model, exclude_patterns,
+                self._get_chunk_ids_without_embeddings,
+                target_provider,
+                target_model,
+                exclude_patterns,
             )
 
             if not chunk_ids_without_embeddings:
@@ -326,7 +329,8 @@ class EmbeddingService(BaseService):
                 }
 
             chunks_data = await asyncio.to_thread(
-                self._get_chunks_by_ids, chunk_ids_without_embeddings,
+                self._get_chunks_by_ids,
+                chunk_ids_without_embeddings,
             )
             if admit is not None:
                 chunks_data = admit(chunks_data)
@@ -403,11 +407,13 @@ class EmbeddingService(BaseService):
 
             if chunk_ids:
                 chunks_to_regenerate = await asyncio.to_thread(
-                    self._get_chunks_by_ids, chunk_ids,
+                    self._get_chunks_by_ids,
+                    chunk_ids,
                 )
             elif file_path:
                 chunks_to_regenerate = await asyncio.to_thread(
-                    self._get_chunks_by_file_path, file_path,
+                    self._get_chunks_by_file_path,
+                    file_path,
                 )
             else:
                 return {
@@ -1038,9 +1044,7 @@ class EmbeddingService(BaseService):
         all_chunks = [c for c in all_chunks if c.get("file_path", "") not in excluded]
 
         all_chunk_ids = [
-            int(cid)
-            for c in all_chunks
-            if (cid := get_chunk_id(c)) is not None
+            int(cid) for c in all_chunks if (cid := get_chunk_id(c)) is not None
         ]
         if not all_chunk_ids:
             return []
@@ -1048,11 +1052,7 @@ class EmbeddingService(BaseService):
         existing_chunk_ids = self._db.get_existing_embeddings(
             chunk_ids=all_chunk_ids, provider=provider, model=model
         )
-        return [
-            ChunkId(cid)
-            for cid in all_chunk_ids
-            if cid not in existing_chunk_ids
-        ]
+        return [ChunkId(cid) for cid in all_chunk_ids if cid not in existing_chunk_ids]
 
     def _get_chunks_by_ids(self, chunk_ids: list[ChunkId]) -> list[dict[str, Any]]:
         """Get chunk data (id, code, symbol, path) for specific chunk IDs.
@@ -1086,9 +1086,7 @@ class EmbeddingService(BaseService):
             results.extend(rows)
         return results
 
-    def _get_chunks_by_ids_fallback(
-        self, chunk_ids: list[int]
-    ) -> list[dict[str, Any]]:
+    def _get_chunks_by_ids_fallback(self, chunk_ids: list[int]) -> list[dict[str, Any]]:
         """Fallback for backends without SQL support."""
         from chunkhound.core.utils.chunk_utils import get_chunk_id
 

@@ -315,9 +315,7 @@ def _load_site_from_existing(output_dir: Path) -> DocsiteSite | None:
         title = payload.get("title")
         tagline = payload.get("tagline")
         scope_label = payload.get("scopeLabel")
-        generated_at = (
-            payload.get("generatedAt") or datetime.now(UTC).isoformat()
-        )
+        generated_at = payload.get("generatedAt") or datetime.now(UTC).isoformat()
         source_dir = payload.get("sourceDir") or str(output_dir)
         topic_count = payload.get("topicCount") or 0
         if (

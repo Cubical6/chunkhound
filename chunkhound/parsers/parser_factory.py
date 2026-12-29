@@ -266,7 +266,10 @@ LANGUAGE_CONFIGS: dict[Language, LanguageConfig] = {
     Language.HTML: LanguageConfig(ts_html, HtmlMapping, True, "html"),
     Language.CSS: LanguageConfig(ts_css, CssMapping, True, "css"),
     Language.SCSS: LanguageConfig(
-        ts_scss, ScssMapping, SCSS_AVAILABLE, "scss",
+        ts_scss,
+        ScssMapping,
+        SCSS_AVAILABLE,
+        "scss",
         pip_package="tree-sitter-language-pack",
     ),
     # JINJA uses the HTML grammar as a best-effort approximation.

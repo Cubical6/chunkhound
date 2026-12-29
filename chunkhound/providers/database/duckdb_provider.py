@@ -987,8 +987,13 @@ class DuckDBProvider(SerialDatabaseProvider):
         )
 
     def _executor_create_embedding_table_indexes(
-        self, conn: Any, state: dict[str, Any], table_name: str, dims: int,
-        *, create_hnsw: bool = True,
+        self,
+        conn: Any,
+        state: dict[str, Any],
+        table_name: str,
+        dims: int,
+        *,
+        create_hnsw: bool = True,
     ) -> None:
         """Restore the canonical non-table DDL for one embedding table."""
         # Schema repair and legacy migration can also reach this during open.
@@ -1192,9 +1197,7 @@ class DuckDBProvider(SerialDatabaseProvider):
         return current_size / live
 
     @staticmethod
-    def _fragmentation_exceeds_threshold(
-        ratio: float, threshold: float | None
-    ) -> bool:
+    def _fragmentation_exceeds_threshold(ratio: float, threshold: float | None) -> bool:
         """Return True when the fragmentation ratio exceeds the configured threshold."""
         if threshold is None or threshold < 0:
             return False
@@ -1315,7 +1318,9 @@ class DuckDBProvider(SerialDatabaseProvider):
 
             tgt_conn.execute(f"CREATE SEQUENCE files_id_seq START {max_file_id + 1}")
             tgt_conn.execute(f"CREATE SEQUENCE chunks_id_seq START {max_chunk_id + 1}")
-            tgt_conn.execute(f"CREATE SEQUENCE embeddings_id_seq START {max_embedding_id + 1}")
+            tgt_conn.execute(
+                f"CREATE SEQUENCE embeddings_id_seq START {max_embedding_id + 1}"
+            )
 
             tgt_conn.execute(f"CREATE TABLE files ({_FILES_TABLE_COLUMNS})")
             tgt_conn.execute(f"CREATE TABLE chunks ({_CHUNKS_TABLE_COLUMNS})")
@@ -1384,7 +1389,8 @@ class DuckDBProvider(SerialDatabaseProvider):
             ).fetchall()
             known_keys = {duckdb_identifier_key(name) for name in known}
             dropped_tables = sorted(
-                tname for (tname,) in all_src
+                tname
+                for (tname,) in all_src
                 if duckdb_identifier_key(tname) not in known_keys
             )
             if dropped_tables:
@@ -1410,7 +1416,11 @@ class DuckDBProvider(SerialDatabaseProvider):
                 dims = _embedding_dims_from_table_name(tname)
                 if dims is not None:
                     self._executor_create_embedding_table_indexes(
-                        tgt_conn, state, tname, dims, create_hnsw=False,
+                        tgt_conn,
+                        state,
+                        tname,
+                        dims,
+                        create_hnsw=False,
                     )
 
             tgt_conn.execute("CHECKPOINT")
@@ -1696,9 +1706,9 @@ class DuckDBProvider(SerialDatabaseProvider):
                 ).fetchone()
                 cv = cur[0] if cur else None
                 if cv is None:
-                    cv = conn.execute(
-                        "SELECT nextval('embeddings_id_seq')"
-                    ).fetchone()[0]
+                    cv = conn.execute("SELECT nextval('embeddings_id_seq')").fetchone()[
+                        0
+                    ]
                 adv = max_eid - int(cv)
                 if adv > 0:
                     conn.execute(
@@ -2359,8 +2369,7 @@ class DuckDBProvider(SerialDatabaseProvider):
         if not indexes:
             return []
         conn.execute(
-            f"CREATE TABLE IF NOT EXISTS {HNSW_REBUILD_TABLE} "
-            f"({HNSW_REBUILD_COLUMNS})"
+            f"CREATE TABLE IF NOT EXISTS {HNSW_REBUILD_TABLE} ({HNSW_REBUILD_COLUMNS})"
         )
         only_names = (
             {duckdb_identifier_key(index["index_name"]) for index in indexes}
@@ -2374,7 +2383,9 @@ class DuckDBProvider(SerialDatabaseProvider):
         staged = []
         for index in indexes:
             name, table, metric = (
-                index["index_name"], index["table_name"], index["metric"]
+                index["index_name"],
+                index["table_name"],
+                index["metric"],
             )
             saved = pending.get(duckdb_identifier_key(name))
             journal_name = name
@@ -2429,7 +2440,8 @@ class DuckDBProvider(SerialDatabaseProvider):
             if (
                 duckdb_identifier_key(index["index_name"]),
                 duckdb_identifier_key(index["table_name"]),
-            ) in live
+            )
+            in live
         ]
         if conn.execute(
             f"SELECT 1 FROM {HNSW_REBUILD_TABLE} "
@@ -4739,7 +4751,9 @@ class DuckDBProvider(SerialDatabaseProvider):
             WHERE e.chunk_id IN ({placeholders})
               AND e.provider = ? AND e.model = ?
         """
-        rows = conn.execute(query, [query_embedding, *chunk_ids, provider, model]).fetchall()
+        rows = conn.execute(
+            query, [query_embedding, *chunk_ids, provider, model]
+        ).fetchall()
         # A chunk whose vector cannot be scored is left out, like one with none.
         return {int(row[0]): float(row[1]) for row in rows if row[1] is not None}
 

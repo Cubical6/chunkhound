@@ -115,10 +115,7 @@ def _http_request(
         cert = getattr(creq.exceptions, "CertificateVerifyError", ())
         hint = ""
         if isinstance(e, cert):
-            hint = (
-                " (certificate verify failed; set CURL_CA_BUNDLE or "
-                "SSL_CERT_FILE)"
-            )
+            hint = " (certificate verify failed; set CURL_CA_BUNDLE or SSL_CERT_FILE)"
         raise urllib.error.URLError(f"{e}{hint}") from e
     finally:
         # Always close the response; swallow teardown errors so they never

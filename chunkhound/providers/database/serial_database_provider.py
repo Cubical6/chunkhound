@@ -61,12 +61,8 @@ class SerialDatabaseProvider(ABC):
         # Create serial executor for all database operations.
         # Timeout comes from DatabaseConfig (JSON/env/CLI); None keeps the
         # built-in per-operation defaults (30s normal, 660s compaction).
-        execute_timeout = (
-            config.execute_timeout_seconds if config is not None else None
-        )
-        self._executor = SerialDatabaseExecutor(
-            execute_timeout_seconds=execute_timeout
-        )
+        execute_timeout = config.execute_timeout_seconds if config is not None else None
+        self._executor = SerialDatabaseExecutor(execute_timeout_seconds=execute_timeout)
 
         # Service layer components
         self._indexing_coordinator: IndexingCoordinator | None = None
@@ -464,9 +460,9 @@ class SerialDatabaseProvider(ABC):
         Rust handover's disconnect queues behind it and runs after the commit.
         Providers without transactions run the same steps plain.
         """
-        transactional = hasattr(
-            self, "_executor_begin_transaction"
-        ) and not state.get("transaction_active", False)
+        transactional = hasattr(self, "_executor_begin_transaction") and not state.get(
+            "transaction_active", False
+        )
         if transactional:
             self._executor_begin_transaction(conn, state)
         try:

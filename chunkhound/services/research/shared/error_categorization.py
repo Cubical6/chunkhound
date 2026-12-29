@@ -3,6 +3,7 @@
 Categorizes exceptions into standard types for structured failure tracking.
 """
 
+
 def categorize_error(exception: Exception) -> str:
     """Categorize exception into standard error type.
 

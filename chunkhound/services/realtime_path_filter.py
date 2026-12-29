@@ -286,9 +286,11 @@ class RealtimePathFilter:
                 break
             if parent.name in self._heavy_dirs:
                 return False
-            if self._check_parent_ignores and self._ignore_rule_matches(
-                self._engine_root / parent, is_dir=True
-            ) is not False:
+            if (
+                self._check_parent_ignores
+                and self._ignore_rule_matches(self._engine_root / parent, is_dir=True)
+                is not False
+            ):
                 return False
         return True
 

@@ -259,9 +259,7 @@ class ProviderRegistry:
 
         # A decision hook has already told the operator on its own stream, and
         # a re-check of an announced configuration has nothing new to say.
-        report = (
-            logger.warning if on_model_drift is None and announce else logger.debug
-        )
+        report = logger.warning if on_model_drift is None and announce else logger.debug
         self._pin_embedding_to_index(embedding_provider, drift, report)
 
     def _pin_embedding_to_index(
@@ -328,9 +326,7 @@ class ProviderRegistry:
         except ValueError:
             return None  # no database path configured
 
-    def _load_active_model(
-        self, path: Path | None
-    ) -> tuple[ActiveModel | None, bool]:
+    def _load_active_model(self, path: Path | None) -> tuple[ActiveModel | None, bool]:
         """Read the record, and say whether it may be written this run.
 
         A read-only database is never written to, and neither is a record that

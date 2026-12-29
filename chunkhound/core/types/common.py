@@ -150,7 +150,6 @@ class ChunkType(Enum):
         }
 
 
-
 class Language(Enum):
     """Enumeration of programming languages and file types supported by ChunkHound."""
 

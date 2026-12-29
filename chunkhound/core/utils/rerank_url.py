@@ -19,8 +19,7 @@ RERANK_URL_SCHEME_INVALID = (
 def drop_invalid_rerank_url_message(provider: str, url: str, exc: ValueError) -> str:
     """One sentence shape for every layer that drops an unusable rerank_url."""
     return (
-        f"Dropping invalid rerank_url={url_for_log(url)} "
-        f"for {provider} provider: {exc}"
+        f"Dropping invalid rerank_url={url_for_log(url)} for {provider} provider: {exc}"
     )
 
 

@@ -140,6 +140,7 @@ def _derive_page_title(
 # before: full DNS-rebind defence (urllib and Chrome re-resolve
 # independently).
 
+
 def _classify_and_raise_if_terminal(e: BaseException) -> None:
     """Re-raise ``e`` if non-retryable; return silently if retryable.
 
@@ -257,8 +258,7 @@ async def _fetch_with_retry(
                             else "no retries remain."
                         )
                         warning_callback(
-                            f"Browser died mid-fetch ({type(e).__name__}: {e}); "
-                            f"{tail}"
+                            f"Browser died mid-fetch ({type(e).__name__}: {e}); {tail}"
                         )
                     browser = None
                     last_exc = e
@@ -307,9 +307,7 @@ def _annotate_parent_headers(chunks: list[Chunk]) -> list[Chunk]:
     last_header: str | None = None
     for chunk in ordered:
         if _is_markdown_heading(chunk):
-            first_line = next(
-                (ln for ln in chunk.code.splitlines() if ln.strip()), ""
-            )
+            first_line = next((ln for ln in chunk.code.splitlines() if ln.strip()), "")
             last_header = first_line.strip()
             result.append(chunk)  # heading itself: parent_header stays None
         else:
@@ -343,10 +341,10 @@ def _raise_if_pdf_unavailable(chunks: list[Chunk]) -> None:
 class FetchExtract:
     """Single-pass extraction result from a fetched URL."""
 
-    kind: str            # ".md" | ".pdf"
-    text: str            # raw Markdown or joined PDF chunk-code
+    kind: str  # ".md" | ".pdf"
+    text: str  # raw Markdown or joined PDF chunk-code
     chunks: list[Chunk]  # annotated on .md, verbatim on .pdf
-    title: str           # resolved via _derive_page_title
+    title: str  # resolved via _derive_page_title
 
 
 def extract(
@@ -424,7 +422,9 @@ async def run_fetchurl(
     will render them twice.
     """
     kind, payload, source_metadata = await _fetch_with_retry(
-        url, config, warning_callback=warning_callback,
+        url,
+        config,
+        warning_callback=warning_callback,
     )
     fx = extract(kind, payload, url, source_metadata)
     if verbose_log:
@@ -437,7 +437,7 @@ async def run_fetchurl(
             f"Fetched PDF at {url}, but could not extract text content.\n"
             f"Detail: {detail}\n\n"
             f"The PDF may be encrypted, password-protected, or corrupt. "
-            f"No content is available to answer the query."
+            f"No content is available to answer the query.",
         )
 
     # Fetch succeeded but produced nothing usable to dispatch: 0-chunk PDF
@@ -465,8 +465,13 @@ async def run_fetchurl(
     if verbose_log:
         verbose_log(f"option=chunk-rerank, chunks_before={len(fx.chunks)}")
     return await option_chunk_rerank(
-        fx.chunks, query, url, fx.title,
-        embedding_provider, llm_manager, config,
+        fx.chunks,
+        query,
+        url,
+        fx.title,
+        embedding_provider,
+        llm_manager,
+        config,
         warning_callback=warning_callback,
     )
 
@@ -488,11 +493,16 @@ async def option_truncate(
 
     if query:
         user = fetchurl_prompts.FOCUSED_USER_TEMPLATE.format(
-            url=url, title=title, query=query, content=truncated,
+            url=url,
+            title=title,
+            query=query,
+            content=truncated,
         )
     else:
         user = fetchurl_prompts.GENERIC_USER_TEMPLATE.format(
-            url=url, title=title, content=truncated,
+            url=url,
+            title=title,
+            content=truncated,
         )
 
     return await _complete_and_wrap(llm_manager, user, url)
@@ -566,7 +576,8 @@ async def option_chunk_rerank(
         end = min(start + max_batch, len(documents))
         batch = documents[start:end]
         batch_results = await embedding_provider.rerank(
-            query=query, documents=batch,
+            query=query,
+            documents=batch,
         )
         total_rerank_results += len(batch_results)
         for r in batch_results:
@@ -637,6 +648,9 @@ async def option_chunk_rerank(
     body = "\n\n---\n\n".join(body_parts)
 
     user = fetchurl_prompts.FOCUSED_USER_TEMPLATE.format(
-        url=url, title=title, query=query, content=body,
+        url=url,
+        title=title,
+        query=query,
+        content=body,
     )
     return await _complete_and_wrap(llm_manager, user, url)

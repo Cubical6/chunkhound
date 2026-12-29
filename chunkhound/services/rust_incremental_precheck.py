@@ -129,9 +129,7 @@ def classify_files(
         elif row.get("size") is not None and int(row["size"]) != st.st_size:
             changed.append(path)
     removed = sorted(
-        p
-        for p in db_state
-        if p not in seen and path_in_cleanup_scope(p, cleanup_scope)
+        p for p in db_state if p not in seen and path_in_cleanup_scope(p, cleanup_scope)
     )
     return RustIncrementalWork(
         changed=changed,

@@ -80,11 +80,13 @@ async def search_command(args: argparse.Namespace, config: Config) -> None:
         force_strategy = "multi_hop"
 
     # Guard: force_strategy flags are incompatible with commit-scoped diff search
-    if force_strategy and any([
-        getattr(args, "commit_range", None),
-        getattr(args, "commit_hash", None),
-        getattr(args, "last_n_commits", None),
-    ]):
+    if force_strategy and any(
+        [
+            getattr(args, "commit_range", None),
+            getattr(args, "commit_hash", None),
+            getattr(args, "last_n_commits", None),
+        ]
+    ):
         formatter.error(
             "--commit-range/--commit-hash/--last-n cannot be combined with --single-hop/--multi-hop."
         )

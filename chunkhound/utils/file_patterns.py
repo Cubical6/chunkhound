@@ -520,9 +520,7 @@ def walk_directory_tree(
 
     _scan_kwargs.update(
         skip_dirs=_heavy_dirs_to_skip(patterns),
-        exact_names=(
-            None if _scan_include_all else (list(_names) if _names else None)
-        ),
+        exact_names=(None if _scan_include_all else (list(_names) if _names else None)),
         include_all=_scan_include_all,
         max_depth=max_depth,
     )
@@ -540,7 +538,11 @@ def walk_directory_tree(
     _log.debug(
         "[RUST_SCANNER] scan_files_with_errors root=%s include_all=%s "
         "exts=%s names=%s files=%d",
-        start_path, _scan_include_all, sorted(_exts), sorted(_names), len(_raw),
+        start_path,
+        _scan_include_all,
+        sorted(_exts),
+        sorted(_names),
+        len(_raw),
     )
     results = [Path(p) for p in _raw]
     # ignore_engine is applied as a file-level post-filter only — it does not
@@ -680,9 +682,8 @@ def walk_subtree_worker(
             at the `except RuntimeError` clause below).
     """
     # The native scanner's name pruning starts below its scan root.
-    if (
-        subtree_path != root_directory
-        and subtree_path.name in _heavy_dirs_to_skip(patterns)
+    if subtree_path != root_directory and subtree_path.name in _heavy_dirs_to_skip(
+        patterns
     ):
         return [], []
 

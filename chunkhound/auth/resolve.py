@@ -153,7 +153,7 @@ def validate_auth_settings(
     if method not in AUTH_METHODS:
         allowed = ", ".join(AUTH_METHODS)
         raise AuthConfigurationError(
-            f'Invalid authentication settings for {section}: auth_method is '
+            f"Invalid authentication settings for {section}: auth_method is "
             f"{method!r}; use one of {allowed}."
         )
 
@@ -165,13 +165,13 @@ def validate_auth_settings(
         if has_key:
             source = f" (from {api_key_source})" if api_key_source else ""
             raise AuthConfigurationError(
-                f'Conflicting authentication settings for {section}: auth_method '
+                f"Conflicting authentication settings for {section}: auth_method "
                 f'is "oauth" but an api_key is also set{source}. Use one: remove '
                 f'the api_key, or set auth_method to "api_key".'
             )
         if not has_provider:
             raise AuthConfigurationError(
-                f'Missing authentication settings for {section}: auth_method is '
+                f"Missing authentication settings for {section}: auth_method is "
                 f'"oauth" but oauth_provider is not set. Set oauth_provider to a '
                 f"registered provider name."
             )
@@ -180,7 +180,7 @@ def validate_auth_settings(
             get_auth_provider(str(oauth_provider))
         except UnknownAuthProviderError:
             raise AuthConfigurationError(
-                f'Unknown OAuth provider for {section}: {oauth_provider!r}. '
+                f"Unknown OAuth provider for {section}: {oauth_provider!r}. "
                 f"Registered providers: "
                 f"{', '.join(registered_auth_providers()) or '(none)'}."
             ) from None
@@ -193,7 +193,7 @@ def validate_auth_settings(
     if has_provider or has_options:
         offender = "oauth_provider" if has_provider else "oauth_options"
         raise AuthConfigurationError(
-            f'Conflicting authentication settings for {section}: auth_method is '
+            f"Conflicting authentication settings for {section}: auth_method is "
             f'"api_key" but {offender} is set. Use one: set auth_method to '
             f'"oauth", or remove the OAuth settings.'
         )

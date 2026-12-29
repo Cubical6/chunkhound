@@ -144,9 +144,7 @@ class CitationManager:
         return {file_path: idx + 1 for idx, file_path in enumerate(sorted_files)}
 
     @staticmethod
-    def _source_annotation(
-        file_path: str, chunks: list[dict[str, Any]]
-    ) -> str:
+    def _source_annotation(file_path: str, chunks: list[dict[str, Any]]) -> str:
         """Describe historical revisions represented by one citation path."""
         matching = [chunk for chunk in chunks if chunk.get("file_path") == file_path]
         revisions = sorted(

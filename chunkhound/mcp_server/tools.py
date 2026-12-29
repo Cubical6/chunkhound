@@ -404,9 +404,7 @@ def _format_search_results_within_token_limit(
 
     markdown = render()
     while estimate_tokens(markdown) > MAX_RESPONSE_TOKENS:
-        candidates = [
-            index for index, limit in enumerate(content_limits) if limit > 0
-        ]
+        candidates = [index for index, limit in enumerate(content_limits) if limit > 0]
         if not candidates:
             raise ValueError(
                 "Search response metadata exceeds the response size limit; "

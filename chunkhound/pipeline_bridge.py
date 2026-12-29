@@ -40,6 +40,7 @@ if TYPE_CHECKING:
 # list) keys on this exact prefix, so producer and consumers share it here.
 PARSE_TIMEOUT_ERROR_PREFIX = "parse timed out after"
 
+
 @dataclass
 class _EmbedThreadCache:
     """Per-``run_rust_pipeline()`` cache of embed providers/event loops.
@@ -114,9 +115,7 @@ def _shutdown_embed_thread_resources(cache: _EmbedThreadCache) -> None:
                 tid,
             )
         except Exception as e:
-            logger.debug(
-                "Embedding provider shutdown failed for thread {}: {}", tid, e
-            )
+            logger.debug("Embedding provider shutdown failed for thread {}: {}", tid, e)
         if not loop.is_closed():
             loop.close()
 
@@ -920,7 +919,6 @@ def _resolved_embedding_model(embedding_cfg: Any) -> str:
     return _cfg_or(embedding_cfg, "model", "", str)
 
 
-
 _T = TypeVar("_T")
 _MISSING = object()
 
@@ -1082,9 +1080,7 @@ async def run_rust_pipeline(
         embedding_cfg, embedding_provider, embedding_model
     )
     embedding_api_key = getattr(embedding_cfg, "api_key", None)
-    if embedding_api_key is not None and hasattr(
-        embedding_api_key, "get_secret_value"
-    ):
+    if embedding_api_key is not None and hasattr(embedding_api_key, "get_secret_value"):
         embedding_api_key = embedding_api_key.get_secret_value()
     embedding_base_url = getattr(embedding_cfg, "base_url", None)
     embedding_azure_endpoint = getattr(embedding_cfg, "azure_endpoint", None)
@@ -1139,9 +1135,7 @@ async def run_rust_pipeline(
         ),
         "embedding_is_azure": bool(embedding_azure_endpoint),
         "embedding_azure_endpoint": embedding_azure_endpoint,
-        "embedding_azure_deployment": getattr(
-            embedding_cfg, "azure_deployment", None
-        ),
+        "embedding_azure_deployment": getattr(embedding_cfg, "azure_deployment", None),
         "embed_max_tokens_per_batch": embed_max_tokens_per_batch,
         "disk_usage_limit_mb": disk_usage_limit_mb,
     }

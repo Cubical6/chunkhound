@@ -214,6 +214,7 @@ def _validate_qwen_model_config() -> None:
 # Validate configuration at module load
 _validate_qwen_model_config()
 
+
 class OpenAIModelConfig(TypedDict):
     """Static config for a known OpenAI embedding model.
 
@@ -720,9 +721,7 @@ class OpenAIEmbeddingProvider:
             dim_param is not None
             and not self._trust_runtime_output_dims()
             and self._model in self._model_config
-            and not self._model_config[self._model].get(
-                "matryoshka", False
-            )
+            and not self._model_config[self._model].get("matryoshka", False)
         ):
             dim_param = None
         if dim_param is not None:
@@ -774,7 +773,9 @@ class OpenAIEmbeddingProvider:
 
     def _uses_static_model_dims(self) -> bool:
         """Return True only when official OpenAI metadata is authoritative."""
-        return not self._trust_runtime_output_dims() and self._model in self._model_config
+        return (
+            not self._trust_runtime_output_dims() and self._model in self._model_config
+        )
 
     def _cache_runtime_native_dims(
         self, actual_dims: int, *, server_side_truncation: bool
@@ -983,9 +984,9 @@ class OpenAIEmbeddingProvider:
         Azure and official OpenAI endpoints require authentication;
         custom OpenAI-compatible endpoints (Ollama, vLLM, etc.) do not.
         """
-        return is_azure_openai_endpoint(self._azure_endpoint) or is_official_openai_endpoint(
-            self._base_url
-        )
+        return is_azure_openai_endpoint(
+            self._azure_endpoint
+        ) or is_official_openai_endpoint(self._base_url)
 
     def is_available(self) -> bool:
         """Check if the provider is available and properly configured."""
@@ -1588,10 +1589,14 @@ class OpenAIEmbeddingProvider:
             )
             return self._validation_probe_matches_runtime_contract(response)
         except EmbeddingDimensionError as e:
-            logger.error(f"OpenAI embedding validation failed (dimension mismatch): {e}")
+            logger.error(
+                f"OpenAI embedding validation failed (dimension mismatch): {e}"
+            )
             return False
         except EmbeddingConfigurationError as e:
-            logger.error(f"OpenAI embedding validation failed (configuration error): {e}")
+            logger.error(
+                f"OpenAI embedding validation failed (configuration error): {e}"
+            )
             return False
         except Exception as e:
             logger.error(f"OpenAI embedding validation failed: {e}")

@@ -249,9 +249,7 @@ class TrueFoundryAuth(DeviceFlowOAuthProvider):
         # which picks up a corporate CA installed via SSL_CERT_FILE.
         self._ssl_verify = bool(ssl_verify)
         self._client = client
-        self._verification_hosts = self._resolve_verification_hosts(
-            verification_hosts
-        )
+        self._verification_hosts = self._resolve_verification_hosts(verification_hosts)
 
     def _resolve_verification_hosts(
         self, verification_hosts: str | Sequence[str] | None
@@ -350,9 +348,7 @@ class TrueFoundryAuth(DeviceFlowOAuthProvider):
         if isinstance(device, Mapping):
             device_code = device.get("device_code") or device.get("deviceCode")
         if not device_code:
-            raise ValueError(
-                "poll_token needs a device_code from request_device_code."
-            )
+            raise ValueError("poll_token needs a device_code from request_device_code.")
 
         response = await self._request(
             TOKEN_PATH,
@@ -418,9 +414,7 @@ class TrueFoundryAuth(DeviceFlowOAuthProvider):
 
     # --- transport ---------------------------------------------------------
 
-    async def _request(
-        self, path: str, payload: Mapping[str, Any]
-    ) -> httpx.Response:
+    async def _request(self, path: str, payload: Mapping[str, Any]) -> httpx.Response:
         """POST ``payload`` to the control plane and return the response.
 
         Uses an injected client when one was supplied (tests pass an
