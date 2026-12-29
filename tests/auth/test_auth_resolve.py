@@ -10,6 +10,7 @@ exercised here.
 
 from __future__ import annotations
 
+import logging
 import os
 from types import SimpleNamespace
 from typing import Any, cast
@@ -316,6 +317,109 @@ def test_custom_provider_token_never_goes_to_the_vendor_endpoint(
 
     with pytest.raises(ValidationError, match="needs base_url"):
         _custom_gateway_config(provider=provider_cls.gateway, base_url=base_url)
+
+
+@pytest.mark.parametrize(
+    ("provider_cls", "base_url", "refused"),
+    [
+        (_DummyOAuth, "https://API.OPENAI.COM/v1", True),
+        (_DummyOAuth, "https://api.openai.com:443/v1", True),
+        (_DummyOAuth, "http://api.openai.com/v1", True),
+        (_DummyOAuth, "https://api.openai.com./v1", True),
+        (_DummyOAuth, "https://user@api.openai.com/v1", True),
+        (_DummyOAuth, "https://api\u3002openai.com/v1", True),
+        (_DeepSeekOAuth, "https://API.DEEPSEEK.COM", True),
+        (_DeepSeekOAuth, "https://api.deepseek.com/v1", True),
+        (_DummyOAuth, "https://private.api.openai.com/v1", False),
+        (_DummyOAuth, "https://api.openai.com.evil.example/v1", False),
+        (_DummyOAuth, "https://llm.internal.example/api.openai.com", False),
+        (_DummyOAuth, "https://llm.internal.example/v1", False),
+    ],
+)
+def test_custom_oauth_checks_the_destination_host(
+    register, provider_cls: type[DeviceFlowOAuthProvider], base_url: str, refused: bool
+) -> None:
+    register(provider_cls)
+
+    if refused:
+        with pytest.raises(ValidationError, match="needs base_url"):
+            _custom_gateway_config(provider=provider_cls.gateway, base_url=base_url)
+        return
+
+    _custom_gateway_config(provider=provider_cls.gateway, base_url=base_url)
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        pytest.param(
+            f"https://user:{SECRET}@llm.internal.example:bad-port/v1", id="bad-port"
+        ),
+        pytest.param(
+            f"https://user:{SECRET}@llm.internal.example/\ud800", id="surrogate-in-path"
+        ),
+        pytest.param(
+            f"https://user\ud800:{SECRET}@llm.internal.example/v1",
+            id="surrogate-in-userinfo",
+        ),
+    ],
+)
+def test_invalid_custom_oauth_url_does_not_expose_credentials(
+    register, base_url: str
+) -> None:
+    register(_DummyOAuth)
+
+    with pytest.raises(ValidationError, match="base_url is not a valid URL"):
+        _custom_gateway_config(base_url=base_url)
+
+    config = _custom_gateway_config().model_copy(update={"base_url": base_url})
+    with pytest.raises(
+        AuthConfigurationError, match="base_url is not a valid URL"
+    ) as exc:
+        resolve_auth(config)
+
+    assert SECRET not in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    ("name", "gateway", "warning_count"),
+    [
+        ("aaa-broken", ["openai"], 1),
+        ("aaa-broken-dict", {"provider": "openai"}, 1),
+        ("aaa-no-gateway", None, 0),
+    ],
+)
+def test_bad_plugin_gateway_does_not_block_oauth_logins(
+    register, monkeypatch, caplog, name: str, gateway: object, warning_count: int
+) -> None:
+    class Plugin(_DummyOAuth):
+        pass
+
+    monkeypatch.setattr(Plugin, "name", name)
+    monkeypatch.setattr(Plugin, "gateway", gateway)
+    register(Plugin, _DummyOAuth)
+
+    assert type(resolve_auth(_custom_gateway_config())) is _DummyOAuth
+    assert isinstance(
+        resolve_auth(
+            _custom_gateway_config(
+                provider="truefoundry",
+                oauth_options={
+                    "control_plane_url": "https://ctrl.example",
+                    "tenant": "acme",
+                },
+            )
+        ),
+        TrueFoundryAuth,
+    )
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "chunkhound.auth.resolve"
+        and record.levelno == logging.WARNING
+    ]
+    assert len(warnings) == warning_count
+    assert all(name in warning for warning in warnings)
 
 
 def test_two_providers_claiming_one_gateway_are_refused(register) -> None:

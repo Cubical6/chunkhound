@@ -25,6 +25,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import httpx
 from pydantic import SecretStr
 
 from chunkhound.auth.base import AuthProvider
@@ -66,6 +67,7 @@ _PROVIDER_NAME_RE = re.compile(r"[a-z0-9][a-z0-9._-]*")
 #: provider name is looked up. Re-running it on every lookup would re-import
 #: every installed plugin for no benefit.
 _entry_points_loaded = False
+_warned_invalid_gateways: set[str] = set()
 
 
 class AuthConfigurationError(ValueError):
@@ -149,7 +151,16 @@ def _oauth_bindings() -> dict[str, list[str]]:
     _ensure_providers_discovered()
     bindings: dict[str, list[str]] = {}
     for name in registered_auth_providers():
-        gateway = get_auth_provider(name).gateway
+        gateway: object = get_auth_provider(name).gateway
+        if gateway is None:
+            continue
+        if not isinstance(gateway, str):
+            if name not in _warned_invalid_gateways:
+                _warned_invalid_gateways.add(name)
+                logger.warning(
+                    "Skipping OAuth provider %r: gateway must be a string.", name
+                )
+            continue
         if gateway in OPENAI_COMPATIBLE_LLM_PROVIDERS:
             bindings.setdefault(gateway, []).append(name)
     for gateway, spec in OPENAI_COMPATIBLE_PROVIDERS.items():
@@ -238,24 +249,30 @@ def _validate_oauth_endpoint(
     oauth_provider: str,
     base_url: str | None,
 ) -> None:
-    """Refuse to send a custom provider's token to a vendor's default endpoint.
+    """Require a private gateway for tokens from a custom provider.
 
-    A custom provider issues tokens for a private gateway that is reached
-    through a public ``provider`` value such as ``"openai"``. Without an explicit
-    ``base_url`` the token would go to that vendor instead, whichever it is.
-    Naming the vendor's own URL is the same mistake, so it is refused too.
+    Use the HTTP client's host normalization so alternate spellings of a
+    vendor's host cannot direct private gateway credentials there.
     """
     from chunkhound.core.config.provider_registry import OPENAI_COMPATIBLE_PROVIDERS
-    from chunkhound.core.utils.openai_utils import is_official_openai_endpoint
 
     spec = OPENAI_COMPATIBLE_PROVIDERS.get(provider or "")
     if spec is not None and spec.oauth_provider is not None:
         return
-    vendor_url = spec.default_base_url.rstrip("/") if spec is not None else ""
-    if (
-        is_official_openai_endpoint(base_url)
-        or (base_url or "").rstrip("/") == vendor_url
-    ):
+    try:
+        url = httpx.URL(base_url or "")
+    except (httpx.InvalidURL, UnicodeEncodeError):
+        raise AuthConfigurationError(
+            f"Invalid authentication settings for {section}: "
+            "base_url is not a valid URL."
+        ) from None
+    host = url.raw_host.removesuffix(b".")
+    vendor_host = (
+        httpx.URL(spec.default_base_url).raw_host.removesuffix(b".")
+        if spec is not None and spec.default_base_url
+        else None
+    )
+    if not base_url or host in (b"api.openai.com", vendor_host):
         raise AuthConfigurationError(
             f"Missing authentication settings for {section}: OAuth provider "
             f"{oauth_provider!r} needs base_url set to the gateway that accepts "
