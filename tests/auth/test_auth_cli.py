@@ -190,6 +190,7 @@ async def test_login_timeout_exits_nonzero(
     method, only its clock is controlled.
     """
     fake_transport(FakeTrueFoundry(pending_times=10_000))
+    monkeypatch.setattr("chunkhound.auth.truefoundry.webbrowser.open", lambda url: True)
     original = TrueFoundryAuth.complete_device_login
 
     async def _fast_timeout(
