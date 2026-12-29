@@ -50,6 +50,8 @@ wrote it.
 
 ## Fixed
 
+- **Research facts keep file citations when the URL is a placeholder** — Code research, web research, and `chunkhound map` keep facts with a supplied file and line citation when the model uses `N/A` or `null` to mean no URL.
+- **Research facts stay tied to supplied files** — Code research, web research, and `chunkhound map` no longer pass on a fact that names a file path outside the material it was extracted from, and log a warning when the fact is skipped.
 - **OAuth gateway isolation** — Custom OAuth tokens are blocked from vendor hosts even when the URL is spelled differently, and misconfigured plugins no longer break built-in or other plugin logins.
 - **Deleted files are cleaned up after a Git worktree is removed** — After removing a linked worktree, the next scan can clean up its files and other deleted files without restarting ChunkHound.
 - **Map cites the import, not a comment above it** — `chunkhound map` now gives the line of the import, re-export or `require` itself. Before, it cited an earlier comment when that held the same text.
