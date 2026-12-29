@@ -300,6 +300,12 @@ class UniversalParser:
                 f"got {type(self.base_mapping)}"
             )
 
+        content = self.read_source(file_path)
+        return self.parse_content(content, file_path, file_id)
+
+    @staticmethod
+    def read_source(file_path: Path) -> str:
+        """Read text and apply the same normalization used for file parsing."""
         try:
             content = file_path.read_text(encoding="utf-8")
         except UnicodeDecodeError as e:
@@ -329,7 +335,7 @@ class UniversalParser:
             # Leading blank lines count as lines of the file
             content = normalize_content(content, strip_leading=False)
 
-        return self.parse_content(content, file_path, file_id)
+        return content
 
     def parse_content(
         self,
