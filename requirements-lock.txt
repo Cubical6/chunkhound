@@ -34,7 +34,7 @@ attrs==25.4.0
     #   referencing
 beautifulsoup4==4.15.0
     # via markdownify
-black==25.9.0
+black==26.10.1
     # via chunkhound (pyproject.toml)
 certifi==2026.11.20
     # via
