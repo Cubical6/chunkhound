@@ -631,6 +631,9 @@ class MCPServerBase(ABC):
                 resync_callback=self._request_realtime_resync,
                 startup_tracker=self._startup_tracker,
             )
+            await self.services.indexing_coordinator.index_gaps.record_startup(
+                self.services.provider
+            )
             monitoring_task = asyncio.create_task(
                 self.realtime_indexing.start(target_path)
             )
@@ -1247,10 +1250,11 @@ class MCPServerBase(ABC):
                 )
 
                 # Perform scan with lower priority
-                stats = await indexing_service.process_directory(
-                    target_path,
-                    no_embeddings=no_embeddings,
-                )
+                with services.indexing_coordinator.index_gaps.directory_scan():
+                    stats = await indexing_service.process_directory(
+                        target_path,
+                        no_embeddings=no_embeddings,
+                    )
 
                 # Update final stats
                 self._scan_progress.update(

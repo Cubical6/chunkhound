@@ -10,7 +10,7 @@ from collections.abc import AsyncIterator, Awaitable, Iterable
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from anyio import CancelScope, move_on_after
 from loguru import logger
@@ -34,8 +34,13 @@ from .events import (
 )
 
 
+if TYPE_CHECKING:
+    from chunkhound.database_factory import DatabaseServices
+
+
 class RealtimePipelineMixin:
     config: Config
+    services: DatabaseServices
     _COVERAGE_RETRY_SECONDS: float
     _EMBED_RETRY_BASE_SECONDS: float
     _EMBED_RETRY_MAX_SECONDS: float
@@ -1437,6 +1442,9 @@ class RealtimePipelineMixin:
             self.record_index_change()
         self._watcher_indexed.discard(file_path)
         self._unindexed_changes.discard(file_path)
+        self.services.indexing_coordinator.index_gaps.live_failures.discard(
+            self._normalize_mutation_path(file_path)
+        )
         self._debug(f"removed file from database: {file_path}")
         normalized = normalize_file_path(file_path)
         async with self._file_condition:
@@ -1637,7 +1645,9 @@ class RealtimePipelineMixin:
             )
             if removed:
                 self.record_index_change()
+            failures = self.services.indexing_coordinator.index_gaps.live_failures
             for mutation in executable_mutations:
+                failures.discard(mutation.path)
                 self._watcher_indexed.discard(mutation.path)
                 self._unindexed_changes.discard(mutation.path)
                 self._record_processing_finished(mutation.path, completed=True)
@@ -2013,9 +2023,18 @@ class RealtimePipelineMixin:
                 mutation.path, normalized_path=path, processing_error=processing_error
             )
 
+    def _record_live_failure(self, mutation: RealtimeMutation | None) -> None:
+        """Record a failed text update without conflating it with other work."""
+        if mutation is not None and mutation.operation in {"change", "scan"}:
+            self.services.indexing_coordinator.index_gaps.live_failures.add(
+                mutation.path
+            )
+
     async def _process_change_mutation(self, mutation: RealtimeMutation) -> None:
+        """Apply a text update, remembering paths that vanished before processing."""
         file_path = mutation.path
         if not file_path.exists():
+            self._record_live_failure(mutation)
             logger.debug(f"Skipping {file_path} - file no longer exists")
             async with self._file_condition:
                 self.failed_files.add(normalize_file_path(file_path))
@@ -2032,18 +2051,29 @@ class RealtimePipelineMixin:
             self._recent_file_events.pop(str(file_path), None)
 
     async def _index_and_record_change(self, mutation: RealtimeMutation) -> bool:
+        """Apply a live update and keep its text failure until a confirmed repair."""
         file_path = mutation.path
-        result = await self.services.indexing_coordinator.process_file(
-            file_path, skip_embeddings=True
-        )
+        coordinator = self.services.indexing_coordinator
+        result = await coordinator.process_file(file_path, skip_embeddings=True)
         normalized = normalize_file_path(file_path)
-        if result.get("status") in {"error", "skipped"}:
+        status = result.get("status")
+        failures = coordinator.index_gaps.live_failures
+        if status in {"error", "skipped"}:
+            if (
+                status == "error"
+                or result.get("reason") == "timeout"
+                or not result.get("skip_row_written")
+            ):
+                self._record_live_failure(mutation)
+            else:
+                failures.discard(file_path)
             async with self._file_condition:
                 self.failed_files.add(normalized)
                 self._file_condition.notify_all()
             return False
         if hasattr(self.services.provider, "flush"):
             await self.services.provider.flush()
+        failures.discard(file_path)
         if result.get("chunks"):
             self.record_index_change()
         self._unindexed_changes.discard(file_path)
@@ -2066,9 +2096,8 @@ class RealtimePipelineMixin:
         """Main processing loop - simple and robust."""
         logger.debug("Starting processing loop")
         buffered_mutation: tuple[RealtimeMutation, bool] | None = None
-        mutation: RealtimeMutation | None = None
-
         while True:
+            mutation: RealtimeMutation | None = None
             try:
                 if buffered_mutation is None:
                     self._deletes_in_progress.clear()
@@ -2139,6 +2168,7 @@ class RealtimePipelineMixin:
                 mutation_path = (
                     mutation.path if mutation is not None else Path("<unknown>")
                 )
+                self._record_live_failure(mutation)
                 error = DatabaseTemporarilyUnavailableError(
                     "Database temporarily unavailable — retry budget exhausted"
                 )
@@ -2149,6 +2179,7 @@ class RealtimePipelineMixin:
                     self.failed_files.add(normalize_file_path(mutation_path))
                     self._file_condition.notify_all()
             except Exception as error:
+                self._record_live_failure(mutation)
                 mutation_path = (
                     mutation.path if mutation is not None else Path("<unknown>")
                 )

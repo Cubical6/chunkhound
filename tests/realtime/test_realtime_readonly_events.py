@@ -20,6 +20,7 @@ from typing import Any
 import pytest
 
 from chunkhound.core.config.config import Config
+from chunkhound.services.index_gaps import IndexGapState
 from chunkhound.services.realtime.events import SimpleEventHandler
 from chunkhound.services.realtime.service import RealtimeIndexingService
 
@@ -78,7 +79,9 @@ def _service_with_handler(
     config = Config(target_dir=root, indexing={"include": ["*.py"]})
     services = SimpleNamespace(
         provider=SimpleNamespace(),
-        indexing_coordinator=SimpleNamespace(process_file=process_file),
+        indexing_coordinator=SimpleNamespace(
+            process_file=process_file, index_gaps=IndexGapState(),
+        ),
     )
     service = RealtimeIndexingService(services, config)
     service._EVENT_DEDUP_WINDOW_SECONDS = 60.0

@@ -204,12 +204,16 @@ async def test_path_search_on_empty_index_returns_no_results(tmp_path):
     db = DuckDBProvider(tmp_path / "empty", base_directory=tmp_path)
     db.connect()
     try:
-        services = DatabaseServices(db, None, SearchService(db), None)
+        services = DatabaseServices(
+            db, IndexingCoordinator(db, tmp_path, None, {}), SearchService(db), None
+        )
         response = await search_impl(
             services, None, "regex", "scope_marker", path="missing"
         )
         assert response["results"] == []
-        assert not response.get("warnings")
+        assert response["warnings"] == [
+            "> **Warning:** The index is empty; run `chunkhound index` if it stays empty."
+        ]
     finally:
         db.disconnect()
 

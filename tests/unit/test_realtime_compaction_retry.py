@@ -9,6 +9,7 @@ from chunkhound.providers.database.serial_executor import (
     DatabaseCompactionInProgressError,
     DatabaseRustPipelineInProgressError,
 )
+from chunkhound.services.index_gaps import IndexGapState
 from chunkhound.services.realtime.service import RealtimeIndexingService
 from tests.contracts.mock_embed import MockEmbeddingProvider
 
@@ -71,7 +72,9 @@ async def test_change_processing_retries_when_compaction_is_active(
         return {"chunks": 1, "embeddings": 0}
 
     service.services = SimpleNamespace(
-        indexing_coordinator=SimpleNamespace(process_file=flaky_process_file),
+        indexing_coordinator=SimpleNamespace(
+            process_file=flaky_process_file, index_gaps=IndexGapState()
+        ),
         provider=SimpleNamespace(flush=AsyncMock(), **_NOT_HELD),
     )
     service.add_file = AsyncMock(return_value=True)
@@ -121,7 +124,9 @@ async def test_change_processing_retries_when_rust_pipeline_owns_db(
         return {"chunks": 1, "embeddings": 0}
 
     service.services = SimpleNamespace(
-        indexing_coordinator=SimpleNamespace(process_file=flaky_process_file),
+        indexing_coordinator=SimpleNamespace(
+            process_file=flaky_process_file, index_gaps=IndexGapState()
+        ),
         provider=SimpleNamespace(flush=AsyncMock(), **_NOT_HELD),
     )
     service.add_file = AsyncMock(return_value=True)
@@ -182,7 +187,9 @@ async def test_write_rejected_while_db_held_waits_for_release(
     service._RETRY_BASE_DELAY_SECONDS = 0.0
     service._HELD_DB_RETRY_DELAY_SECONDS = 0.01
     service.services = SimpleNamespace(
-        indexing_coordinator=SimpleNamespace(process_file=process_while_held),
+        indexing_coordinator=SimpleNamespace(
+            process_file=process_while_held, index_gaps=IndexGapState()
+        ),
         provider=SimpleNamespace(
             flush=AsyncMock(),
             rust_pipeline_store_phase=lambda: None,
@@ -237,7 +244,9 @@ async def test_compaction_retry_budget_exhaustion_marks_failure(
     service._MAX_RETRY_BUDGET = 1
     service._RETRY_BASE_DELAY_SECONDS = 0.0
     service.services = SimpleNamespace(
-        indexing_coordinator=SimpleNamespace(process_file=always_busy),
+        indexing_coordinator=SimpleNamespace(
+            process_file=always_busy, index_gaps=IndexGapState()
+        ),
         provider=SimpleNamespace(flush=AsyncMock(), **_NOT_HELD),
     )
     service.add_file = AsyncMock(return_value=True)
@@ -276,6 +285,7 @@ async def test_delete_processing_retries_when_compaction_is_active(
         delete_completed.set()
 
     service.services = SimpleNamespace(
+        indexing_coordinator=SimpleNamespace(index_gaps=IndexGapState()),
         provider=SimpleNamespace(
             delete_file_completely_async=flaky_delete, **_NOT_HELD
         ),

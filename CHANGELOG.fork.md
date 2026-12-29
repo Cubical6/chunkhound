@@ -12,6 +12,7 @@ wrote it.
 
 ## Added
 
+- **Notice about gaps in the index** — Search and code research in MCP and the CLI warn about known index gaps, even when they return results, so partial results are not mistaken for complete coverage.
 - **Database compaction outcomes in logs and `daemon_status`** — See when Python or Rust compaction completes, fails, or is skipped, with the most recent failure retained after later outcomes.
 - **Live indexing progress in `daemon_status`** — See the current native indexing phase, progress and its last update during a scan, including after each embedding batch, with estimates and committed chunks shown separately.
 - **Local PHP class imports** — Research follows single class `use` statements, including aliases, through the nearest Composer package’s explicit `autoload.psr-4` prefixes and directories inside that package.

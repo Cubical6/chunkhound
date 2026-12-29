@@ -10,6 +10,7 @@ from pydantic import ValidationError
 from chunkhound.core.config.config import Config
 from chunkhound.core.config.mcp_config import MCPConfig
 from chunkhound.mcp_server.tools import TOOL_REGISTRY, execute_tool, search_impl
+from chunkhound.services.index_gaps import IndexGapState
 
 
 @pytest.fixture
@@ -17,7 +18,13 @@ def search_dependencies():
     search_service = SimpleNamespace(
         search_semantic=AsyncMock(return_value=([], {"has_more": False})),
     )
-    services = SimpleNamespace(search_service=search_service)
+    services = SimpleNamespace(
+        search_service=search_service,
+        indexing_coordinator=SimpleNamespace(index_gaps=IndexGapState()),
+        provider=Mock(execute_query=Mock(side_effect=lambda sql: (
+            [{"has_chunks": True, "has_files": True}] if "AS has_chunks" in sql else []
+        ))),
+    )
     embedding_manager = Mock()
     embedding_manager.list_providers.return_value = ["test"]
     embedding_manager.get_provider.return_value = SimpleNamespace(

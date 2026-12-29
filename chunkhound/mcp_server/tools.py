@@ -30,6 +30,11 @@ from chunkhound.database_factory import DatabaseServices
 from chunkhound.embeddings import EmbeddingManager
 from chunkhound.llm_manager import LLMManager
 from chunkhound.mcp_server.status import derive_daemon_status
+from chunkhound.services.index_gaps import (
+    IndexGapSnapshot,
+    collect_index_gaps,
+    finish_index_gap_check,
+)
 from chunkhound.services.research.factory import ResearchServiceFactory
 from chunkhound.services.research.shared.validation import (
     validate_research_prerequisites,
@@ -717,6 +722,30 @@ async def _inject_diff_service(
     )
 
 
+async def _check_index_scope(
+    services: DatabaseServices,
+    path: str | None,
+    source: str,
+    commit_range: str | None,
+) -> tuple[IndexGapSnapshot | None, str | None]:
+    """Check indexed evidence and preserve gap warnings on an unmatched path."""
+    before = None
+    if commit_range is None or source != "diff":
+        before = await collect_index_gaps(services, path)
+    try:
+        warning = await asyncio.to_thread(
+            validate_path_scope, services, path, source, commit_range
+        )
+    except ValueError as error:
+        if str(error).startswith(f"path '{path}' matches no indexed file."):
+            warnings = await finish_index_gap_check(services, path, before)
+            if warnings:
+                notices = "\n".join(warnings)
+                raise ValueError(f"{error}\n\n{notices}") from error
+        raise
+    return before, warning
+
+
 @register_tool(
     description=SEARCH_DESCRIPTION,
     requires_embeddings=False,
@@ -804,12 +833,11 @@ async def search_impl(
             "last_n_commits unless vector_source='db'."
         )
 
-    scope_warning = await asyncio.to_thread(
-        validate_path_scope,
-        services,
-        path,
-        "db" if type == "regex" else vector_source,
-        effective_commit_range,
+    path = path if path and path.strip() else None
+    indexed_services = services
+    source = "db" if type == "regex" else vector_source
+    before, scope_warning = await _check_index_scope(
+        indexed_services, path, source, effective_commit_range
     )
 
     if type == "semantic":
@@ -874,8 +902,11 @@ async def search_impl(
         result.pop("content_hash", None)
 
     response: dict[str, Any] = {"results": native_results, "pagination": pagination}
+    warnings = await finish_index_gap_check(indexed_services, path, before)
     if scope_warning:
-        response["warnings"] = [scope_warning]
+        warnings.append(scope_warning)
+    if warnings:
+        response["warnings"] = warnings
     return cast(SearchResponse, response)
 
 
@@ -946,8 +977,10 @@ async def deep_research_impl(
         needs_diff=vector_source != "db",
     )
 
-    scope_warning = await asyncio.to_thread(
-        validate_path_scope, services, path, vector_source, effective_commit_range
+    path = path if path and path.strip() else None
+    indexed_services = services
+    before, scope_warning = await _check_index_scope(
+        indexed_services, path, vector_source, effective_commit_range
     )
 
     if effective_commit_range is not None and vector_source != "db":
@@ -975,8 +1008,12 @@ async def deep_research_impl(
     )
 
     result = await research_service.deep_research(query, previous_query=previous_query)
+    warnings = await finish_index_gap_check(indexed_services, path, before)
     if scope_warning:
-        result["answer"] = f"{scope_warning}\n\n{result.get('answer', '')}"
+        warnings.append(scope_warning)
+    if warnings:
+        notices = "\n".join(warnings)
+        result["answer"] = f"{notices}\n\n{result.get('answer', '')}"
     return result
 
 

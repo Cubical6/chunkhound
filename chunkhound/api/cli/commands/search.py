@@ -13,6 +13,7 @@ from chunkhound.database_factory import create_services
 from chunkhound.embeddings import EmbeddingManager
 from chunkhound.mcp_server.tools import search_impl
 from chunkhound.registry import configure_registry
+from chunkhound.services.index_gaps import collect_index_gaps, finish_index_gap_check
 
 from ..utils.rich_output import RichOutputFormatter
 
@@ -150,6 +151,7 @@ async def search_command(args: argparse.Namespace, config: Config) -> None:
                     "Configure a default provider in config."
                 )
 
+            before = await collect_index_gaps(services, args.path_filter)
             # Call service directly with force_strategy
             results, pagination = await services.search_service.search_semantic(
                 query=args.query,
@@ -161,7 +163,13 @@ async def search_command(args: argparse.Namespace, config: Config) -> None:
                 path_filter=args.path_filter,
                 force_strategy=force_strategy,
             )
-            result_dict = {"results": results, "pagination": pagination}
+            result_dict = {
+                "results": results,
+                "pagination": pagination,
+                "warnings": await finish_index_gap_check(
+                    services, args.path_filter, before
+                ),
+            }
 
         # Surface any warnings from diff injection (e.g. truncation)
         for w in result_dict.get("warnings", []):

@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from chunkhound.mcp_server.tools import deep_research_impl
+from chunkhound.services.index_gaps import IndexGapState
 
 
 def _make_embedding_manager() -> MagicMock:
@@ -70,6 +71,10 @@ async def test_plain_path_returns_dict_unchanged():
     mock_research_service.deep_research = AsyncMock(return_value=research_result)
 
     mock_services = MagicMock()
+    mock_services.indexing_coordinator.index_gaps = IndexGapState()
+    mock_services.provider.execute_query.side_effect = lambda sql: (
+        [{"has_chunks": True, "has_files": True}] if "AS has_chunks" in sql else []
+    )
     mock_llm = MagicMock()
     embedding_manager = _make_embedding_manager()
 
