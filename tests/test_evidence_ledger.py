@@ -3497,3 +3497,98 @@ class TestExtractorPathProvenance:
         matched_key = fact.url if field == "url" else fact.file_path
         assert matched_key == (exact_key if supply_exact_key else self.SUPPLIED_PATH)
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("url", ["N/A", "null", "n/a", "NULL", " N/A "])
+    @pytest.mark.parametrize("source_field", ["source", "file_path"])
+    async def test_placeholder_url_keeps_file_citation_and_fact_id(
+        self, mock_llm_provider, url, source_field
+    ):
+        statement = "The page renders a heading"
+        item: dict[str, str | int] = {
+            "statement": statement,
+            source_field: self.SUPPLIED_PATH,
+        }
+        if source_field == "source":
+            item["location"] = "lines 1-5"
+        else:
+            item.update(start_line=1, end_line=5)
+
+        cluster_content = {self.SUPPLIED_PATH: "page code"}
+        baseline = await self._extract_reply(
+            mock_llm_provider, [{**item, "url": ""}], cluster_content
+        )
+        ledger = await self._extract_reply(
+            mock_llm_provider, [{**item, "url": url}], cluster_content
+        )
+
+        (baseline_fact,) = baseline.facts.values()
+        (fact,) = ledger.facts.values()
+        assert fact.fact_id == baseline_fact.fact_id
+        citation = f"{statement} ({self.SUPPLIED_PATH}:1-5)"
+        assert citation in ledger.get_facts_map_prompt_context(
+            {self.SUPPLIED_PATH}, cluster_id=self.CLUSTER_ID
+        )
+        assert citation in ledger.get_facts_reduce_prompt_context()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("url", ["N/A", "null"])
+    @pytest.mark.parametrize(
+        ("source", "multiple_files"),
+        [
+            pytest.param("", False, id="no-source-one-file"),
+            pytest.param("", True, id="no-source-multiple-files"),
+            pytest.param(FOREIGN_PATH, False, id="unsupplied-source"),
+        ],
+    )
+    async def test_placeholder_url_does_not_supply_provenance(
+        self, mock_llm_provider, url, source, multiple_files
+    ):
+        item = {
+            "statement": self.FOREIGN_STATEMENT,
+            "url": url,
+            "location": "lines 1-5",
+        }
+        if source:
+            item["source"] = source
+        cluster_content = {self.SUPPLIED_PATH: "page code"}
+        if multiple_files:
+            cluster_content["search.py"] = "search code"
+
+        ledger = await self._extract_reply(mock_llm_provider, [item], cluster_content)
+
+        assert ledger.facts_count == 0
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("url", "supplied_keys", "expected_key"),
+        [
+            pytest.param("null", ("null",), "null", id="literal-null"),
+            pytest.param(" null ", (" null ",), " null ", id="exact-only"),
+            pytest.param(
+                " null ", (" null ", "null"), " null ", id="exact-before-trimmed"
+            ),
+            pytest.param(" null ", ("null",), "null", id="trimmed-fallback"),
+        ],
+    )
+    async def test_supplied_path_takes_precedence_over_placeholder_url(
+        self, mock_llm_provider, url, supplied_keys, expected_key
+    ):
+        cluster_content = {key: "file content" for key in supplied_keys}
+        cluster_content[self.SUPPLIED_PATH] = "page code"
+        statement = "The page renders a heading"
+        ledger = await self._extract_reply(
+            mock_llm_provider,
+            [
+                {
+                    "statement": statement,
+                    "source": self.SUPPLIED_PATH,
+                    "location": "lines 1-5",
+                    "url": url,
+                }
+            ],
+            cluster_content,
+        )
+
+        citation = f"{statement} ({expected_key})"
+        assert citation in ledger.get_facts_reduce_prompt_context()
+

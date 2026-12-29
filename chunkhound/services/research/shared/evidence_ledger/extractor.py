@@ -187,6 +187,13 @@ class FactExtractor:
         location_raw = (item.get("location") or "").strip()
         raw_url = item.get("url") or ""
         url = raw_url.strip() or None
+        if (
+            url
+            and raw_url not in cluster_content
+            and url not in cluster_content
+            and url.lower() in ("n/a", "null")
+        ):
+            url = None
         has_new_style_fields = any(key in item for key in ("source", "location", "url"))
         has_old_style_fields = any(
             key in item for key in ("file_path", "start_line", "end_line")
