@@ -35,7 +35,7 @@ The tests run on GitHub Actions in the `CI` workflow (`ci.yml`), in two sizes:
 
 | Run | When | What |
 |---|---|---|
-| Pull request | Every push to a pull request | Linux only: the tests in six shards, `test-collection`, the site build and site tests, the Rust checks, `pathspec-1x` and the Watchman runtime validation. |
+| Pull request | Every push to a pull request | Linux only: the tests in six shards, `test-collection`, `lint-baseline` (see "Lint and type baselines"), the site build and site tests, the Rust checks, `pathspec-1x` and the Watchman runtime validation. |
 | Full | Every night on `main`, by hand, and in a merge queue | The same, plus the tests on macOS and Windows in three shards each, the Rust and Watchman checks on Windows, the native build on macOS, and the wheel checks. |
 
 A push to `main` starts no `CI` run. A failure that occurs only on Windows or
@@ -177,6 +177,35 @@ Run the first command before you commit a change in `chunkhound/`, and after
 each upstream sync (see "Syncing upstream"). The check must report no files.
 Do not format code outside `chunkhound/` for this rule.
 
+## Lint and type baselines
+
+The `lint-baseline` job of `CI` fails on badly formatted code in `chunkhound/`
+and on every Ruff or mypy error that is not in one of two lists:
+`scripts/fork_baseline_ruff.txt` and `scripts/fork_baseline_mypy.txt`. They hold
+the errors that existed when the check was added, so that only new ones block a
+pull request. Run the same check locally:
+
+```bash
+uv sync --locked
+uv run --no-sync python scripts/fork_lint_baseline.py check
+```
+
+- A new error: fix it. Do not add it to a list by hand.
+- An error that is gone but still listed also fails the check. Remove it with
+  `uv run --no-sync python scripts/fork_lint_baseline.py update` and commit the
+  lists. This command only removes entries; it names new errors and exits 1.
+- A list may grow only in a pull request that brings in new upstream commits
+  (see "Syncing upstream"). CI compares the lists with those of the base branch
+  and looks at the commits, not at the branch name. An adopted upstream pull
+  request that upstream has not merged yet does not count: fix its errors.
+- An entry holds the file and the error, not the line number, so moving code
+  within a file changes nothing. For Ruff it also holds the source line: editing
+  a line with a listed error makes that error new. Renaming a file, or moving
+  code to another file, does the same for every listed error in it. Fix those
+  errors in that pull request.
+- Two pull requests that both shorten a list can conflict. Merge `main`, take
+  either side of the list and run `update` again.
+
 ## Commands the fork keeps
 
 Upstream is retiring AutoDoc in stages and removed `chunkhound autodoc` in
@@ -237,7 +266,11 @@ git merge upstream/main
    implementation, drop the fork's and remove its entry from
    `CHANGELOG.fork.md`.
 2. After the merge commit, run `uv run ruff format chunkhound` (see "Format")
-   and commit what it changes separately.
+   and commit what it changes separately. Then run `uv sync --locked` and
+   `uv run --no-sync python scripts/fork_lint_baseline.py update --upstream upstream/main`
+   and commit the lists. It adds only errors that upstream's own tree also has,
+   and prints them. An error it names as new comes from the merge or from fork
+   code: fix it.
 3. Read what came in (`git log --oneline --first-parent origin/main..upstream/main`
    before the merge). For each open fork issue and fork branch, check whether
    upstream now covers it; close the issue or drop the branch if it does.

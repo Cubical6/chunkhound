@@ -297,6 +297,7 @@ markers = [
 dev = [
     "maturin>=1.15.0",
     "mypy>=1.16.0",
+    "mypy-baseline>=0.7.4",
     "nuitka>=2.7.7",
     "pillow>=11",
     # Only the libgit2-backend ignore tests use pygit2 (via importorskip); the
