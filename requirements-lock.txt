@@ -215,7 +215,7 @@ pathspec==0.12.1
     #   chunkhound (pyproject.toml)
     #   black
     #   mypy
-pillow==11.3.0
+pillow==13.0.0
     # via voyageai
 platformdirs==4.4.0
     # via black
