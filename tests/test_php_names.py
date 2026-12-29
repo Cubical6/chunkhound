@@ -179,6 +179,53 @@ def test_declarations_stay_in_statement_scope() -> None:
     ]
 
 
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        pytest.param("try { class Task {} } finally {}", ["App\\Task"], id="try"),
+        pytest.param(
+            "try {} catch (Exception $e) { class Task {} }", ["App\\Task"], id="catch"
+        ),
+        pytest.param("try {} finally { class Task {} }", ["App\\Task"], id="finally"),
+        pytest.param("while ($x): class Task {} endwhile;", ["App\\Task"], id="while"),
+        pytest.param("do { class Task {} } while ($x);", ["App\\Task"], id="do"),
+        pytest.param("for (;;): class Task {} endfor;", ["App\\Task"], id="for"),
+        pytest.param(
+            "foreach ($xs as $x) { class Task {} }", ["App\\Task"], id="foreach"
+        ),
+        pytest.param(
+            "switch ($x): case 1: class Task {} endswitch;",
+            ["App\\Task"],
+            id="switch-case",
+        ),
+        pytest.param(
+            "switch ($x) { default: class Task {} }", ["App\\Task"], id="switch-default"
+        ),
+        pytest.param("declare(ticks=1) { class Task {} }", ["App\\Task"], id="declare"),
+        pytest.param(
+            "declare(ticks=1): class Task {} enddeclare;",
+            ["App\\Task"],
+            id="declare-colon",
+        ),
+        pytest.param(
+            "function boot() { try { class Task {} } finally {} }",
+            [],
+            id="function-body-excluded",
+        ),
+    ],
+)
+def test_only_file_scope_statement_blocks_contribute_declarations(
+    body: str, expected: list[str]
+) -> None:
+    root = parse_php("<?php\nnamespace App;\n" + body)
+
+    declarations, imports = names_from_tree(root)
+
+    assert not root.has_error
+    assert declarations == [PhpDeclaration("class", name, 3) for name in expected]
+    assert imports == []
+
+
 def test_deeply_nested_declaration_is_found_without_recursion() -> None:
     root = parse_php("<?php\n" + "if ($x) {" * 1100 + "class Nested {}" + "}" * 1100)
 

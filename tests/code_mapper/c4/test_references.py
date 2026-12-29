@@ -138,6 +138,45 @@ async def test_static_reference_rules(fixture_repo: Path) -> None:
             ["A\\f"],
             id="unchanged-single-function",
         ),
+        pytest.param(
+            "use Demo\\Task; use Lib\\{function f as Task}; Task::run();\n",
+            [
+                (2, "package:Lib\\f", "import", "unused"),
+                (2, "src/Task.php", "call", "counts"),
+                (2, "src/Task.php", "import", "counts"),
+            ],
+            ["Lib\\f"],
+            id="same-alias-different-kind",
+        ),
+        pytest.param(
+            "use Demo\\{Task, Missing}; \\Other\\Task::run();\n",
+            [
+                (2, "package:Demo\\Missing", "import", "unused"),
+                (2, "src/Task.php", "import", "unused"),
+            ],
+            ["Demo\\Missing"],
+            id="qualified-name-not-group-alias",
+        ),
+        pytest.param(
+            "/* café */ use Demo\\{\n Task as Run,\n Missing as Gone\n};Run::run();\n",
+            [
+                (2, "package:Demo\\Missing", "import", "unused"),
+                (2, "src/Task.php", "import", "counts"),
+                (5, "src/Task.php", "call", "counts"),
+            ],
+            ["Demo\\Missing"],
+            id="multiline-group-after-multibyte-comment",
+        ),
+        pytest.param(
+            "use Demo\\Task; use Other\\Foo; Foo::Task();\n",
+            [
+                (2, "package:Other\\Foo", "call", "counts"),
+                (2, "package:Other\\Foo", "import", "counts"),
+                (2, "src/Task.php", "import", "counts"),
+            ],
+            ["Other\\Foo"],
+            id="only-scoped-receiver-binds",
+        ),
     ],
 )
 async def test_php_import_bindings_keep_independent_evidence(
@@ -155,8 +194,466 @@ async def test_php_import_bindings_keep_independent_evidence(
 
     scan = await scan_references(project_root=tmp_path, files=["entry.php"])
 
+    assert all(
+        r.from_file == "entry.php" and r.relation is None for r in scan.references
+    )
     assert [(r.line, r.to, r.kind, r.status) for r in scan.references] == rows
     assert scan.external_sites == {key: [("entry.php", 2)] for key in external}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("entry", "body", "other_files", "rows", "external"),
+    [
+        pytest.param(
+            "a.php",
+            "use N\\Task; Task::run();",
+            {"z.php": "<?php namespace n; class tAsk {}"},
+            [(2, "z.php", "call", "counts"), (2, "z.php", "import", "counts")],
+            {},
+            id="importer-first-case-folded-namespace",
+        ),
+        pytest.param(
+            "z.php",
+            "use N\\Task; class Child extends Task {}",
+            {"a.php": "<?php namespace N; class Task {}"},
+            [(2, "a.php", "import", "counts"), (2, "a.php", "inherit", "counts")],
+            {},
+            id="importer-last",
+        ),
+        pytest.param(
+            "a.php",
+            "use N\\{Contract, Mixin, State};\n"
+            "class Child implements Contract { use Mixin; }\nState::Ready;",
+            {
+                "contract.php": "<?php namespace N; interface Contract {}",
+                "mixin.php": "<?php namespace N; trait Mixin {}",
+                "state.php": "<?php namespace N; enum State { case Ready; }",
+            },
+            [
+                (2, "contract.php", "import", "counts"),
+                (2, "mixin.php", "import", "counts"),
+                (2, "state.php", "import", "counts"),
+                (3, "contract.php", "inherit", "counts"),
+            ],
+            {},
+            id="interface-trait-enum",
+        ),
+        pytest.param(
+            "a.php",
+            "use N\\{Task, Local, Missing};\nTask::run();\n"
+            "class Child extends Task {}\nLocal::run();",
+            {
+                "b.php": "<?php namespace N; class Task {} class Local {}",
+                "c.php": "<?php namespace N; class Task {}",
+            },
+            [
+                (2, "b.php", "import", "counts"),
+                (2, "package:N\\Missing", "import", "unused"),
+                (5, "b.php", "call", "counts"),
+            ],
+            {"N\\Missing": [("a.php", 2)]},
+            id="ambiguous-class-has-no-evidence",
+        ),
+        pytest.param(
+            "a.php",
+            "use N\\Task; Task::run();",
+            {
+                "b.php": "<?php namespace N; class Task {}",
+                "c.php": "<?php namespace N; try { class Task {} } finally {}",
+            },
+            [],
+            {},
+            id="file-scope-try-declaration-makes-import-ambiguous",
+        ),
+        pytest.param(
+            "a.php",
+            "use N\\Task; new Task();",
+            {"z.php": "<?php echo 'Task';"},
+            [
+                (2, "package:N\\Task", "call", "counts"),
+                (2, "package:N\\Task", "import", "counts"),
+            ],
+            {"N\\Task": [("a.php", 2)]},
+            id="no-declaration-in-scan",
+        ),
+        pytest.param(
+            "a.php",
+            "use N\\Task; new Task();",
+            {
+                "b.php": "<?php namespace N; class Task {}",
+                "src/Task.php": "<?php namespace N; class Task {}",
+                "composer.json": '{"autoload": {"psr-4": {"N\\\\": "src/"}}}',
+            },
+            [
+                (2, "src/Task.php", "call", "counts"),
+                (2, "src/Task.php", "import", "counts"),
+            ],
+            {},
+            id="composer-wins-over-scanned-ambiguity",
+        ),
+        pytest.param(
+            "a.php",
+            "use function N\\Task; use const N\\VALUE; Task(); echo VALUE;",
+            {"z.php": "<?php namespace N; class Task {} class VALUE {}"},
+            [
+                (2, "package:N\\Task", "call", "counts"),
+                (2, "package:N\\Task", "import", "counts"),
+                (2, "package:N\\VALUE", "import", "counts"),
+            ],
+            {"N\\Task": [("a.php", 2)], "N\\VALUE": [("a.php", 2)]},
+            id="function-and-const-do-not-use-class-declarations",
+        ),
+        pytest.param(
+            "a.php",
+            "use Broken\\Thing as ;\nThing::run();\nuse Other\\Working;\nWorking();",
+            {},
+            [
+                (2, "package:Broken\\Thing", "import", "unused"),
+                (4, "package:Other\\Working", "import", "counts"),
+            ],
+            {"Broken\\Thing": [("a.php", 2)], "Other\\Working": [("a.php", 4)]},
+            id="malformed-use-keeps-legacy-import-evidence-only",
+        ),
+        pytest.param(
+            "a.php",
+            "use N\\Task; Task::run();",
+            {
+                "b.php": b"<?php namespace N; class Task {}\xff",
+                "z.php": "<?php namespace N; class Task {}",
+            },
+            [(2, "z.php", "call", "counts"), (2, "z.php", "import", "counts")],
+            {},
+            id="non-utf8-file-skipped-in-isolation",
+        ),
+    ],
+)
+async def test_php_class_imports_resolve_against_scanned_files(
+    tmp_path: Path,
+    entry: str,
+    body: str,
+    other_files: dict[str, str | bytes],
+    rows: list[tuple[int, str, ReferenceKind, ReferenceStatus]],
+    external: dict[str, list[tuple[str, int]]],
+) -> None:
+    for name, content in other_files.items():
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(
+            content if isinstance(content, bytes) else content.encode("utf-8")
+        )
+    (tmp_path / entry).write_text("<?php\n" + body, encoding="utf-8")
+    files = [entry, *(name for name in other_files if name.endswith(".php"))]
+
+    scan = await scan_references(project_root=tmp_path, files=files)
+
+    assert all(r.from_file == entry and r.relation is None for r in scan.references)
+    assert [(r.line, r.to, r.kind, r.status) for r in scan.references] == rows
+    assert scan.external_sites == external
+
+
+@pytest.mark.asyncio
+async def test_php_declarations_count_distinct_real_files_inside_project(
+    tmp_path: Path,
+) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    entry = project / "a.php"
+    entry.write_text("<?php use N\\{Task, Outside}; Task::run();", encoding="utf-8")
+    local = project / "local.php"
+    local.write_text("<?php namespace N; class Task {} class Task {}", encoding="utf-8")
+    outside = tmp_path / "outside.php"
+    outside.write_text("<?php namespace N; class Outside {}", encoding="utf-8")
+    (project / "local-link.php").symlink_to(local)
+    (project / "outside-link.php").symlink_to(outside)
+
+    scan = await scan_references(
+        project_root=project,
+        files=["a.php", "local.php", "local-link.php", "outside-link.php"],
+    )
+
+    assert all(r.from_file == "a.php" and r.relation is None for r in scan.references)
+    assert [(r.line, r.to, r.kind, r.status) for r in scan.references] == [
+        (1, "local.php", "call", "counts"),
+        (1, "local.php", "import", "counts"),
+        (1, "package:N\\Outside", "import", "unused"),
+    ]
+    assert scan.external_sites == {"N\\Outside": [("a.php", 1)]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("code", "statuses", "usage"),
+    [
+        pytest.param(
+            "Task::run();",
+            ("counts", "unused", "unused"),
+            [(5, "package:Demo\\Task", "call", "counts")],
+            id="static-call",
+        ),
+        pytest.param(
+            "new Task();",
+            ("counts", "unused", "unused"),
+            [(5, "package:Demo\\Task", "call", "counts")],
+            id="constructor",
+        ),
+        pytest.param(
+            "Task();",
+            ("unused", "counts", "unused"),
+            [(5, "package:Lib\\invoke", "call", "counts")],
+            id="function-call",
+        ),
+        pytest.param(
+            "class X extends Task {}",
+            ("counts", "unused", "unused"),
+            [(5, "package:Demo\\Task", "inherit", "counts")],
+            id="extends",
+        ),
+        pytest.param(
+            "class X implements Task {}",
+            ("counts", "unused", "unused"),
+            [(5, "package:Demo\\Task", "inherit", "counts")],
+            id="implements",
+        ),
+        pytest.param(
+            "class X\n    extends Task {}",
+            ("counts", "unused", "unused"),
+            [(5, "package:Demo\\Task", "inherit", "counts")],
+            id="inheritance-cites-declaration-line",
+        ),
+        pytest.param(
+            "new\n    Task();",
+            ("counts", "unused", "unused"),
+            [(6, "package:Demo\\Task", "call", "counts")],
+            id="constructor-cites-type-line",
+        ),
+        pytest.param(
+            r"\Other\Task::run();",
+            ("unused", "unused", "unused"),
+            [],
+            id="absolute-static-call",
+        ),
+        pytest.param(
+            r"new \Other\Task();",
+            ("unused", "unused", "unused"),
+            [],
+            id="absolute-constructor",
+        ),
+        pytest.param(
+            r"\Other\Task();",
+            ("unused", "unused", "unused"),
+            [],
+            id="absolute-function-call",
+        ),
+        pytest.param(
+            r"namespace\Task::run();",
+            ("unused", "unused", "unused"),
+            [],
+            id="relative-static-call",
+        ),
+        pytest.param(
+            r"Sub\Task::run();",
+            ("unused", "unused", "unused"),
+            [],
+            id="qualified-static-call",
+        ),
+        pytest.param(
+            r"class X extends \Other\Task {}",
+            ("unused", "unused", "unused"),
+            [],
+            id="absolute-base",
+        ),
+        pytest.param(
+            r"class X extends Sub\Task {}",
+            ("unused", "unused", "unused"),
+            [],
+            id="qualified-base",
+        ),
+        pytest.param(
+            r"Task\Sub::run();",
+            ("counts", "unused", "unused"),
+            [],
+            id="namespace-prefix-class-status-only",
+        ),
+        pytest.param(
+            "$o->Task();",
+            ("counts", "counts", "counts"),
+            [],
+            id="member-call-text-only",
+        ),
+        pytest.param(
+            "Foo::Task();",
+            ("counts", "counts", "counts"),
+            [],
+            id="static-member-text-only",
+        ),
+        pytest.param(
+            "echo Task;", ("unused", "unused", "counts"), [], id="bare-constant"
+        ),
+        pytest.param(
+            "const VALUE = Task;",
+            ("unused", "unused", "counts"),
+            [],
+            id="constant-in-initializer",
+        ),
+        pytest.param(
+            "function f(Task $arg) {}", ("counts", "unused", "unused"), [], id="type"
+        ),
+        pytest.param(
+            "try {} catch (Task $e) {}",
+            ("counts", "unused", "unused"),
+            [],
+            id="catch-type",
+        ),
+        pytest.param(
+            "$a instanceof Task;", ("counts", "unused", "unused"), [], id="instanceof"
+        ),
+        pytest.param(
+            "#[Task] class X {}", ("counts", "unused", "unused"), [], id="attribute"
+        ),
+        pytest.param(
+            "Task::class;", ("counts", "unused", "unused"), [], id="class-literal"
+        ),
+        pytest.param(
+            "Task::C;", ("counts", "unused", "unused"), [], id="class-constant"
+        ),
+        pytest.param("// Task", ("counts", "counts", "counts"), [], id="comment"),
+        pytest.param("echo 'Task';", ("counts", "counts", "counts"), [], id="string"),
+    ],
+)
+async def test_php_usage_matches_only_the_right_name_kind(
+    tmp_path: Path,
+    code: str,
+    statuses: tuple[ReferenceStatus, ReferenceStatus, ReferenceStatus],
+    usage: list[tuple[int, str, ReferenceKind, ReferenceStatus]],
+) -> None:
+    (tmp_path / "a.php").write_text(
+        "<?php\nuse Demo\\Task;\nuse function Lib\\invoke as Task;\n"
+        "use const Lib\\VALUE as Task;\n" + code,
+        encoding="utf-8",
+    )
+
+    scan = await scan_references(project_root=tmp_path, files=["a.php"])
+
+    assert all(r.from_file == "a.php" and r.relation is None for r in scan.references)
+    assert [(r.line, r.to, r.kind, r.status) for r in scan.references] == [
+        (2, "package:Demo\\Task", "import", statuses[0]),
+        (3, "package:Lib\\invoke", "import", statuses[1]),
+        (4, "package:Lib\\VALUE", "import", statuses[2]),
+        *usage,
+    ]
+    assert scan.external_sites == {
+        "Demo\\Task": [("a.php", 2)],
+        "Lib\\invoke": [("a.php", 3)],
+        "Lib\\VALUE": [("a.php", 4)],
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param(
+            "namespace A {\nuse P\\Q\\T;\nT::a();\nclass C extends T {}\n}\n"
+            "namespace B { use R\\S\\T; }",
+            id="braced",
+        ),
+        pytest.param(
+            "namespace A;\nuse P\\Q\\T;\nT::a();\nclass C extends T {}\n\n"
+            "namespace B; use R\\S\\T;",
+            id="unbraced",
+        ),
+    ],
+)
+async def test_php_aliases_are_local_to_each_namespace_block(
+    tmp_path: Path, body: str
+) -> None:
+    (tmp_path / "a.php").write_text("<?php\n" + body, encoding="utf-8")
+
+    scan = await scan_references(project_root=tmp_path, files=["a.php"])
+
+    assert all(r.from_file == "a.php" and r.relation is None for r in scan.references)
+    assert [(r.line, r.to, r.kind, r.status) for r in scan.references] == [
+        (3, "package:P\\Q", "import", "counts"),
+        (4, "package:P\\Q", "call", "counts"),
+        (5, "package:P\\Q", "inherit", "counts"),
+        (7, "package:R\\S", "import", "unused"),
+    ]
+    assert scan.external_sites == {"P\\Q": [("a.php", 3)], "R\\S": [("a.php", 7)]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mention",
+    [
+        pytest.param("/* namespace Task */", id="comment"),
+        pytest.param("echo 'namespace Task';", id="string"),
+    ],
+)
+async def test_php_namespace_header_does_not_mask_earlier_text(
+    tmp_path: Path, mention: str
+) -> None:
+    (tmp_path / "a.php").write_text(
+        f"<?php namespace A {{ use Vendor\\Task; {mention} }} namespace Task {{}}",
+        encoding="utf-8",
+    )
+
+    scan = await scan_references(project_root=tmp_path, files=["a.php"])
+
+    assert [(r.from_file, r.line, r.to, r.kind, r.status) for r in scan.references] == [
+        ("a.php", 1, "package:Vendor\\Task", "import", "counts"),
+    ]
+    assert scan.external_sites == {"Vendor\\Task": [("a.php", 1)]}
+
+
+@pytest.mark.asyncio
+async def test_mixed_language_external_evidence_keeps_scan_order(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "a.php").write_text(
+        "<?php use shared_dep; use first_php_dep;\nshared_dep::run();",
+        encoding="utf-8",
+    )
+    (tmp_path / "b.py").write_text(
+        "import only_python_dep\nimport shared_dep\nshared_dep.run()\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "c.php").write_text("<?php use shared_dep;", encoding="utf-8")
+
+    scan = await scan_references(
+        project_root=tmp_path, files=["c.php", "b.py", "a.php"]
+    )
+
+    assert [(r.from_file, r.line, r.to, r.kind, r.status) for r in scan.references] == [
+        ("a.php", 1, "package:first_php_dep", "import", "unused"),
+        ("a.php", 1, "package:shared_dep", "import", "counts"),
+        ("a.php", 2, "package:shared_dep", "call", "counts"),
+        ("b.py", 1, "package:only_python_dep", "import", "unused"),
+        ("b.py", 2, "package:shared_dep", "import", "counts"),
+        ("b.py", 3, "package:shared_dep", "call", "counts"),
+        ("c.php", 1, "package:shared_dep", "import", "unused"),
+    ]
+    assert list(scan.external_sites.items()) == [
+        ("shared_dep", [("a.php", 1), ("b.py", 2), ("c.php", 1)]),
+        ("first_php_dep", [("a.php", 1)]),
+        ("only_python_dep", [("b.py", 1)]),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_php_single_namespace_counts_preamble_text(tmp_path: Path) -> None:
+    (tmp_path / "a.php").write_text(
+        "<?php\n/** café mentions Task. */\nnamespace A;\nuse Demo\\Task;",
+        encoding="utf-8",
+    )
+
+    scan = await scan_references(project_root=tmp_path, files=["a.php"])
+
+    assert all(r.from_file == "a.php" and r.relation is None for r in scan.references)
+    assert [(r.line, r.to, r.kind, r.status) for r in scan.references] == [
+        (4, "package:Demo\\Task", "import", "counts"),
+    ]
+    assert scan.external_sites == {"Demo\\Task": [("a.php", 4)]}
 
 
 @pytest.mark.asyncio

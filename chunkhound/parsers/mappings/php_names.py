@@ -24,6 +24,18 @@ _STATEMENT_BLOCKS = frozenset(
         "else_clause",
         "else_if_clause",
         "colon_block",
+        "try_statement",
+        "catch_clause",
+        "finally_clause",
+        "while_statement",
+        "do_statement",
+        "for_statement",
+        "foreach_statement",
+        "switch_statement",
+        "switch_block",
+        "case_statement",
+        "default_statement",
+        "declare_statement",
     }
 )
 _ASCII_FOLD = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
