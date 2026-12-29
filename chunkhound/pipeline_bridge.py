@@ -1064,6 +1064,11 @@ async def _run_native_until_stopped[T](
     raise cancelled
 
 
+def _path_for_report(path: Path) -> str:
+    """Preserve readable path text while escaping undecodable filename bytes."""
+    return str(path).encode("utf-8", errors="backslashreplace").decode("utf-8")
+
+
 async def run_rust_pipeline(
     files_to_process: list[tuple[Path, str | None]],
     *,
@@ -1227,15 +1232,31 @@ async def run_rust_pipeline(
             # Genuinely outside project_root even by its own logical path —
             # should be rare (files reach here via a walk rooted at
             # project_root). Skip rather than crash the whole batch.
-            skipped_entries.append({"file": str(p), "error": "not under project root"})
+            skipped_entries.append(
+                {"file": _path_for_report(p), "error": "not under project root"}
+            )
             continue
         # Symlinks: read through the logical path — opening it already
         # follows the link transparently, and resolving here would defeat
         # get_relative_path_safe's whole purpose. Regular files: resolve for
         # I/O, matching prior behavior (Windows 8.3 short names, macOS
         # /var -> /private/var).
-        io_path = p if p.is_symlink() else p.resolve()
-        file_entries.append((str(io_path), rel_key))
+        io_path = str(p if p.is_symlink() else p.resolve())
+        relative_key_is_utf8 = False
+        try:
+            rel_key.encode("utf-8")
+            relative_key_is_utf8 = True
+            io_path.encode("utf-8")
+        except UnicodeEncodeError:
+            # A skipped I/O path can still have a valid key in the DB. Rust
+            # would treat that unseen key as an orphan, so defer cleanup.
+            if relative_key_is_utf8:
+                config_dict["do_cleanup"] = False
+            skipped_entries.append(
+                {"file": _path_for_report(p), "error": "path is not valid UTF-8"}
+            )
+            continue
+        file_entries.append((io_path, rel_key))
 
     # Own cache for this run's embed provider/loop-per-thread state — never
     # shared with any other concurrent or past run_rust_pipeline() call. See

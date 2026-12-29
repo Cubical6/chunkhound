@@ -351,6 +351,13 @@ EXTENSION_TO_LANGUAGE: dict[str, Language] = {
     ".mm": Language.OBJC,
     # PHP
     ".php": Language.PHP,
+    # Content decides whether these are PHP; Language.from_file_extension omits them.
+    ".module": Language.PHP,
+    ".install": Language.PHP,
+    ".inc": Language.PHP,
+    ".theme": Language.PHP,
+    ".profile": Language.PHP,
+    ".engine": Language.PHP,
     ".phtml": Language.PHP,
     ".php3": Language.PHP,
     ".php4": Language.PHP,
