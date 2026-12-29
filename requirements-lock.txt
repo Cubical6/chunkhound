@@ -2,7 +2,7 @@
 #    uv pip compile pyproject.toml --all-extras -o requirements-lock.txt
 aiohappyeyeballs==2.6.1
     # via aiohttp
-aiohttp==3.13.0
+aiohttp==3.14.4
     # via
     #   chunkhound (pyproject.toml)
     #   voyageai

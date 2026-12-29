@@ -20,7 +20,7 @@ mcp>=2.3.0,<3
 mcp-types>=2.3.0,<3
 
 # HTTP and async support
-aiohttp>=3.12.0
+aiohttp>=3.14.4
 curl-cffi>=0.9.0
 httpx>=0.28.0
 
