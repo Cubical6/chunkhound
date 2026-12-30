@@ -49,6 +49,8 @@ def test_drupal_mixed_file_has_the_same_chunks_via_each_route(
     assert {chunk["language"] for chunk in php_chunks} == {"php"}
     expected_chunks = php_chunks
     if index_unknown_files:
+        start_byte = _MIXED_FILE.encode().index(_FOOTER.encode())
+        end_byte = start_byte + len(_FOOTER.encode())
         expected_chunks = [
             *php_chunks,
             {
@@ -60,6 +62,8 @@ def test_drupal_mixed_file_has_the_same_chunks_via_each_route(
                 "file_id": 0,
                 "file_path": str(path),
                 "language": "text",
+                "start_byte": start_byte,
+                "end_byte": end_byte,
             },
         ]
 

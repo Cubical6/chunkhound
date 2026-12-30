@@ -4,11 +4,11 @@ import asyncio
 import copy
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Protocol, cast
+from typing import TYPE_CHECKING, Any, Protocol, cast
 
 from loguru import logger
 
@@ -29,6 +29,9 @@ from .events import (
     watchdog_event_filter,
     windows_notify_filter,
 )
+
+if TYPE_CHECKING:
+    from .rust_consumer import RustRealtimeConsumer
 
 
 class RealtimeObserver(Protocol):
@@ -298,6 +301,12 @@ class RealtimeStartupStatusTracker:
 
 
 class RealtimeStartupMixin:
+    _rust_consumer_lock: threading.Lock
+    _retiring_rust_consumer: RustRealtimeConsumer | None
+    rust_consumer: RustRealtimeConsumer | None
+    _RUST_CONSUMER_STOP_TIMEOUT_SECONDS: float
+    wait_for_monitoring_ready: Callable[..., Awaitable[bool]]
+
     def _start_startup_phase(self, phase_name: str) -> None:
         self._startup_tracker.start_phase(phase_name)
         self._emit_status_update()
@@ -448,6 +457,37 @@ class RealtimeStartupMixin:
         """Return an absolute watch path without resolving junctions/symlinks."""
         return path.expanduser().absolute()
 
+    async def _stop_rust_consumer(self) -> None:
+        """Stop the opt-in Rust consumer off the event loop, bounded in time."""
+        with self._rust_consumer_lock:
+            if self.rust_consumer is not None:
+                self._retiring_rust_consumer = self.rust_consumer
+                self.rust_consumer = None
+            consumer = self._retiring_rust_consumer
+            if consumer is None:
+                return
+            consumer.request_stop()
+
+        timeout = self._RUST_CONSUMER_STOP_TIMEOUT_SECONDS
+        try:
+            # Keep any database ownership visible after this bounded join.
+            stopped = await asyncio.wait_for(
+                asyncio.to_thread(consumer.stop, timeout),
+                timeout=timeout,
+            )
+        except TimeoutError:
+            logger.warning(
+                f"Realtime Rust consumer stop did not finish within {timeout:.1f}s"
+            )
+            return
+        except Exception as error:  # pragma: no cover - defensive
+            logger.warning(f"Realtime Rust consumer stop failed: {error}")
+            return
+        if stopped:
+            with self._rust_consumer_lock:
+                if self._retiring_rust_consumer is consumer:
+                    self._retiring_rust_consumer = None
+
     async def _cancel_processing_tasks(self) -> None:
         if self.event_consumer_task:
             self.event_consumer_task.cancel()
@@ -566,6 +606,9 @@ class RealtimeStartupMixin:
             self._monitor_adapter = self._build_monitor_adapter()
             self.monitoring_ready.clear()
             self._monitoring_ready_at = None
+            # Build the opt-in Rust consumer here, before any producer or
+            # monitor exists, so a late event after stop() never constructs one.
+            self.start_rust_consumer()
 
             effective_watch_path = requested_watch_path
             if self._monitor_adapter.backend_name != "watchman":
@@ -578,6 +621,7 @@ class RealtimeStartupMixin:
             self._emit_status_update()
 
             loop = asyncio.get_event_loop()
+            self._realtime_loop = loop
 
             # Start all necessary tasks
             self.event_consumer_task = asyncio.create_task(self._consume_events())
@@ -617,6 +661,7 @@ class RealtimeStartupMixin:
         except Exception as error:
             self._fail_startup_phase("realtime_start", str(error))
             await self._cancel_processing_tasks()
+            await self._stop_rust_consumer()
             raise
         finally:
             if self._active_start_task is start_task:
@@ -628,6 +673,9 @@ class RealtimeStartupMixin:
         self._debug("stopping service")
         self._start_generation += 1
         self._stopping = True
+        with self._rust_consumer_lock:
+            if self.rust_consumer is not None:
+                self.rust_consumer.request_stop()
         self._service_state = "stopping"
         self.monitoring_ready.clear()
         self._monitoring_ready_at = None
@@ -687,6 +735,7 @@ class RealtimeStartupMixin:
 
         self._service_state = "stopped"
         self._monitor_adapter = None
+        await self._stop_rust_consumer()
         self._emit_status_update()
 
     async def _setup_watchdog_with_timeout(
@@ -850,6 +899,18 @@ class RealtimeStartupMixin:
             # Called on the watchdog thread; the service state lives on the loop.
             loop.call_soon_threadsafe(self._record_inotify_overflow)
 
+        # With the Rust consumer opted in, events are handed to `submit_event`
+        # directly (thread-safe, no loop hop); otherwise the asyncio queue path
+        # is unchanged. `submit_event` records the queue result itself, so the
+        # producer-side status counters keep working either way. The consumer
+        # was built in start(); ensure_rust_consumer() returns None while the
+        # service is stopping, keeping the queue path in that case.
+        submit_callback = None
+        if self._rust_realtime_consumer_enabled():
+            consumer = self.ensure_rust_consumer()
+            if consumer is not None:
+                submit_callback = consumer.submit_event
+
         event_handler = SimpleEventHandler(
             self.event_queue,
             self.config,
@@ -860,6 +921,7 @@ class RealtimeStartupMixin:
             filtered_event_callback=forward_to_loop(loop, self._record_filtered_event),
             admission_callback=self._should_admit_realtime_event,
             events_lost_callback=on_overflow,
+            submit_callback=submit_callback,
         )
 
         observer = _create_watchdog_observer()

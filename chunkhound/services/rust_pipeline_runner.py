@@ -26,11 +26,8 @@ from rich.progress import Progress, TaskID
 from chunkhound.interfaces.database_provider import DatabaseProvider
 from chunkhound.interfaces.embedding_provider import APIEmbeddingProvider
 from chunkhound.pipeline_bridge import run_rust_pipeline
-from chunkhound.providers.database.serial_executor import (
-    DatabaseCompactionInProgressError,
-)
 from chunkhound.services.progress_utils import _update_speed_field, format_bytes
-from chunkhound.utils import work_lock
+from chunkhound.services.rust_handover import rust_bulk_database_handover
 from chunkhound.utils.compaction_outcomes import compaction_file_size
 
 
@@ -446,119 +443,27 @@ async def run_rust_indexing_phase(
             ),
         )
 
-    # Close Python-side DuckDB BEFORE the Rust pipeline starts.
-    #
-    # pipeline.run() opens its own independent DuckDB connection
-    # as its very first step — compute_diff_blocking() (the
-    # incremental-diff query) runs before parsing even begins.
-    # A live Python connection at that point conflicts with
-    # Rust's connection (DuckDB enforces a single writer),
-    # producing lock errors or, worse, silent on-disk corruption
-    # that only surfaces later as a deserialization error when
-    # some other process reopens the DB.
-    #
-    # Safe to close here: the parse_batch_callback's
-    # ProcessPoolExecutor (whose fork'd children inherit
-    # whatever DuckDB state is live at fork time) is a lazy,
-    # process-wide singleton (see pipeline_bridge._leased_parse_pool)
-    # — it's created only from a call in Rust's parse phase, which
-    # starts only after this call returns. A run that starts within
-    # the pool's idle window reuses the existing workers; after an
-    # idle shutdown (pipeline_bridge._leased_parse_pool) the next
-    # run's parse phase creates a new pool, again only after this
-    # release, so a new worker never inherits a live connection.
-    # Must use the provider's full disconnect(),
-    # not just closing _connection_manager.connection: the
-    # SerialExecutor holds its own separate thread-local DuckDB
-    # connection (created lazily on its worker thread), which a
-    # bare connection_manager close would leave dangling.
-    # `released_for_rust` tracks whether we *attempted* release, not
-    # whether it succeeded — release_for_rust_pipeline() can raise after
-    # only partially closing its two connections (see its docstring), and
-    # the reconnect in `finally` below must still run in that case, or a
-    # long-lived server process is left permanently disconnected.
-    #
-    # Deliberately NOT gated on `db.is_connected`: that property only
-    # reflects the connection manager's connection, not the executor's
-    # separate thread-local one, and a prior run that failed mid-release
-    # can leave the two out of sync. Gating on it meant a `db` left
-    # disconnected by an earlier failure skipped this whole block —
-    # publishing no ownership flag and never calling release — while Rust
-    # still ran below, producing a second native writer on the same file
-    # with no guard at all. release_for_rust_pipeline() is idempotent (it
-    # tolerates already-closed connections), so it's always safe to call.
-    released_for_rust = False
-    release_error: Exception | None = None
-    try:
-        with work_lock.hold():
-            try:
-                if db is not None:
-                    # Publish "Rust owns the file" *before* release starts, not
-                    # after it returns: release_for_rust_pipeline() runs a
-                    # CHECKPOINT that can take seconds, and the fast-fail guard
-                    # on new submissions only helps if it's live for that whole
-                    # window. Setting the flag only after release completes left
-                    # a gap where a concurrent op could pass the stale guard,
-                    # queue behind the disconnect, and open a fresh connection
-                    # just as Rust starts — a single-writer lock error.
-                    db.set_rust_pipeline_in_progress(True)
-                    # A compaction may have started since the precheck;
-                    # releasing now would close connections under it.
-                    if db.is_compaction_in_progress():
-                        db.set_rust_pipeline_in_progress(False)
-                        raise DatabaseCompactionInProgressError(
-                            "Database compaction in progress"
-                        )
-                    released_for_rust = True
-                    try:
-                        db.release_for_rust_pipeline()
-                    except Exception as e:
-                        release_error = e
-                        # Release failed, so Rust never takes ownership (see the
-                        # `raise release_error` below) — don't leave other callers
-                        # fast-failing against a database Python still owns.
-                        db.set_rust_pipeline_in_progress(False)
-
-                if release_error is not None:
-                    # Don't hand write ownership to Rust on an ambiguously-closed
-                    # connection — release_for_rust_pipeline()'s docstring requires
-                    # this. Still falls through to the reconnect attempt below.
-                    raise release_error
-                rust_stats = await run_rust_pipeline(
-                    files_to_process,
-                    db_path=db_path,
-                    project_root=project_root,
-                    cleanup_scope=cleanup_scope,
-                    force_reindex=force_reindex,
-                    skip_embeddings=skip_embeddings,
-                    do_cleanup=do_cleanup,
-                    config=config,
-                    progress_callback=progress_cb,
-                )
-            except Exception as error:
-                if compaction_started:
-                    with suppress(Exception):
-                        record_finished_compaction(error)
-                raise
-            else:
+    async with rust_bulk_database_handover(db):
+        try:
+            rust_stats = await run_rust_pipeline(
+                files_to_process,
+                db_path=db_path,
+                project_root=project_root,
+                cleanup_scope=cleanup_scope,
+                force_reindex=force_reindex,
+                skip_embeddings=skip_embeddings,
+                do_cleanup=do_cleanup,
+                config=config,
+                progress_callback=progress_cb,
+            )
+        except Exception as error:
+            if compaction_started:
                 with suppress(Exception):
-                    record_success(rust_stats)
-            finally:
-                if released_for_rust and db is not None:
-                    # Clear before connect(): connect()'s own defense-in-depth
-                    # check would otherwise reject this trusted reconnect.
-                    db.set_rust_pipeline_in_progress(False)
-    finally:
-        # Reopen the Python-side DuckDB connection whether or not
-        # the Rust pipeline succeeded — release_for_rust_pipeline()
-        # kept the executor alive; connect() creates a fresh
-        # thread-local connection inside that executor. Without
-        # this in a finally, a raised exception (embed/DB-write
-        # failure, Rust panic surfaced as PyErr, release_for_rust_pipeline()
-        # itself failing, etc.) leaves db permanently disconnected for the
-        # rest of the process's life.
-        if released_for_rust and db is not None:
-            db.connect()
+                    record_finished_compaction(error)
+            raise
+        else:
+            with suppress(Exception):
+                record_success(rust_stats)
 
     diff_elapsed = 0.0
     compact_ran = False
