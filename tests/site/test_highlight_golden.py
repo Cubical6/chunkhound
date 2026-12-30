@@ -181,6 +181,7 @@ def test_highlight_corpus_covers_every_embedding_llm_pair() -> None:
         "sidehop",
         "xindu",
         "voight",
+        "nodecode",
     }
     assert llms == llm_catalog, (
         "golden corpus LLM set diverged from the catalog: "
