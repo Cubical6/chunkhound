@@ -286,7 +286,7 @@ pytest-timeout==2.4.0
     # via chunkhound (pyproject.toml)
 python-dateutil==4.0.0
     # via pandas
-python-dotenv==1.1.1
+python-dotenv==1.2.2
     # via pydantic-settings
 python-multipart==0.0.20
     # via mcp
