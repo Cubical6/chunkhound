@@ -51,6 +51,7 @@ def _fetch_import_chunks(
                 file_record["id"], as_model=False
             )
             for chunk_result in file_chunks:
+                # Provider rows contain file_id but may omit the source path.
                 chunk = dict(chunk_result)
                 chunk["file_path"] = relative_path
                 chunk["content_hash"] = file_record.get("content_hash")

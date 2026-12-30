@@ -60,7 +60,7 @@ class ImportResolverService:
         """
         self._parser_factory = parser_factory
         self._import_context_service = ImportContextService(parser_factory)
-        self._resolution_cache: dict[tuple[str, str], ImportResolution] = {}
+        self._resolution_cache: dict[tuple[Path, str, str], ImportResolution] = {}
 
     async def resolve_imports(
         self,
@@ -103,9 +103,16 @@ class ImportResolverService:
         self, file_path: str, content: str, base_dir: Path
     ) -> list[ImportResolution]:
         """Keep priority and unresolved names in statement order."""
-        # Extract imports using ImportContextService
+        project_root = base_dir.absolute()
+        # Language detection reads some files, and mappings anchor dotted imports
+        # to source_file.parent. A relative database path would make both use the
+        # process working directory instead of the project root.
+        source_file = Path(file_path)
+        if not source_file.is_absolute():
+            source_file = project_root / source_file
+        source_path = str(source_file)
         import_statements = self._import_context_service.get_file_imports(
-            file_path, content
+            source_path, content
         )
 
         if not import_statements:
@@ -113,7 +120,7 @@ class ImportResolverService:
             return []
 
         # Create parser for this file to get language mapping
-        parser: Any = self._parser_factory.create_parser_for_file(Path(file_path))
+        parser: Any = self._parser_factory.create_parser_for_file(source_file)
 
         # Check if parser has extractor with mapping
         if not hasattr(parser, "extractor") or not hasattr(parser.extractor, "mapping"):
@@ -121,21 +128,16 @@ class ImportResolverService:
             return []
 
         mapping = parser.extractor.mapping
-        # Mappings anchor dotted imports to source_file.parent, so a relative
-        # database path would resolve imports against the process working directory.
-        source_file = Path(file_path)
-        if not source_file.is_absolute():
-            source_file = base_dir / source_file
 
         # Resolve each import
         results: list[ImportResolution] = []
         for import_text in import_statements:
-            cache_key = (file_path, import_text)
+            cache_key = (project_root, source_path, import_text)
             cached = self._resolution_cache.get(cache_key)
             if cached is None:
                 try:
                     cached = self._resolve_statement(
-                        mapping, import_text, base_dir, source_file
+                        mapping, import_text, project_root, source_file
                     )
                 except Exception as e:
                     logger.warning(

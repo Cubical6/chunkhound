@@ -238,6 +238,34 @@ async def _index_php(index: ObservedIndex, target: Path) -> None:
     assert indexed["status"] == "success"
 
 
+@pytest.mark.parametrize("source", ["main.php", "main.module"])
+@pytest.mark.parametrize("at_root", [True, False], ids=["project-cwd", "other-cwd"])
+async def test_indexed_php_import_is_independent_of_cwd(
+    index, resolver, tmp_path, monkeypatch, source, at_root
+):
+    _write(index, source, "<?php use Lib\\Task;")
+    target = _write(index, "odd/x.inc", "<?php namespace Lib; class Task {}")
+    await _index_php(index, target)
+    monkeypatch.chdir(index.get_base_directory() if at_root else tmp_path)
+
+    today, new = await _imports(index, resolver, source)
+
+    assert today == []
+    assert set(new) == {"odd/x.inc"}
+
+
+async def test_missing_project_source_does_not_read_from_cwd(
+    index, resolver, tmp_path, monkeypatch
+):
+    (tmp_path / "main.module").write_text("<?php use Lib\\Task;", encoding="utf-8")
+    _seed(index, "Task.php", "<?php namespace Lib; class Task {}")
+    monkeypatch.chdir(tmp_path)
+
+    result = await _imports(index, resolver, "main.module")
+
+    assert result == ([], [])
+
+
 @pytest.mark.parametrize("duplicate", [False, True], ids=["unique", "ambiguous"])
 @pytest.mark.parametrize(
     ("name", "declaration"),
@@ -363,6 +391,98 @@ async def test_today_wins_across_files_in_cold_and_warm_cache(index, resolver, r
 
     assert cold == warm == (["legacy.php"], [])
     assert index.candidate_queries == []
+
+
+@pytest.mark.parametrize(
+    ("sources", "expected"),
+    [
+        (("a.module", "b.php"), "psr/A.php"),
+        (("b.php", "a.module"), "psr/B.php"),
+    ],
+)
+async def test_first_composer_source_wins_at_limit_outside_project(
+    index, resolver, tmp_path, monkeypatch, sources, expected
+):
+    _composer(index)
+    _write(index, "a.module", "<?php use Psr\\A;")
+    _write(index, "b.php", "<?php use Psr\\B;")
+    _seed(index, "psr/A.php", "<?php namespace Psr; class A {}")
+    _seed(index, "psr/B.php", "<?php namespace Psr; class B {}")
+    monkeypatch.chdir(tmp_path)
+
+    result = await _imports(index, resolver, *sources, limit=1)
+
+    assert result == ([expected], [])
+
+
+@pytest.mark.parametrize("second_class", ["Other", "Task"], ids=["different", "same"])
+async def test_resolver_keeps_imports_separate_across_project_roots(
+    resolver, tmp_path, second_class
+):
+    first_root = tmp_path / "first"
+    second_root = tmp_path / "second"
+    first_target = first_root / "src/Task.php"
+    second_target = second_root / "lib" / f"{second_class}.php"
+    first_code = "<?php use Psr\\Task;"
+    second_code = f"<?php use Psr\\{second_class};"
+    for root, target, code in (
+        (first_root, first_target, first_code),
+        (second_root, second_target, second_code),
+    ):
+        target.parent.mkdir(parents=True)
+        target.write_text(
+            f"<?php namespace Psr; class {target.stem} {{}}", encoding="utf-8"
+        )
+        (root / "main.php").write_text(code, encoding="utf-8")
+        (root / "composer.json").write_text(
+            json.dumps({"autoload": {"psr-4": {"Psr\\": target.parent.name}}}),
+            encoding="utf-8",
+        )
+
+    first = await resolver.resolve_imports("main.php", first_code, first_root)
+    second = await resolver.resolve_imports("main.php", second_code, second_root)
+
+    assert first == [first_target.resolve()]
+    assert second == [second_target.resolve()]
+
+
+async def test_resolver_keeps_same_source_separate_across_nested_roots(
+    resolver, tmp_path
+):
+    root = tmp_path / "repo"
+    nested = root / "pkg"
+    source = nested / "src/main.php"
+    source.parent.mkdir(parents=True)
+    code = "<?php require 'dep.php';"
+    source.write_text(code, encoding="utf-8")
+    outer_target = root / "dep.php"
+    inner_target = nested / "dep.php"
+    outer_target.write_text("<?php", encoding="utf-8")
+    inner_target.write_text("<?php", encoding="utf-8")
+
+    outer = await resolver.resolve_imports("pkg/src/main.php", code, root)
+    inner = await resolver.resolve_imports("src/main.php", code, nested)
+
+    assert outer == [outer_target.resolve()]
+    assert inner == [inner_target.resolve()]
+
+
+async def test_resolver_finds_elixir_sibling_app_with_relative_root(
+    resolver, tmp_path, monkeypatch
+):
+    root = tmp_path / "repo"
+    target = root / "apps/core/lib/core/helper.ex"
+    target.parent.mkdir(parents=True)
+    target.write_text("defmodule Core.Helper do end", encoding="utf-8")
+    source = "apps/web/lib/web/controller.ex"
+    code = "import Core.Helper"
+    (root / source).parent.mkdir(parents=True)
+    (root / source).write_text(code, encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+
+    result = await resolver.resolve_imports(source, code, Path("repo"))
+
+    assert result == [target.resolve()]
 
 
 async def test_composer_new_precedes_index_miss_with_or_without_warm_cache(
