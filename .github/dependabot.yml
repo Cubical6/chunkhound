@@ -3,10 +3,10 @@
 # security updates skip it and have their own fixed limit of 10 open pull requests.
 # For uv and Cargo it covers only the package Dependabot proposes, not other packages
 # that change along with it in the lock file.
-# Cargo and npm use lockfile-only to keep manifests as upstream wrote them, so a fix outside
-# a manifest's version range, not just past an exact pin such as duckdb, is done by hand.
-# uv uses increase-if-necessary, which edits a requirement only when it excludes the new version:
-# with lockfile-only, the exact pins in requirements-lock.txt would block security fixes.
+# Do not use lockfile-only: it blocks security fixes outside a manifest's version range.
+# increase-if-necessary edits a requirement only when it excludes the new version.
+# Dependabot unlocks Cargo packages one at a time, so packages that hold each other back
+# are raised together by hand: duckdb with libduckdb-sys, and pyo3 with pyo3-log.
 # exclude-paths does not apply to security updates. Their pull requests can change
 # requirements*.txt without updating uv.lock, so check each one.
 # Dependabot does not read the hatch section of pyproject.toml, so version updates do not propose
@@ -40,7 +40,7 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 2
-    versioning-strategy: lockfile-only
+    versioning-strategy: increase-if-necessary
     cooldown:
       default-days: 7
       semver-minor-days: 14
@@ -58,7 +58,7 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 2
-    versioning-strategy: lockfile-only
+    versioning-strategy: increase-if-necessary
     cooldown:
       default-days: 7
       semver-minor-days: 14
