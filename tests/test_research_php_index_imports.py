@@ -6,7 +6,7 @@ import json
 import os
 import subprocess
 import sys
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
@@ -53,6 +53,7 @@ from chunkhound.services.research.shared.file_reader import (
     FileReader,
 )
 from chunkhound.services.research.shared.import_resolution_helper import (
+    ImportResolutionState,
     resolve_and_fetch_imports,
 )
 from chunkhound.services.research.shared.import_resolver import ImportResolverService
@@ -187,16 +188,16 @@ async def _imports(
     path_filter: str | None = None,
 ) -> tuple[list[str], list[str]]:
     """Resolve existing and additional hits through the research entry point."""
-    extra: list[dict] = []
+    state = ImportResolutionState()
     today = await resolve_and_fetch_imports(
         [{"file_path": source} for source in sources],
         resolver,
         _services(index),
         ResearchConfig(import_resolution_max_files=limit),
         path_filter=path_filter,
-        new_import_chunks=extra,
+        import_state=state,
     )
-    return _paths(today), _paths(extra)
+    return _paths(today), _paths(state.extra_chunks())
 
 
 @pytest.mark.parametrize("kind", ["class", "interface", "trait", "enum"])
@@ -594,15 +595,25 @@ async def test_incomplete_use_statement_cannot_supply_a_missed_name(index, resol
     assert index.candidate_queries == []
 
 
-async def test_no_carrier_means_no_index_lookup(index, resolver):
-    _write(index, "main.php", "<?php use Lib\\Task;")
+@pytest.mark.parametrize("fill_limit", [False, True], ids=["spare-slot", "full"])
+async def test_no_carrier_means_no_index_lookup(index, resolver, fill_limit):
+    code = "<?php use Lib\\Task;"
+    expected = []
+    if fill_limit:
+        code += "\nrequire './Today.php';"
+        _seed(index, "Today.php", "<?php class Today {}")
+        expected = ["Today.php"]
+    _write(index, "main.php", code)
     _seed(index, "new.php", "<?php namespace Lib; class Task {}")
 
     result = await resolve_and_fetch_imports(
-        [{"file_path": "main.php"}], resolver, _services(index), ResearchConfig()
+        [{"file_path": "main.php"}],
+        resolver,
+        _services(index),
+        ResearchConfig(import_resolution_max_files=1),
     )
 
-    assert result == []
+    assert _paths(result) == expected
     assert index.candidate_queries == []
 
 
@@ -611,17 +622,106 @@ async def test_provider_without_query_support_leaves_misses_unresolved(
 ):
     _write(index, "main.php", "<?php use Lib\\Task;")
     monkeypatch.chdir(index.get_base_directory())
-    extra = []
+    state = ImportResolutionState()
 
     result = await resolve_and_fetch_imports(
         [{"file_path": "main.php"}],
         resolver,
         _services(_TransientProvider()),
         ResearchConfig(),
-        new_import_chunks=extra,
+        import_state=state,
     )
 
-    assert result == extra == []
+    assert result == state.extra_chunks() == []
+
+
+async def test_today_imports_can_exceed_the_shared_limit(index, resolver):
+    depth_source = _seed(index, "Main.php", "<?php require './Depth.php';")
+    gap_source = _seed(index, "Gap.php", "<?php require './GapToday.php';")
+    _seed(index, "Depth.php", "<?php class Depth {}")
+    _seed(index, "GapToday.php", "<?php class GapToday {}")
+    services = _services(index)
+    config = ResearchConfig(import_resolution_max_files=1)
+    state = ImportResolutionState()
+
+    depth = await resolve_and_fetch_imports(
+        [depth_source], resolver, services, config, import_state=state
+    )
+    gap = await resolve_and_fetch_imports(
+        [gap_source], resolver, services, config, import_state=state
+    )
+
+    assert _paths(depth) == ["Depth.php"]
+    assert _paths(gap) == ["GapToday.php"]
+    assert state.extra_chunks() == []
+
+
+async def test_unindexed_composer_hit_retries_in_first_success_order(index, resolver):
+    _composer(index)
+    source = _seed(
+        index, "Main.php", "<?php use Psr\\{First, Second};\nuse Lib\\Unrelated;"
+    )
+    first_code = "<?php namespace Psr; class First {}"
+    _write(index, "psr/First.php", first_code)
+    _seed(index, "psr/Second.php", "<?php namespace Psr; class Second {}")
+    services = _services(index)
+    config = ResearchConfig(import_resolution_max_files=2)
+    state = ImportResolutionState()
+
+    depth = await resolve_and_fetch_imports(
+        [source], resolver, services, config, import_state=state
+    )
+    assert depth == []
+    assert _paths(state.extra_chunks()) == ["psr/Second.php"]
+    _seed(index, "psr/First.php", first_code)
+
+    gap = await resolve_and_fetch_imports(
+        [source], resolver, services, config, import_state=state
+    )
+
+    assert gap == []
+    assert _paths(state.extra_chunks()) == ["psr/Second.php", "psr/First.php"]
+    assert index.candidate_queries == []
+
+
+@pytest.mark.parametrize(
+    ("revision", "expected"),
+    [
+        pytest.param("class Other {} // class Task {}", [], id="different-declaration"),
+        pytest.param("class Task {}", ["A.php"], id="same-declaration"),
+    ],
+)
+async def test_index_hit_without_chunks_is_revalidated_in_gap(
+    index, resolver, monkeypatch, revision, expected
+):
+    source = _seed(index, "Main.php", "<?php use Lib\\Task;")
+    _seed(index, "A.php", "<?php namespace Lib; class Task {}")
+    services = _services(index)
+    config = ResearchConfig(import_resolution_max_files=1)
+    state = ImportResolutionState()
+    get_file = index.get_file_by_path
+
+    def remove_before_fetch(path: str, as_model: bool = False) -> dict | File | None:
+        """Simulate a watcher removing the verified candidate before it is fetched."""
+        if path == "A.php":
+            index.delete_file_completely(path)
+        return get_file(path, as_model)
+
+    with monkeypatch.context() as during_depth:
+        during_depth.setattr(index, "get_file_by_path", remove_before_fetch)
+        await resolve_and_fetch_imports(
+            [source], resolver, services, config, import_state=state
+        )
+    assert get_file("A.php") is None
+    assert state.extra_chunks() == []
+    _seed(index, "A.php", f"<?php namespace Lib; {revision}")
+
+    await resolve_and_fetch_imports(
+        [source], resolver, services, config, import_state=state
+    )
+
+    assert _paths(state.extra_chunks()) == expected
+    assert index.candidate_paths == ["A.php", "A.php"]
 
 
 async def test_invalid_filter_raises_without_any_sources(index, resolver):
@@ -651,6 +751,7 @@ from chunkhound.parsers.parser_factory import ParserFactory
 from chunkhound.providers.database.duckdb_provider import DuckDBProvider
 from chunkhound.services.research.shared.import_resolver import ImportResolverService
 from chunkhound.services.research.shared.import_resolution_helper import (
+    ImportResolutionState,
     resolve_and_fetch_imports,
 )
 
@@ -660,7 +761,8 @@ try:
     result = asyncio.run(resolve_and_fetch_imports(
         [{"file_path": "first.php"}, {"file_path": "second.php"}],
         ImportResolverService(ParserFactory()), SimpleNamespace(provider=db),
-        ResearchConfig(import_resolution_max_files=3), new_import_chunks=[],
+        ResearchConfig(import_resolution_max_files=3),
+        import_state=ImportResolutionState(),
     ))
     print(json.dumps([row["file_path"] for row in result]))
 finally:
@@ -699,6 +801,7 @@ class ResearchModels:
         self.fail_gap = False
         self.cancel_bfs_model = False
         self.gap_barrier: asyncio.Barrier | None = None
+        self.before_gap: Callable[[], None] | None = None
         self.concurrency_calls = 0
         self.gap_prompts: list[str] = []
         self.prompts: list[str] = []
@@ -752,6 +855,9 @@ class ResearchModels:
             return {"queries": ["depth query with no matching embeddings"]}
         if "gaps" in fields:
             self.gap_prompts.append(prompt)
+            if before_gap := self.before_gap:
+                self.before_gap = None
+                before_gap()
             if self.gap_barrier is not None:
                 await self.gap_barrier.wait()
             return {
@@ -779,10 +885,13 @@ def _strategy(
     mode: str,
     *,
     depth: bool = True,
+    import_limit: int = 10,
 ) -> WideCoverageStrategy | ParallelExplorationStrategy:
     """Build the real exploration strategy with a deterministic model boundary."""
     config = ResearchConfig(
-        depth_exploration_enabled=depth, window_expansion_enabled=False
+        depth_exploration_enabled=depth,
+        import_resolution_max_files=import_limit,
+        window_expansion_enabled=False,
     )
     wide = WideCoverageStrategy(models, models, services, config, resolver)
     if mode == "wide":
@@ -791,11 +900,19 @@ def _strategy(
     return ParallelExplorationStrategy(bfs, wide, FileReader(services), models)
 
 
-def _seed_gap_search(index: ObservedIndex, models: ResearchModels) -> None:
+def _seed_gap_search(
+    index: ObservedIndex,
+    models: ResearchModels,
+    *,
+    code: str = "<?php require './today.php';\nclass Gap {}",
+    directory: str = "",
+) -> None:
     """Give semantic search a gap source and a lower-scored control result."""
-    gap = _seed(index, "Gap.php", "<?php require './today.php';\nclass Gap {}")
-    decoy = _seed(index, "Decoy.php", "<?php class Decoy {}")
-    _seed(index, "today.php", "<?php class Today {}")
+    gap = _seed(index, (Path(directory) / "Gap.php").as_posix(), code)
+    decoy = _seed(
+        index, (Path(directory) / "Decoy.php").as_posix(), "<?php class Decoy {}"
+    )
+    _seed(index, (Path(directory) / "today.php").as_posix(), "<?php class Today {}")
     index.insert_embeddings_batch(
         [
             {
@@ -890,7 +1007,11 @@ async def test_explore_and_prompt_preserve_today_selection(index, resolver, mode
     )
     assert phase_stats["gap"]["gaps_filled"] == old_phases["gap"]["gaps_filled"] == 1
     assert phase_stats["depth"]["import_chunks_added"] == 1
-    assert phase_stats["gap"]["import_chunks_added"] == 2
+    assert (
+        phase_stats["gap"]["import_chunks_added"]
+        == old_phases["gap"]["import_chunks_added"]
+        == 1
+    )
     assert models.gap_prompts[1] == models.gap_prompts[0]
     assert "TODAY_CONSTANT" in _constants(baseline)
     assert _constants(selected) == _constants(baseline)
@@ -935,6 +1056,213 @@ async def test_gap_can_add_an_index_hit_when_depth_is_disabled(index, resolver):
     assert stats["gap"]["import_chunks_added"] == 2
     assert _paths(chunks) == list(files) == ["Main.php", "Gap.php", "today.php"]
     assert list(stats["import_evidence"].contents) == ["Task.php"]
+
+
+async def test_one_today_path_leaves_one_new_path_across_both_phases(index, resolver):
+    models = ResearchModels()
+    strategy = _strategy(
+        _services(index, models), models, resolver, "wide", import_limit=2
+    )
+    _composer(index)
+    main = _seed(index, "Main.php", "<?php require './today.php';\nuse Lib\\First;")
+    _seed_gap_search(index, models, code="<?php use Psr\\{Second};\nclass Gap {}")
+    _seed(index, "First.php", "<?php namespace Lib; class First {}")
+    _seed(index, "psr/Second.php", "<?php namespace Psr; class Second {}")
+
+    chunks, stats, files = await strategy.explore("question", [main], 0.5)
+
+    assert _paths(chunks) == list(files) == ["Main.php", "Gap.php", "today.php"]
+    assert list(stats["import_evidence"].contents) == ["First.php"]
+    assert stats["depth"]["import_chunks_added"] == 2
+    assert stats["gap"]["import_chunks_added"] == 1
+    _assert_one_candidate_query(index, "first")
+
+
+@pytest.mark.parametrize(
+    ("indexed_at_depth", "expected_extra"),
+    [
+        pytest.param(False, [], id="empty-reservation"),
+        pytest.param(True, ["psr/Task.php"], id="successful-depth-hit"),
+    ],
+)
+async def test_gap_today_hit_replaces_only_an_empty_reservation(
+    index, resolver, indexed_at_depth, expected_extra
+):
+    models = ResearchModels()
+    strategy = _strategy(
+        _services(index, models), models, resolver, "wide", import_limit=1
+    )
+    _composer(index)
+    main = _seed(index, "Main.php", "<?php use Psr\\{Task};")
+    _seed_gap_search(index, models, code="<?php require './psr/Task.php';\nclass Gap {}")
+    code = "<?php namespace Psr; class Task {}"
+    _write(index, "psr/Task.php", code)
+
+    def index_task() -> None:
+        """Make the Composer hit readable from the index."""
+        _seed(index, "psr/Task.php", code)
+
+    if indexed_at_depth:
+        index_task()
+    else:
+        models.before_gap = index_task
+    extra = []
+
+    chunks, stats = await strategy.explore_raw(
+        "question", [main], 0.5, new_import_chunks=extra
+    )
+
+    assert _paths(chunks) == ["Main.php", "Gap.php", "psr/Task.php"]
+    assert _paths(extra) == expected_extra
+    assert stats["gap"]["import_chunks_added"] == 1
+    assert stats["gap"]["total_chunks"] == 3
+
+
+@pytest.mark.parametrize(
+    ("remove_main", "gap_require", "expected_today", "expected_extra"),
+    [
+        pytest.param(False, "", [], [], id="same-today-path"),
+        pytest.param(True, "", [], ["A.php"], id="today-path-not-reselected"),
+        pytest.param(
+            True,
+            "require './C.php';",
+            ["C.php"],
+            ["A.php"],
+            id="different-today-path",
+        ),
+    ],
+)
+async def test_full_limit_looks_up_only_previously_counted_today_paths(
+    index, resolver, remove_main, gap_require, expected_today, expected_extra
+):
+    models = ResearchModels()
+    strategy = _strategy(
+        _services(index, models), models, resolver, "wide", import_limit=1
+    )
+    main = _seed(index, "Main.php", "<?php use Lib\\Spare;\nrequire './A.php';")
+    _seed_gap_search(
+        index,
+        models,
+        code=f"<?php use Lib\\Task;\nuse Lib\\Spare;\n{gap_require}\nclass Gap {{}}",
+    )
+    _seed(index, "A.php", "<?php namespace Lib; class Task {}")
+    _seed(index, "B.php", "<?php namespace Lib; class Spare {}")
+    _seed(index, "C.php", "<?php class Other {}")
+    if remove_main:
+        models.before_gap = (index.get_base_directory() / "Main.php").unlink
+    extra = []
+
+    chunks, _ = await strategy.explore_raw(
+        "question", [main], 0.5, new_import_chunks=extra
+    )
+
+    assert _paths(chunks) == ["Main.php", "A.php", "Gap.php", *expected_today]
+    assert _paths(extra) == expected_extra
+    if remove_main:
+        _assert_one_candidate_query(index, "task|spare")
+    else:
+        assert index.candidate_queries == []
+
+
+async def test_gap_overflow_keeps_the_rest_of_a_partly_selected_source(index, resolver):
+    models = ResearchModels()
+    strategy = _strategy(
+        _services(index, models), models, resolver, "wide", import_limit=2
+    )
+    main = _seed(index, "Main.php", "<?php require './today.php';")
+    _seed_gap_search(
+        index,
+        models,
+        code=(
+            "<?php require './today.php';\nrequire './Next.php';\n"
+            "require './Overflow.php';\nrequire './Beyond.php';\nclass Gap {}"
+        ),
+    )
+    _seed(index, "Next.php", "<?php class Next {}")
+    _seed(index, "Overflow.php", "<?php class Overflow {}")
+    _seed(index, "Beyond.php", "<?php class Beyond {}")
+    extra = []
+
+    chunks, stats = await strategy.explore_raw(
+        "question", [main], 0.5, new_import_chunks=extra
+    )
+
+    assert _paths(chunks) == ["Main.php", "today.php", "Gap.php", "Next.php"]
+    assert _paths(extra) == ["Overflow.php"]
+    assert stats["gap"]["import_chunks_added"] == 3
+    assert stats["gap"]["total_chunks"] == 5
+
+
+async def test_rediscovered_source_cannot_spend_gap_overflow_or_move_elbow(
+    index, resolver
+):
+    models = ResearchModels()
+    models.with_gap = True
+    strategy = _strategy(
+        _services(index, models), models, resolver, "wide", import_limit=1
+    )
+    main = _seed(
+        index,
+        "Main.php",
+        "<?php require './First.php';\nrequire './Skipped.php';",
+        score=0.5,
+    )
+    gap = _seed(
+        index, "Discovery.php", "<?php require './Extra.php';\nclass Discovery {}"
+    )
+    index.insert_embeddings_batch(
+        [
+            {
+                "chunk_id": chunk["id"],
+                "provider": models.name,
+                "model": models.model,
+                "dims": 3,
+                "embedding": vector,
+            }
+            for chunk, vector in [(main, [1.0, 0.0, 0.0]), (gap, [0.8, 0.6, 0.0])]
+        ]
+    )
+    _seed(index, "First.php", "<?php class First {}")
+    _seed(index, "Skipped.php", "<?php class Skipped {}")
+    _seed(index, "Extra.php", "<?php class Extra {}")
+
+    chunks, stats, files = await strategy.explore("question", [main], 0.1)
+
+    assert _paths(chunks) == list(files) == ["Main.php", "First.php", "Discovery.php"]
+    assert [chunk["rerank_score"] for chunk in chunks] == [0.5, 0.3, 0.1]
+    assert stats["elbow_filter"]["reason"] == "no_elbow_detected"
+    assert stats["gap"]["chunks_added"] == 4
+    assert list(stats["import_evidence"].contents) == ["Extra.php"]
+
+
+async def test_filtered_gap_overflow_does_not_spend_its_slot(index, resolver):
+    models = ResearchModels()
+    strategy = _strategy(
+        _services(index, models), models, resolver, "wide", import_limit=1
+    )
+    main = _seed(index, "src/Main.php", "<?php require './today.php';")
+    _seed_gap_search(
+        index,
+        models,
+        code=(
+            "<?php require '../Excluded.php';\nrequire './today.php';\n"
+            "require './Kept.php';\nclass Gap {}"
+        ),
+        directory="src",
+    )
+    _seed(index, "Excluded.php", "<?php class Excluded {}")
+    _seed(index, "src/Kept.php", "<?php class Kept {}")
+
+    chunks, stats, files = await strategy.explore(
+        "question", [main], 0.5, path_filter="src"
+    )
+
+    assert _paths(chunks) == list(files) == [
+        "src/Main.php",
+        "src/Gap.php",
+        "src/today.php",
+    ]
+    assert list(stats["import_evidence"].contents) == ["src/Kept.php"]
 
 
 async def test_overlapping_calls_keep_depth_imports_when_gap_returns_early(
@@ -1357,10 +1685,11 @@ async def test_placement_sizes_real_php_as_rendered_in_the_prompt(
         "    public function second() { return 'two'; }\n}\n"
     )
     await _index_php(index, _write(index, "A.php", code))
-    imported: list[dict] = []
+    state = ImportResolutionState()
     await resolve_and_fetch_imports(
-        [main], resolver, services, ResearchConfig(), new_import_chunks=imported
+        [main], resolver, services, ResearchConfig(), import_state=state
     )
+    imported = state.extra_chunks()
     small = _seed(index, "Small.php", "<?php class Small {}")
     if role == "selected":
         selected, pending = imported, [small]
@@ -1607,7 +1936,11 @@ def _add_pipeline_import(index: ObservedIndex, models: PipelineModels) -> None:
 
 
 async def _code_research(
-    provider: Any, models: Any, *, algorithm: Literal["v2", "v3"] = "v2"
+    provider: Any,
+    models: Any,
+    *,
+    algorithm: Literal["v2", "v3"] = "v2",
+    import_limit: int = 10,
 ) -> dict:
     """Invoke the real MCP entry through its factory, strategy and synthesis."""
     config = Config(
@@ -1618,12 +1951,105 @@ async def _code_research(
             query_expansion_enabled=False,
             depth_exploration_enabled=True,
             import_resolution_enabled=True,
+            import_resolution_max_files=import_limit,
             window_expansion_enabled=False,
         ),
     )
     return await deep_research_impl(
         _services(provider, models), models, models, _RESEARCH_QUERY, config=config
     )
+
+
+class GapPipelineModels(PipelineModels):
+    """Keep the initial and gap searches on opposite sides of the test index."""
+
+    async def embed_query(self, queries: list[str]) -> list[list[float]]:
+        """Give the gap query its own semantic neighborhood."""
+        if queries == [_GAP_QUERY]:
+            self.query_batches.append(list(queries))
+            return [[-1.0, 0.0, 0.0]]
+        return await super().embed_query(queries)
+
+    async def rerank(
+        self, query: str, documents: list[str], top_k: int | None = None
+    ) -> list[RerankResult]:
+        """Rank the gap above its control, with room for a normal import at the cut."""
+        return [
+            RerankResult(i, 0.7 if "class Gap" in document else 0.1)
+            for i, document in enumerate(documents)
+        ][:top_k]
+
+
+def _seed_split_pipeline(
+    index: ObservedIndex, models: GapPipelineModels, main_code: str, gap_code: str
+) -> None:
+    """Index disjoint search hits so an import of the gap source is first seen late."""
+    main = _seed(index, "Main.php", main_code)
+    gap = _seed(index, "Gap.php", gap_code)
+    decoy = _seed(index, "Decoy.php", "<?php class Decoy {}")
+    index.insert_embeddings_batch(
+        [
+            {
+                "chunk_id": chunk["id"],
+                "provider": models.name,
+                "model": models.model,
+                "dims": 3,
+                "embedding": vector,
+            }
+            for chunk, vector in [
+                (main, [1.0, 0.0, 0.0]),
+                (gap, [-1.0, 0.0, 0.0]),
+                (decoy, [-0.8, 0.6, 0.0]),
+            ]
+        ]
+    )
+    models.with_gap = True
+
+
+async def test_code_research_shares_new_import_limit_between_depth_and_gap(index):
+    models = GapPipelineModels()
+    _composer(index)
+    _seed_split_pipeline(
+        index, models, "<?php use Lib\\First;", "<?php use Psr\\{Second};\nclass Gap {}"
+    )
+    _seed(index, "First.php", "<?php namespace Lib; class First {}")
+    _seed(index, "psr/Second.php", "<?php namespace Psr; class Second {}")
+
+    answer = await _code_research(index, models, import_limit=1)
+
+    (call,) = models.synthesis_calls
+    sections = _source_sections(call.prompt)
+    assert "### First.php\n" in sections
+    assert "### psr/Second.php\n" not in sections
+    assert set(_prompt_references(call.prompt)) == {"Main.php", "Gap.php", "First.php"}
+    assert set(answer["metadata"]["sources"]["files"]) == {
+        "Main.php",
+        "Gap.php",
+        "First.php",
+    }
+    _assert_one_candidate_query(index, "first")
+
+
+async def test_code_research_appends_gap_only_today_import_after_the_cut(index):
+    models = GapPipelineModels()
+    _seed_split_pipeline(
+        index,
+        models,
+        "<?php require './Today.php';",
+        "<?php require './Extra.php';\nclass Gap {}",
+    )
+    _seed(index, "Today.php", "<?php class Today {}")
+    _seed(index, "Extra.php", "<?php class Extra {}")
+
+    answer = await _code_research(index, models, import_limit=1)
+
+    (call,) = models.synthesis_calls
+    sections = _source_sections(call.prompt)
+    assert sections.index("### Today.php\n") < sections.index("### Extra.php\n")
+    references = _prompt_references(call.prompt)
+    assert set(references) == {"Main.php", "Gap.php", "Today.php", "Extra.php"}
+    assert references["Extra.php"] == 4
+    assert set(answer["metadata"]["sources"]["files"]) == set(references)
 
 
 _CITATION_ORDER = (

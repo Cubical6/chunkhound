@@ -51,6 +51,7 @@ wrote it.
 
 ## Fixed
 
+- **Import evidence across research phases** — `code_research` counts distinct files across depth exploration and gap detection before adding new Composer and index hits. It can also include imports of sources discovered only during gap detection as extra evidence without changing normal coverage.
 - **Numbers inside code in research answers** — `code_research` no longer changes or reorders numbers such as `$items[2][1]` in code, or in file names in the sources list, when it numbers its citations.
 - **Imports of Drupal files from any working directory** — `code_research` also follows the imports of `.module`, `.inc` and similar files when ChunkHound runs outside the project directory, such as in a shared server.
 - **Project PHP classes in the C4 map** — When Composer does not resolve an imported type, `chunkhound map` links to its declaring file instead of an external package, including declarations in file-scope control blocks. It shows no link when two scanned files declare the type, matches aliases by import kind and namespace block, and still counts mentions in comments and strings.

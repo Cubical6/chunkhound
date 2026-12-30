@@ -21,6 +21,9 @@ from chunkhound.services.research.shared.exploration.elbow_filter import (
 )
 from chunkhound.services.research.shared.file_reader import FileReader
 from chunkhound.services.research.shared.import_context import ImportContextService
+from chunkhound.services.research.shared.import_resolution_helper import (
+    ImportResolutionState,
+)
 
 if TYPE_CHECKING:
     from chunkhound.api.cli.utils.tree_progress import TreeProgressDisplay
@@ -124,7 +127,7 @@ class WideCoverageStrategy:
         """
         stats: dict[str, Any] = {}
         current_chunks = initial_chunks
-        extra_imports: list[dict] = []
+        import_state = ImportResolutionState()
 
         # Phase 1.5: Depth exploration (if enabled)
         if self._config.depth_exploration_enabled:
@@ -141,7 +144,7 @@ class WideCoverageStrategy:
                 phase1_threshold=phase1_threshold,
                 path_filter=path_filter,
                 constants_context=constants_context,
-                new_import_chunks=extra_imports,
+                import_state=import_state,
             )
             stats["depth"] = depth_stats
             logger.info(
@@ -160,7 +163,7 @@ class WideCoverageStrategy:
             phase1_threshold=phase1_threshold,
             path_filter=path_filter,
             constants_context=constants_context,
-            new_import_chunks=extra_imports,
+            import_state=import_state,
         )
         stats["gap"] = gap_stats
         logger.info(
@@ -195,7 +198,7 @@ class WideCoverageStrategy:
         if evidence := await read_import_evidence(
             filtered_chunks,
             file_contents,
-            extra_imports,
+            import_state.extra_chunks(),
             self._file_reader,
             self._llm_manager,
         ):
@@ -241,7 +244,9 @@ class WideCoverageStrategy:
         """
         stats: dict[str, Any] = {}
         current_chunks = initial_chunks
-        extra_imports: list[dict] | None = [] if new_import_chunks is not None else None
+        import_state = (
+            ImportResolutionState() if new_import_chunks is not None else None
+        )
 
         # Phase 1.5: Depth exploration (if enabled)
         if self._config.depth_exploration_enabled:
@@ -258,7 +263,7 @@ class WideCoverageStrategy:
                 phase1_threshold=phase1_threshold,
                 path_filter=path_filter,
                 constants_context=constants_context,
-                new_import_chunks=extra_imports,
+                import_state=import_state,
             )
             stats["depth"] = depth_stats
             logger.info(
@@ -277,7 +282,7 @@ class WideCoverageStrategy:
             phase1_threshold=phase1_threshold,
             path_filter=path_filter,
             constants_context=constants_context,
-            new_import_chunks=extra_imports,
+            import_state=import_state,
         )
         stats["gap"] = gap_stats
         logger.info(
@@ -293,6 +298,6 @@ class WideCoverageStrategy:
         stats["chunks_after"] = len(all_chunks)
         stats["chunks_added"] = len(all_chunks) - len(initial_chunks)
 
-        if new_import_chunks is not None and extra_imports:
-            new_import_chunks.extend(extra_imports)
+        if new_import_chunks is not None and import_state is not None:
+            new_import_chunks.extend(import_state.extra_chunks())
         return all_chunks, stats

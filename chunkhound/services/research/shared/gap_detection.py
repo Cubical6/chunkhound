@@ -57,6 +57,7 @@ from chunkhound.services.research.shared.evidence_ledger import (
 from chunkhound.services.research.shared.gap_models import GapCandidate, UnifiedGap
 from chunkhound.services.research.shared.import_context import ImportContextService
 from chunkhound.services.research.shared.import_resolution_helper import (
+    ImportResolutionState,
     resolve_and_fetch_imports,
 )
 from chunkhound.services.research.shared.models import (
@@ -115,7 +116,7 @@ class GapDetectionService(ProgressEmitterMixin):
         phase1_threshold: float,
         path_filter: str | None = None,
         constants_context: str = "",
-        new_import_chunks: list[dict] | None = None,
+        import_state: ImportResolutionState | None = None,
     ) -> tuple[list[dict], dict]:
         """Detect and fill semantic gaps in coverage (Phase 2 main entry point).
 
@@ -125,7 +126,7 @@ class GapDetectionService(ProgressEmitterMixin):
             phase1_threshold: Quality threshold from Phase 1 (floor for gap results)
             path_filter: Path filter to pass through to gap filling
             constants_context: Constants ledger context for LLM prompts
-            new_import_chunks: Receives extra imports kept out of coverage
+            import_state: Shares import slots and evidence with depth exploration
 
         Returns:
             Tuple of (all_chunks, gap_stats) where:
@@ -309,7 +310,13 @@ class GapDetectionService(ProgressEmitterMixin):
         extra_import_count = 0
         if self._config.import_resolution_enabled and self._import_resolver:
             t = perf_counter()
-            previous_extra_count = len(new_import_chunks or ())
+            previous_extra = len(import_state.extra_chunks()) if import_state else 0
+            gap_only_sources = (
+                {c["file_path"] for c in unified_gap_chunks if c.get("file_path")}
+                - {c["file_path"] for c in covered_chunks if c.get("file_path")}
+                if import_state
+                else set()
+            )
             import_chunks = await resolve_and_fetch_imports(
                 chunks=all_chunks,
                 import_resolver=self._import_resolver,
@@ -317,11 +324,13 @@ class GapDetectionService(ProgressEmitterMixin):
                 config=self._config,
                 path_filter=path_filter,
                 default_score=IMPORT_DEFAULT_SCORE,
-                new_import_chunks=new_import_chunks,
+                import_state=import_state,
+                gap_only_sources=gap_only_sources,
             )
             if import_chunks:
                 all_chunks = self._merge_coverage(all_chunks, import_chunks)
-            extra = (new_import_chunks or [])[previous_extra_count:]
+            extra_imports = import_state.extra_chunks() if import_state else []
+            extra = extra_imports[previous_extra:]
             extra_import_count = len(extra)
             import_chunks_added = len(import_chunks) + extra_import_count
             if import_chunks_added:
