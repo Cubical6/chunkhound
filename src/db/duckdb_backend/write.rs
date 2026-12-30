@@ -38,7 +38,7 @@ impl DuckDbHnswBackend {
     }
 
     fn update_file_language(conn: &Connection, id: i64, file: &FileRecord) -> Result<(), DbError> {
-        // DuckDB rejects updates to this indexed column while chunks reference the file.
+        // Schema setup removes the legacy index that blocked changes with chunks present.
         conn.execute(
             "UPDATE files SET language = ? WHERE id = ? AND language IS DISTINCT FROM ?",
             duckdb::params![file.language, id, file.language],
@@ -352,8 +352,7 @@ impl DuckDbHnswBackend {
     }
 
     // Pre-deletes chunks that cannot keep their vectors, along with their embeddings.
-    // Commit these deletes before the write transaction so DuckDB's FK checks see
-    // the removals when a file's indexed language column needs to change.
+    // Commit these deletes and the dirty marker before the write transaction.
     //
     // Atomicity gap — two cases:
     //

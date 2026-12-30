@@ -6,6 +6,7 @@ import os
 from collections import Counter, defaultdict
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from pprint import pformat
 from typing import Any, NamedTuple
@@ -37,6 +38,10 @@ _EMBEDDINGS = f"embeddings_{MOCK_DIMS}"
 _CONFIG_LIMIT_KB = 20
 _POLL_SECONDS = 0.05
 _SETTLE_SECONDS = 30
+_DRUPAL_FUNCTION = "function render_footer($title) {\n  return strtoupper($title);\n}"
+_DRUPAL_FOOTER = (
+    "<p>The archive footer lists searchable notes from the previous release.</p>"
+)
 
 
 class MetadataMismatchError(Exception):
@@ -72,7 +77,13 @@ class _Rows:
 
 def _read_rows(query: Callable[[str], list[tuple[Any, ...]]]) -> _Rows:
     """Keep every chunk, even when it has no vector, and retain vector ownership."""
-    files = Counter(query("SELECT path, language, skip_reason FROM files"))
+    # The live skip route stores 'unknown'; the native skip route stores NULL.
+    files = Counter(
+        (path, None if language == "unknown" else language, reason)
+        for path, language, reason in query(
+            "SELECT path, language, skip_reason FROM files"
+        )
+    )
     vectors: dict[int, list[_Vector]] = defaultdict(list)
     if query(
         "SELECT table_name FROM information_schema.tables "
@@ -100,7 +111,9 @@ def _read_rows(query: Callable[[str], list[tuple[Any, ...]]]) -> _Rows:
     return _Rows(files, chunks, dict(vectors), metadata)
 
 
-def _full_index(root: Path, db_dir: Path) -> tuple[Path, _Rows]:
+def _full_index(
+    root: Path, db_dir: Path, *, index_unknown_files: bool
+) -> tuple[Path, _Rows]:
     """Run the native pipeline without Python-side embedding repair."""
     from chunkhound_native import IndexingPipeline
 
@@ -122,7 +135,9 @@ def _full_index(root: Path, db_dir: Path) -> tuple[Path, _Rows]:
     )
     report = pipeline.run(
         files=files,
-        parse_batch_callback=parse_batch_callback,
+        parse_batch_callback=partial(
+            parse_batch_callback, index_unknown_files=index_unknown_files
+        ),
         embed_batch_callback=embed_texts,
         progress_callback=None,
         incremental=False,
@@ -203,6 +218,7 @@ class _LiveProject:
     root: Path
     service: RealtimeIndexingService
     db: DuckDBProvider
+    index_unknown_files: bool
     finishes: list[tuple[str, bool]] = field(default_factory=list)
     step_number: int = 0
 
@@ -236,7 +252,12 @@ class _LiveProject:
         _assert_no_live_errors(self.service, step, expected_failed | prior_failure)
         self.step_number += 1
         full_dir = self.root.parent / f"full-{self.step_number}"
-        full_db, full = await asyncio.to_thread(_full_index, self.root, full_dir)
+        full_db, full = await asyncio.to_thread(
+            _full_index,
+            self.root,
+            full_dir,
+            index_unknown_files=self.index_unknown_files,
+        )
         assert {path for path, _, _ in full.files} == paths, step
         chunk_paths = paths - {skipped} if skipped is not None else paths
         assert {chunk.path for chunk, _ in full.chunks} == chunk_paths, step
@@ -277,8 +298,9 @@ class _LiveProject:
 
 @pytest.fixture
 async def live_project(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
 ) -> AsyncIterator[_LiveProject]:
+    index_unknown_files = getattr(request, "param", False)
     monkeypatch.setattr("chunkhound.registry._registry", None)
     root = tmp_path.resolve() / "project"
     (root / "sub" / "nested").mkdir(parents=True)
@@ -289,7 +311,8 @@ async def live_project(
         target_dir=root,
         database={"path": str(db_dir), "provider": "duckdb"},
         indexing={
-            "include": ["**/*.py", "**/*.hs", "**/*.json"],
+            "include": ["**/*.py", "**/*.hs", "**/*.json", "**/*.inc"],
+            "index_unknown_files": index_unknown_files,
             "realtime_backend": realtime_backend_for_tests(),
             "config_file_size_threshold_kb": _CONFIG_LIMIT_KB,
         },
@@ -301,7 +324,7 @@ async def live_project(
     assert isinstance(db, DuckDBProvider)
     db.connect()
     service = RealtimeIndexingService(services, config)
-    project = _LiveProject(root, service, db)
+    project = _LiveProject(root, service, db, index_unknown_files)
     record_finished = service._record_processing_finished
 
     def record_finish(path: Path | str, *, completed: bool) -> None:
@@ -539,36 +562,67 @@ async def test_live_chunk_metadata_matches_the_full_index(
         )
 
 
-def _search_paths(search: SearchServiceProtocol) -> list[str]:
+class _SearchHit(NamedTuple):
+    path: str
+    symbol: str | None
+    content: str
+    chunk_type: str
+    start_line: int | None
+    end_line: int | None
+    language: str | None
+
+
+def _search_hits(search: SearchServiceProtocol, pattern: str) -> list[_SearchHit]:
     """Read every page so later hits cannot hide a stale path."""
-    # What: a whole word. Why: boundaries exclude identifiers containing it.
-    # Example: "return indexneedle + value".
-    indexneedle_word = r"\bindexneedle\b"
-    paths = []
+    hits = []
     offset = 0
     while True:
-        results, page = search.search_regex(
-            indexneedle_word, page_size=1, offset=offset
+        results, page = search.search_regex(pattern, page_size=1, offset=offset)
+        hits.extend(
+            _SearchHit(
+                row["file_path"],
+                row["name"],
+                row["content"],
+                row["chunk_type"],
+                row["start_line"],
+                row["end_line"],
+                row["language"],
+            )
+            for row in results
         )
-        paths.extend(result["file_path"] for result in results)
         if not page["has_more"]:
-            return paths
+            return hits
         next_offset = page["next_offset"]
         assert next_offset > offset, page
         offset = next_offset
+
+
+def _live_and_full_search_hits(
+    live_project: _LiveProject, db_path: Path, pattern: str
+) -> tuple[list[_SearchHit], list[_SearchHit]]:
+    """Query both search services using the same regex and pagination."""
+    live = _search_hits(live_project.service.services.search_service, pattern)
+    provider = DuckDBProvider(db_path, base_directory=live_project.root)
+    provider.connect()
+    try:
+        full = _search_hits(SearchService(provider), pattern)
+    finally:
+        provider.disconnect()
+    return live, full
 
 
 def _assert_search_paths(
     live_project: _LiveProject, db_path: Path, expected: set[str]
 ) -> list[str]:
     """Check both search services against the expected paths, not each other alone."""
-    live = _search_paths(live_project.service.services.search_service)
-    provider = DuckDBProvider(db_path, base_directory=live_project.root)
-    provider.connect()
-    try:
-        full = _search_paths(SearchService(provider))
-    finally:
-        provider.disconnect()
+    # What: a whole word. Why: boundaries exclude identifiers containing it.
+    # Example: "return indexneedle + value".
+    indexneedle_word = r"\bindexneedle\b"
+    live_hits, full_hits = _live_and_full_search_hits(
+        live_project, db_path, indexneedle_word
+    )
+    live = [hit.path for hit in live_hits]
+    full = [hit.path for hit in full_hits]
     assert set(live) == set(full) == expected
     assert Counter(live) == Counter(full)
     return live
@@ -594,3 +648,107 @@ async def test_regex_search_follows_a_move_and_then_returns_no_hits(
     moved.unlink()
     deleted = await live_project.compare("delete searchable file", set())
     _assert_search_paths(live_project, deleted.full_db, set())
+
+
+def _assert_drupal_rows(
+    compared: _Comparison,
+    language: str | None,
+    chunks: list[tuple[str, str, str, str]],
+    *,
+    skip_reason: str | None = None,
+) -> None:
+    """Check which PHP and text chunks survive the edit, including duplicates."""
+    assert compared.live.files == Counter({("demo.inc", language, skip_reason): 1})
+    assert Counter(
+        (chunk.chunk_type, chunk.symbol, chunk.language, chunk.code)
+        for chunk, _ in compared.live.chunks.elements()
+    ) == Counter(chunks)
+
+
+def _assert_drupal_search(
+    project: _LiveProject,
+    compared: _Comparison,
+    term: str,
+    expected_content: str | None,
+) -> None:
+    """Check that both indexes return the same searchable chunk or no hit."""
+    live, full = _live_and_full_search_hits(project, compared.full_db, term)
+    expected = [] if expected_content is None else [("demo.inc", expected_content)]
+    assert Counter(live) == Counter(full)
+    assert [(hit.path, hit.content) for hit in live] == expected
+
+
+async def test_live_drupal_php_is_skipped_when_the_leading_tag_moves_and_recovers(
+    live_project: _LiveProject,
+) -> None:
+    path = live_project.root / "demo.inc"
+    paths = {path.name}
+    leading_tag = f"<?php\n\n{_DRUPAL_FUNCTION}\n\n?>\n\n{_DRUPAL_FOOTER}\n"
+    late_tag = f"{_DRUPAL_FOOTER}\n\n<?php\n\n{_DRUPAL_FUNCTION}\n"
+    replacement = _DRUPAL_FUNCTION.replace("render_footer", "render_replacement")
+
+    _write(path, leading_tag)
+    initial = await live_project.compare("index a leading PHP tag", paths)
+    _assert_drupal_rows(
+        initial, "php", [("function", "render_footer", "php", _DRUPAL_FUNCTION)]
+    )
+    _assert_drupal_search(live_project, initial, "render_footer", _DRUPAL_FUNCTION)
+
+    _write(path, late_tag)
+    skipped = await live_project.compare(
+        "move the PHP tag after the footer", paths, skipped=path.name
+    )
+    _assert_drupal_rows(skipped, None, [], skip_reason="Unknown file type")
+    assert not skipped.live.orphan_vectors
+    _assert_drupal_search(live_project, skipped, "render_footer", None)
+
+    _write(path, leading_tag.replace(_DRUPAL_FUNCTION, replacement))
+    recovered = await live_project.compare(
+        "restore PHP with a new function", paths, recovering=path
+    )
+    _assert_drupal_rows(
+        recovered, "php", [("function", "render_replacement", "php", replacement)]
+    )
+    _assert_drupal_search(live_project, recovered, "render_replacement", replacement)
+    _assert_drupal_search(live_project, recovered, "render_footer", None)
+
+
+@pytest.mark.parametrize(
+    "live_project", [True], indirect=True, ids=["index-unknown-files"]
+)
+async def test_live_drupal_php_and_text_stay_searchable_as_the_tag_moves(
+    live_project: _LiveProject,
+) -> None:
+    path = live_project.root / "demo.inc"
+    paths = {path.name}
+    leading_tag = f"<?php\n\n{_DRUPAL_FUNCTION}\n\n?>\n\n{_DRUPAL_FOOTER}\n"
+    late_tag = f"{_DRUPAL_FOOTER}\n\n<?php\n\n{_DRUPAL_FUNCTION}\n"
+    php_and_footer = [
+        ("function", "render_footer", "php", _DRUPAL_FUNCTION),
+        ("paragraph", "paragraph_9", "text", _DRUPAL_FOOTER),
+    ]
+
+    _write(path, leading_tag)
+    initial = await live_project.compare("index PHP and its footer", paths)
+    _assert_drupal_rows(initial, "php", php_and_footer)
+    _assert_drupal_search(live_project, initial, "render_footer", _DRUPAL_FUNCTION)
+    _assert_drupal_search(live_project, initial, "archive footer", _DRUPAL_FOOTER)
+
+    _write(path, late_tag)
+    text = await live_project.compare("index the late-tag file as text", paths)
+    _assert_drupal_rows(
+        text,
+        "text",
+        [
+            ("paragraph", "paragraph_1", "text", _DRUPAL_FOOTER),
+            ("paragraph", "paragraph_5", "text", _DRUPAL_FUNCTION),
+        ],
+    )
+    _assert_drupal_search(live_project, text, "render_footer", _DRUPAL_FUNCTION)
+    _assert_drupal_search(live_project, text, "archive footer", _DRUPAL_FOOTER)
+
+    _write(path, leading_tag)
+    restored = await live_project.compare("restore PHP without duplicate text", paths)
+    _assert_drupal_rows(restored, "php", php_and_footer)
+    _assert_drupal_search(live_project, restored, "render_footer", _DRUPAL_FUNCTION)
+    _assert_drupal_search(live_project, restored, "archive footer", _DRUPAL_FOOTER)

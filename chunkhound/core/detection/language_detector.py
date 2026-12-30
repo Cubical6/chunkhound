@@ -3,7 +3,7 @@
 ARCHITECTURE:
 - Single source of truth for all language detection
 - Multi-stage strategy: content → extension → filename → fallback
-- Handles ambiguous extensions (.m for ObjC/MATLAB)
+- Handles content-sensitive extensions (.m for ObjC/MATLAB, Drupal for PHP)
 
 USAGE:
     from chunkhound.core.detection import detect_language
@@ -15,6 +15,7 @@ RATIONALE:
 - Single point of maintenance and testing
 """
 
+import re
 from pathlib import Path
 
 from loguru import logger
@@ -22,15 +23,26 @@ from loguru import logger
 from chunkhound.core.types.common import Language
 
 # Content detection byte limit (performance optimization)
-# Only read first 1KB for language markers
+# Language markers must fit in the first 1KB.
 CONTENT_DETECTION_READ_BYTES = 1024
+DRUPAL_PHP_EXTENSIONS = frozenset(
+    {".module", ".install", ".inc", ".theme", ".profile", ".engine"}
+)
+
+# What: an opening tag after an optional BOM, shebang, and whitespace.
+# Only space, tab, CR, LF, or EOF may follow the tag.
+# Why: account for the prefixes and check the delimiter without consuming it.
+# Example: b"#!/usr/bin/env php\n<?PHP\n".
+_PHP_OPENING_TAG = re.compile(
+    rb"(?:\xef\xbb\xbf)?(?:#![^\n]*\n)?\s*<\?php(?=[ \t\r\n]|\Z)", re.IGNORECASE
+)
 
 
 def detect_language(file_path: Path) -> Language:
     """Detect programming language with content-based disambiguation.
 
     Strategy:
-    1. Check for ambiguous extensions (.m) → content detection
+    1. Check content-sensitive extensions (Objective-C/MATLAB and Drupal PHP)
     2. Check extension mapping
     3. Check filename mapping (Makefile)
     4. Return UNKNOWN for unsupported files
@@ -44,7 +56,7 @@ def detect_language(file_path: Path) -> Language:
     # Stage 1: Content-based detection for ambiguous extensions
     if _is_ambiguous_extension(file_path):
         content_lang = _detect_from_content(file_path)
-        if content_lang:
+        if content_lang is not None:
             return content_lang
 
     # Stage 2: Extension-based detection (fast path)
@@ -61,10 +73,12 @@ def _is_ambiguous_extension(file_path: Path) -> bool:
 
     Add extensions here as needed:
     - .m: Objective-C vs MATLAB
+    - Drupal extensions: PHP vs unknown
     - .h: (future) C vs C++ vs Objective-C headers
     - .pl: (future) Perl vs Prolog
     """
-    return file_path.suffix.lower() in {".m"}
+    ext = file_path.suffix.lower()
+    return ext == ".m" or ext in DRUPAL_PHP_EXTENSIONS
 
 
 def _detect_from_content(file_path: Path) -> Language | None:
@@ -72,6 +86,7 @@ def _detect_from_content(file_path: Path) -> Language | None:
 
     Currently handles:
     - .m files: Objective-C vs MATLAB
+    - Drupal extensions: PHP vs unknown
 
     Future: Could handle other ambiguous extensions
 
@@ -85,8 +100,24 @@ def _detect_from_content(file_path: Path) -> Language | None:
 
     if ext == ".m":
         return _detect_objc_vs_matlab(file_path)
+    if ext in DRUPAL_PHP_EXTENSIONS:
+        return _detect_drupal_php(file_path)
 
     return None
+
+
+def _detect_drupal_php(file_path: Path) -> Language:
+    """Recognize an opening tag without mistaking a truncated header for EOF."""
+    try:
+        with file_path.open("rb") as f:
+            header = f.read(CONTENT_DETECTION_READ_BYTES + 1)
+    except OSError:
+        return Language.UNKNOWN
+
+    match = _PHP_OPENING_TAG.match(header)
+    if match is not None and match.end() <= CONTENT_DETECTION_READ_BYTES:
+        return Language.PHP
+    return Language.UNKNOWN
 
 
 def _detect_objc_vs_matlab(file_path: Path) -> Language:

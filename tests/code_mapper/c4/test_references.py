@@ -657,6 +657,45 @@ async def test_php_single_namespace_counts_preamble_text(tmp_path: Path) -> None
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "suffix", ["module", "install", "inc", "theme", "profile", "engine", "INC"]
+)
+async def test_drupal_php_references_match_php_file(
+    tmp_path: Path, suffix: str
+) -> None:
+    source = (
+        "<?php\nuse Vendor\\Client\\Gateway as Remote;\n"
+        "require('./Base.php');\n"
+        "class Client extends Remote {}\nnew Remote();\n"
+    )
+    files = ["client.php", f"client.{suffix}"]
+    for name in files:
+        (tmp_path / name).write_text(source, encoding="utf-8")
+    (tmp_path / "Base.php").write_text("<?php\nclass Base {}\n", encoding="utf-8")
+
+    scan = await scan_references(project_root=tmp_path, files=files)
+
+    expected = [
+        (2, "package:Vendor\\Client", "import", "counts"),
+        (3, "Base.php", "import", "counts"),
+        (4, "package:Vendor\\Client", "inherit", "counts"),
+        (5, "package:Vendor\\Client", "call", "counts"),
+    ]
+    assert [(r.from_file, r.line, r.to, r.kind, r.status) for r in scan.references] == [
+        (name, *row) for name in sorted(files) for row in expected
+    ]
+
+
+@pytest.mark.asyncio
+async def test_reference_scan_ignores_assembler_inc(tmp_path: Path) -> None:
+    (tmp_path / "registers.inc").write_text("BITS 64\nmov eax, 1\n", encoding="utf-8")
+
+    scan = await scan_references(project_root=tmp_path, files=["registers.inc"])
+
+    assert scan.references == []
+
+
+@pytest.mark.asyncio
 async def test_unparsable_file_does_not_abort(fixture_repo: Path) -> None:
     (fixture_repo / "bytes.py").write_bytes(b"\xff\xfe\n")
     (fixture_repo / "broken.py").write_text(
