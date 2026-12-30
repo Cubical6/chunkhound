@@ -1,17 +1,28 @@
 # This fork-only file requires version updates enabled in Settings > Advanced Security on a fork.
 # The waiting period gives others time to find malicious or broken releases;
 # security updates skip it and have their own fixed limit of 10 open pull requests.
-# lockfile-only keeps manifests as upstream wrote them, so exact pins such as duckdb
-# never move here; security fixes for such pins are done by hand.
-# Images in .github/linux-baseline-images.env are updated by hand.
+# For uv and Cargo it covers only the package Dependabot proposes, not other packages
+# that change along with it in the lock file.
+# Cargo and npm use lockfile-only to keep manifests as upstream wrote them, so a fix outside
+# a manifest's version range, not just past an exact pin such as duckdb, is done by hand.
+# uv uses increase-if-necessary, which edits a requirement only when it excludes the new version:
+# with lockfile-only, the exact pins in requirements-lock.txt would block security fixes.
+# exclude-paths does not apply to security updates. Their pull requests can change
+# requirements*.txt without updating uv.lock, so check each one.
+# Dependabot does not read the hatch section of pyproject.toml, so version updates do not propose
+# a runtime package listed only there, though it can change along with another one in uv.lock.
+# The ranges in that section are changed by hand.
+# Also updated by hand: images in .github/linux-baseline-images.env, versions in
+# chunkhound/autodoc/assets/package.json, and tool versions in shell steps of workflows and actions.
 version: 2
 updates:
   - package-ecosystem: uv
     directory: /
+    exclude-paths: ["requirements*.txt"]
     schedule:
       interval: weekly
     open-pull-requests-limit: 2
-    versioning-strategy: lockfile-only
+    versioning-strategy: increase-if-necessary
     cooldown:
       default-days: 7
       semver-minor-days: 14
@@ -69,3 +80,6 @@ updates:
     open-pull-requests-limit: 2
     cooldown:
       default-days: 7
+    groups:
+      actions:
+        patterns: ["*"]
