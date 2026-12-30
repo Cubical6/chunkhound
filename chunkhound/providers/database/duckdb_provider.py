@@ -408,6 +408,10 @@ class DuckDBProvider(SerialDatabaseProvider):
                     "refused until it finishes"
                 )
 
+            # Compose before opening anything, so a composition failure leaves
+            # no connection or file lock behind.
+            self._initialize_shared_instances()
+
             # Validate stored indexed-root identity before any file-backed DB
             # open, WAL replay, extension load, or schema touch happens.
             self.ensure_indexed_root_identity(
@@ -1895,9 +1899,8 @@ class DuckDBProvider(SerialDatabaseProvider):
         try:
             # File indexes
             conn.execute("CREATE INDEX IF NOT EXISTS idx_files_path ON files(path)")
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_files_language ON files(language)"
-            )
+            # Drop the legacy index: it blocks language changes with chunks present.
+            conn.execute("DROP INDEX IF EXISTS idx_files_language")
 
             # Chunk indexes
             conn.execute(
@@ -3209,6 +3212,7 @@ class DuckDBProvider(SerialDatabaseProvider):
                     file.size_bytes if hasattr(file, "size_bytes") else None,
                     file.mtime if hasattr(file, "mtime") else None,
                     getattr(file, "content_hash", None),
+                    language=file.language,
                 )
                 return file_id
 
@@ -3346,11 +3350,13 @@ class DuckDBProvider(SerialDatabaseProvider):
         size_bytes: int | None,
         mtime: float | None,
         content_hash: str | None,
+        *,
+        language: Language | None = None,
     ) -> None:
-        """Executor method for update_file - runs in DB thread."""
+        """Write supplied file metadata without overwriting omitted values."""
         # Build update query dynamically
         updates = []
-        params = []
+        params: list[Any] = []
 
         if size_bytes is not None:
             updates.append("size = ?")
@@ -3363,6 +3369,10 @@ class DuckDBProvider(SerialDatabaseProvider):
         if content_hash is not None:
             updates.append("content_hash = ?")
             params.append(content_hash)
+
+        if language is not None:
+            updates.append("language = ?")
+            params.append(language.value)
 
         if updates:
             # Clear skip_reason whenever a file is successfully re-indexed
@@ -3463,6 +3473,7 @@ class DuckDBProvider(SerialDatabaseProvider):
                     size = EXCLUDED.size,
                     modified_time = EXCLUDED.modified_time,
                     content_hash = EXCLUDED.content_hash,
+                    language = EXCLUDED.language,
                     skip_reason = EXCLUDED.skip_reason,
                     updated_at = now()  -- CURRENT_TIMESTAMP parses as a column name in ON CONFLICT SET; use now() instead
                 """,

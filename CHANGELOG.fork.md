@@ -12,6 +12,7 @@ wrote it.
 
 ## Added
 
+- **Drupal PHP support** — `.module`, `.install`, `.inc`, `.theme`, `.profile`, and `.engine` files are indexed as PHP by default, including in live updates, and `chunkhound map` shows their calls and inheritance. A file counts as PHP only when it starts with the `<?php` opening tag after an optional BOM, shebang line, or whitespace, and the opening tag must fit within the first 1,024 bytes. Other files with these suffixes produce no PHP results. With `--index-unknown-files`, text outside the PHP code, such as HTML, stays searchable. That text overlaps the PHP results: the same lines, mostly comments next to a function, can appear as a PHP hit and as a text hit, so a page of results can cover fewer different files, and the extra text chunks need extra embeddings. After you turn that option on or off, unchanged files keep their old results until you run `--force-reindex`: the text stays searchable after off and is missing after on. Existing indexes pick up these files on the next scan; if an index already included them via `--include` or `--index-unknown-files`, run `--force-reindex` once.
 - **Database compaction outcomes in logs and `daemon_status`** — See when Python or Rust compaction completes, fails, or is skipped, with the most recent failure retained after later outcomes.
 - **Live indexing progress in `daemon_status`** — See the current native indexing phase, progress and its last update during a scan, including after each embedding batch, with estimates and committed chunks shown separately.
 - **Local PHP class imports** — Research follows single class `use` statements, including aliases, through the nearest Composer package’s explicit `autoload.psr-4` prefixes and directories inside that package.
@@ -43,6 +44,8 @@ wrote it.
 
 ## Changed
 
+- **AutoDoc cleanup settings stay available** — Upstream removed the `autodoc_cleanup` LLM role; the fork keeps its config fields, environment variables and `--llm-autodoc-cleanup-*` flags, because `chunkhound autodoc` uses them.
+- **Safer opt-in Rust realtime consumer** — Upstream's experimental `indexing.realtime_consumer = "rust"` is off by default here too. When you turn it on, the fork keeps the daemon alive until a running batch has ended, lets scans and batches wait for each other, reports a batch that hits the disk limit as failed, and shows live counts in `daemon_status`. It can still miss file changes, for example when many files change at once or during a scan, so keep the default `python` for daily use.
 - **`chunkhound autodoc` and `chunkhound map` stay available** — Upstream removed the `autodoc` command in 7.0.0 and is retiring AutoDoc; the fork keeps both commands, including the automatic `map` run that `autodoc` offers.
 - **Python 3.14 required** — The fork's wheels need Python 3.14, as upstream does since 6.3.0; Python 3.13 and older are not supported. Reinstall an existing `uv tool` installation with `--python 3.14`.
 - **C4 decision and lock responsibilities** — A step-scoped decision runner now owns shared cache/provider/retry dependencies separately from each question's inputs. Lock snapshots, identity transitions and raw-document serialization are assembled separately, preserving replay, partial-merge recovery and manual override provenance without changing model or lock formats.
@@ -50,6 +53,10 @@ wrote it.
 
 ## Fixed
 
+- **Directory scans skip paths that are not valid UTF-8** — Indexing reports the skipped file and continues indexing the rest of the directory instead of aborting the scan.
+- **Comment names in code research** — `code_research` no longer spends symbol searches on made-up names of comments.
+- **Research facts keep file citations when the URL is a placeholder** — Code research, web research, and `chunkhound map` keep facts with a supplied file and line citation when the model uses `N/A` or `null` to mean no URL.
+- **Research facts stay tied to supplied files** — Code research, web research, and `chunkhound map` no longer pass on a fact that names a file path outside the material it was extracted from, and log a warning when the fact is skipped.
 - **OAuth gateway isolation** — Custom OAuth tokens are blocked from vendor hosts even when the URL is spelled differently, and misconfigured plugins no longer break built-in or other plugin logins.
 - **Deleted files are cleaned up after a Git worktree is removed** — After removing a linked worktree, the next scan can clean up its files and other deleted files without restarting ChunkHound.
 - **Map cites the import, not a comment above it** — `chunkhound map` now gives the line of the import, re-export or `require` itself. Before, it cited an earlier comment when that held the same text.
