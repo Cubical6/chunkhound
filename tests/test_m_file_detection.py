@@ -5,6 +5,8 @@ from pathlib import Path
 
 import pytest
 
+from chunkhound.core.detection import detect_language
+from chunkhound.core.detection.language_detector import CONTENT_DETECTION_MAX_BYTES
 from chunkhound.core.models.file import File
 from chunkhound.core.types.common import Language
 
@@ -241,3 +243,104 @@ plot(x, y);
             assert language == Language.MATLAB, "MATLAB script should default to MATLAB"
         finally:
             temp_path.unlink()
+
+    @pytest.mark.parametrize(
+        "first_line",
+        [
+            "#import <UIKit/UIKit.h>",
+            "@import Foundation;",
+            "@interface Client ()",
+            "@implementation Client",
+            "@protocol ClientDelegate <NSObject>",
+            "@class Client;",
+        ],
+    )
+    def test_detects_objc_after_long_license_header(self, tmp_path, first_line):
+        """A license header longer than 1KB does not turn Objective-C into MATLAB."""
+        source = tmp_path / "Client.m"
+        header = "// Permission is hereby granted, free of charge, to any person\n" * 20
+        source.write_text(f"{header}\n{first_line}\n", encoding="utf-8")
+
+        assert detect_language(source) == Language.OBJC
+
+    def test_detects_objc_after_byte_order_mark(self, tmp_path):
+        """A BOM before the first directive does not hide it."""
+        source = tmp_path / "main.m"
+        source.write_text("#import <UIKit/UIKit.h>\n", encoding="utf-8-sig")
+
+        assert detect_language(source) == Language.OBJC
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "types = cellfun(@class, values, 'UniformOutput', false);\n",
+            "types = cellfun( ...\n    @class, values, 'UniformOutput', false);\n",
+            "% @class Client\nx = 1;\n",
+            "@classify_all\n",
+        ],
+    )
+    def test_matlab_use_of_objc_words_stays_matlab(self, tmp_path, code):
+        """Function handles and comments are not Objective-C directives."""
+        source = tmp_path / "types.m"
+        source.write_text(code, encoding="utf-8")
+
+        assert detect_language(source) == Language.MATLAB
+
+    @pytest.mark.parametrize(
+        ("code", "expected"),
+        [
+            pytest.param('/* header */ #import "Local.h"', Language.OBJC, id="import"),
+            pytest.param(
+                "/* header\n"
+                " * end of a longer header */ #import <Foundation/Foundation.h>",
+                Language.OBJC,
+                id="multiline-header",
+            ),
+            pytest.param("/* a */ /* b */ @class Foo;", Language.OBJC, id="chain"),
+            pytest.param(
+                "/* header */ @interface Foo : NSObject", Language.OBJC, id="interface"
+            ),
+            pytest.param("y = cellfun(@class, x);", Language.MATLAB, id="handle"),
+            pytest.param("% see #import in the C code", Language.MATLAB, id="comment"),
+            pytest.param("% text */ no directive here", Language.MATLAB, id="stray"),
+            pytest.param(
+                '% text */ #import "Local.h"', Language.MATLAB, id="false-prefix"
+            ),
+            pytest.param(
+                '/* header\n#import "Local.h"\n*/', Language.MATLAB, id="inside-comment"
+            ),
+        ],
+    )
+    def test_m_directives_respect_leading_c_block_comments(
+        self, tmp_path: Path, code: str, expected: Language
+    ) -> None:
+        source = tmp_path / "source.m"
+        source.write_text(code, encoding="utf-8")
+
+        assert detect_language(source) == expected
+
+    @pytest.mark.parametrize(
+        ("suffix", "expected"),
+        [
+            pytest.param("@class Foo;", Language.OBJC, id="directive"),
+            pytest.param("@classify_all", Language.MATLAB, id="near-match"),
+        ],
+    )
+    def test_m_detection_handles_many_block_comments_on_one_line(
+        self, tmp_path: Path, suffix: str, expected: Language
+    ) -> None:
+        source = tmp_path / "long-line.m"
+        prefix = "/* */ "
+        comment_count = (CONTENT_DETECTION_MAX_BYTES - len(suffix)) // len(prefix)
+        source.write_text(prefix * comment_count + suffix, encoding="utf-8")
+
+        assert detect_language(source) == expected
+
+    @pytest.mark.parametrize("filler", ["x", "% data\n"], ids=["one_line", "lines"])
+    def test_detection_stops_at_the_byte_cap(self, tmp_path, filler):
+        """A marker past the cap is not reached, so a huge file is not read whole."""
+        source = tmp_path / "dump.m"
+        padding = filler * (CONTENT_DETECTION_MAX_BYTES // len(filler) + 1)
+        source.write_text(f"{padding}\n@implementation Client\n", encoding="utf-8")
+
+        assert detect_language(source) == Language.MATLAB

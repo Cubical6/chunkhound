@@ -597,3 +597,70 @@ async def test_run_rust_pipeline_does_not_touch_a_sibling_runs_embed_cache(
     finally:
         if not sibling_loop.is_closed():
             sibling_loop.close()
+
+
+@pytest.mark.asyncio
+async def test_rust_pipeline_cancellation_propagates_unwrapped(
+    tmp_path: Path, fake_native_pipeline: _FakeNativePipeline
+) -> None:
+    """A cancelled native run surfaces as-is, not wrapped in RustPipelineError.
+
+    The opt-in realtime consumer maps this exception name to its "cancelled"
+    outcome, so the bridge must let it through unchanged.
+    """
+    from chunkhound import pipeline_bridge
+
+    class PipelineCancelledError(Exception):
+        pass
+
+    fake_native_pipeline.instance.run.side_effect = PipelineCancelledError("stopped")
+
+    with pytest.raises(PipelineCancelledError):
+        await pipeline_bridge.run_rust_pipeline(
+            files_to_process=[],
+            cleanup_scope=None,
+            db_path=tmp_path,
+            project_root=tmp_path,
+            skip_embeddings=True,
+            config=SimpleNamespace(
+                database=SimpleNamespace(), indexing=SimpleNamespace(), embedding=None
+            ),
+        )
+
+
+@pytest.mark.asyncio
+async def test_bulk_creates_a_cancellation_token_but_blocking_run_does_not(
+    tmp_path: Path, fake_native_pipeline: _FakeNativePipeline
+) -> None:
+    from chunkhound_native import PipelineCancellationToken
+
+    from chunkhound import pipeline_bridge
+
+    kwargs = dict(
+        files_to_process=[],
+        cleanup_scope=None,
+        db_path=tmp_path,
+        project_root=tmp_path,
+        skip_embeddings=True,
+        config=SimpleNamespace(
+            database=SimpleNamespace(), indexing=SimpleNamespace(), embedding=None
+        ),
+    )
+    run = fake_native_pipeline.instance.run
+    token = SimpleNamespace(cancel=MagicMock())
+
+    await pipeline_bridge.run_rust_pipeline(**kwargs)
+    PipelineCancellationToken.assert_called_once_with()
+    assert (
+        run.call_args.kwargs["cancellation_token"]
+        is PipelineCancellationToken.return_value
+    )
+
+    await pipeline_bridge.run_rust_pipeline(**kwargs, cancellation_token=token)
+    assert run.call_args.kwargs["cancellation_token"] is token
+
+    pipeline_bridge.run_rust_pipeline_sync(**kwargs)
+    assert "cancellation_token" not in run.call_args.kwargs
+
+    pipeline_bridge.run_rust_pipeline_sync(**kwargs, cancellation_token=token)
+    assert run.call_args.kwargs["cancellation_token"] is token

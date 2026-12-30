@@ -45,6 +45,8 @@ wrote it.
 
 ## Changed
 
+- **AutoDoc cleanup settings stay available** — Upstream removed the `autodoc_cleanup` LLM role; the fork keeps its config fields, environment variables and `--llm-autodoc-cleanup-*` flags, because `chunkhound autodoc` uses them.
+- **Safer opt-in Rust realtime consumer** — Upstream's experimental `indexing.realtime_consumer = "rust"` is off by default here too. When you turn it on, the fork keeps the daemon alive until a running batch has ended, lets scans and batches wait for each other, reports a batch that hits the disk limit as failed, and shows live counts in `daemon_status`. It can still miss file changes, for example when many files change at once or during a scan, so keep the default `python` for daily use.
 - **`chunkhound autodoc` and `chunkhound map` stay available** — Upstream removed the `autodoc` command in 7.0.0 and is retiring AutoDoc; the fork keeps both commands, including the automatic `map` run that `autodoc` offers.
 - **Python 3.14 required** — The fork's wheels need Python 3.14, as upstream does since 6.3.0; Python 3.13 and older are not supported. Reinstall an existing `uv tool` installation with `--python 3.14`.
 - **C4 decision and lock responsibilities** — A step-scoped decision runner now owns shared cache/provider/retry dependencies separately from each question's inputs. Lock snapshots, identity transitions and raw-document serialization are assembled separately, preserving replay, partial-merge recovery and manual override provenance without changing model or lock formats.
