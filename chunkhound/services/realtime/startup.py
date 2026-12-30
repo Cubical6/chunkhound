@@ -4,7 +4,7 @@ import asyncio
 import copy
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -305,6 +305,7 @@ class RealtimeStartupMixin:
     _retiring_rust_consumer: RustRealtimeConsumer | None
     rust_consumer: RustRealtimeConsumer | None
     _RUST_CONSUMER_STOP_TIMEOUT_SECONDS: float
+    wait_for_monitoring_ready: Callable[..., Awaitable[bool]]
 
     def _start_startup_phase(self, phase_name: str) -> None:
         self._startup_tracker.start_phase(phase_name)

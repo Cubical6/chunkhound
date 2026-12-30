@@ -6,7 +6,7 @@ import os
 import random
 import stat
 import time
-from collections.abc import AsyncIterator, Awaitable, Iterable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from pathlib import Path, PurePosixPath
@@ -53,6 +53,7 @@ class RealtimePipelineMixin:
     _watcher_indexed: set[Path]
     _unindexed_changes: set[Path]
     _deletes_in_progress: set[tuple[str, str]]
+    _set_warning: Callable[[str], None]
 
     def _emit_status_update(self) -> None:
         try:
