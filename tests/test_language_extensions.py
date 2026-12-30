@@ -326,22 +326,28 @@ class TestExtensionCoverage:
         )
 
     def test_from_file_extension_covers_all_parser_extensions(self):
-        """Every extension in EXTENSION_TO_LANGUAGE must resolve via from_file_extension().
+        """Verify suffix-only lookup resolves extensions that do not need content.
 
-        Prevents silent file skipping: files discovered by the walker must not
-        return Language.UNKNOWN from the language detector.
+        Drupal suffixes require a PHP opening tag, so suffix-only lookup must
+        leave them unclassified.
         """
-        missing = []
-        for ext in EXTENSION_TO_LANGUAGE:
-            if not ext.startswith("."):
-                continue
-            result = Language.from_file_extension(Path(f"test{ext}"))
-            if result == Language.UNKNOWN:
-                missing.append(ext)
-        assert not missing, (
-            f"from_file_extension() returns UNKNOWN for extensions in "
-            f"EXTENSION_TO_LANGUAGE: {sorted(missing)}"
+        from chunkhound.core.detection.language_detector import DRUPAL_PHP_EXTENSIONS
+
+        suffix_only_extensions = {
+            ext for ext in EXTENSION_TO_LANGUAGE if ext.startswith(".")
+        } - DRUPAL_PHP_EXTENSIONS
+        missing = sorted(
+            ext
+            for ext in suffix_only_extensions
+            if Language.from_file_extension(Path(f"test{ext}")) == Language.UNKNOWN
         )
+        unexpected = sorted(
+            ext
+            for ext in DRUPAL_PHP_EXTENSIONS
+            if Language.from_file_extension(Path(f"test{ext}")) != Language.UNKNOWN
+        )
+        assert not missing, f"Suffix-only lookup returns UNKNOWN for: {missing}"
+        assert not unexpected, f"Suffix-only lookup bypasses content for: {unexpected}"
 
 
 class TestIssue277UnknownExtensions:

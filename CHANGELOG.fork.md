@@ -13,6 +13,7 @@ wrote it.
 ## Added
 
 - **Notice about gaps in the index** — Search and code research in MCP and the CLI warn about known index gaps, even when they return results, so partial results are not mistaken for complete coverage.
+- **Drupal PHP support** — `.module`, `.install`, `.inc`, `.theme`, `.profile`, and `.engine` files are indexed as PHP by default, including in live updates, and `chunkhound map` shows their calls and inheritance. A file counts as PHP only when it starts with the `<?php` opening tag after an optional BOM, shebang line, or whitespace, and the opening tag must fit within the first 1,024 bytes. Other files with these suffixes produce no PHP results. With `--index-unknown-files`, text outside the PHP code, such as HTML, stays searchable. That text overlaps the PHP results: the same lines, mostly comments next to a function, can appear as a PHP hit and as a text hit, so a page of results can cover fewer different files, and the extra text chunks need extra embeddings. After you turn that option on or off, unchanged files keep their old results until you run `--force-reindex`: the text stays searchable after off and is missing after on. Existing indexes pick up these files on the next scan; if an index already included them via `--include` or `--index-unknown-files`, run `--force-reindex` once.
 - **Database compaction outcomes in logs and `daemon_status`** — See when Python or Rust compaction completes, fails, or is skipped, with the most recent failure retained after later outcomes.
 - **Live indexing progress in `daemon_status`** — See the current native indexing phase, progress and its last update during a scan, including after each embedding batch, with estimates and committed chunks shown separately.
 - **Local PHP class imports** — Research follows single class `use` statements, including aliases, through the nearest Composer package’s explicit `autoload.psr-4` prefixes and directories inside that package.
@@ -51,6 +52,7 @@ wrote it.
 
 ## Fixed
 
+- **Directory scans skip paths that are not valid UTF-8** — Indexing reports the skipped file and continues indexing the rest of the directory instead of aborting the scan.
 - **Comment names in code research** — `code_research` no longer spends symbol searches on made-up names of comments.
 - **Research facts keep file citations when the URL is a placeholder** — Code research, web research, and `chunkhound map` keep facts with a supplied file and line citation when the model uses `N/A` or `null` to mean no URL.
 - **Research facts stay tied to supplied files** — Code research, web research, and `chunkhound map` no longer pass on a fact that names a file path outside the material it was extracted from, and log a warning when the fact is skipped.

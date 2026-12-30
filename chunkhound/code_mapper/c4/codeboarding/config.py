@@ -3,6 +3,7 @@
 # Changes: retain only Language, LANGUAGE_EXTENSIONS and NodeType enum values.
 # Changes: omit Kotlin and inline suffix strings instead of SourceSuffix members.
 # Changes: use str + Enum for Python 3.10 compatibility.
+# Changes: include Drupal PHP suffixes for reference scanning.
 from enum import Enum, IntEnum
 
 
@@ -42,7 +43,15 @@ LANGUAGE_EXTENSIONS: dict[Language, tuple[str, ...]] = {
     Language.JAVASCRIPT: (".js", ".jsx", ".mjs", ".cjs"),
     Language.GO: (".go",),
     Language.JAVA: (".java",),
-    Language.PHP: (".php",),
+    Language.PHP: (
+        ".php",
+        ".module",
+        ".install",
+        ".inc",
+        ".theme",
+        ".profile",
+        ".engine",
+    ),
     Language.RUST: (".rs",),
     Language.CSHARP: (".cs",),
     Language.CPP: (

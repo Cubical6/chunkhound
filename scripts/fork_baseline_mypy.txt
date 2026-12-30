@@ -335,8 +335,6 @@ chunkhound/providers/database/duckdb_provider.py:0: error: Argument "language" t
 chunkhound/providers/database/duckdb_provider.py:0: error: Argument "mtime" to "File" has incompatible type "float"; expected "Timestamp"  [arg-type]
 chunkhound/providers/database/duckdb_provider.py:0: error: Argument "path" to "File" has incompatible type "str"; expected "FilePath"  [arg-type]
 chunkhound/providers/database/duckdb_provider.py:0: error: Argument 1 to "append" of "list" has incompatible type "dict[str, Any]"; expected "Chunk"  [arg-type]
-chunkhound/providers/database/duckdb_provider.py:0: error: Argument 1 to "append" of "list" has incompatible type "float"; expected "int"  [arg-type]
-chunkhound/providers/database/duckdb_provider.py:0: error: Argument 1 to "append" of "list" has incompatible type "str"; expected "int"  [arg-type]
 chunkhound/providers/database/duckdb_provider.py:0: error: Function is missing a type annotation for one or more arguments  [no-untyped-def]
 chunkhound/providers/database/duckdb_provider.py:0: error: Function is missing a type annotation for one or more arguments  [no-untyped-def]
 chunkhound/providers/database/duckdb_provider.py:0: error: Incompatible return value type (got "list[Chunk]", expected "list[dict[str, Any] | Chunk]")  [return-value]
