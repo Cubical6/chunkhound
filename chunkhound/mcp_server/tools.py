@@ -31,16 +31,18 @@ from chunkhound.embeddings import EmbeddingManager
 from chunkhound.llm_manager import LLMManager
 from chunkhound.mcp_server.status import derive_daemon_status
 from chunkhound.services.index_gaps import (
+    INDEXED_HITS_METADATA,
     IndexGapSnapshot,
     collect_index_gaps,
     finish_index_gap_check,
+    has_indexed_hits,
 )
 from chunkhound.services.research.factory import ResearchServiceFactory
 from chunkhound.services.research.shared.validation import (
     validate_research_prerequisites,
 )
 from chunkhound.services.vector_cache import VectorCache
-from chunkhound.utils.path_scope import validate_path_scope
+from chunkhound.utils.path_scope import WARNING_PREFIX, validate_path_scope
 
 # Response size limits (tokens)
 MAX_RESPONSE_TOKENS = 20000
@@ -907,7 +909,11 @@ async def search_impl(
 
     response: dict[str, Any] = {"results": native_results, "pagination": pagination}
     warnings = await finish_index_gap_check(
-        indexed_services, path, before, gap_embeddings
+        indexed_services,
+        path,
+        before,
+        gap_embeddings,
+        indexed_hits=has_indexed_hits(results),
     )
     if scope_warning:
         warnings.append(scope_warning)
@@ -1014,8 +1020,9 @@ async def deep_research_impl(
     )
 
     result = await research_service.deep_research(query, previous_query=previous_query)
+    indexed_hits = result.get("metadata", {}).pop(INDEXED_HITS_METADATA, False)
     warnings = await finish_index_gap_check(
-        indexed_services, path, before, embedding_manager
+        indexed_services, path, before, embedding_manager, indexed_hits=indexed_hits
     )
     if scope_warning:
         warnings.append(scope_warning)
@@ -1267,7 +1274,7 @@ async def execute_tool(
             ]
             if search_type == "regex" and ignored:
                 notices = (
-                    "> **Warning:** Regex search ignores git diff params "
+                    f"{WARNING_PREFIX}Regex search ignores git diff params "
                     f"({', '.join(ignored)}); searching the indexed corpus instead.\n\n"
                 )
             if result.get("warnings"):

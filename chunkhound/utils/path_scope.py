@@ -10,6 +10,8 @@ if TYPE_CHECKING:
     from chunkhound.database_factory import DatabaseServices
 from chunkhound.utils.path_filter import normalize_path_filter, path_matches_filter
 
+WARNING_PREFIX = "> **Warning:** "
+
 
 class PathScope(NamedTuple):
     matching_files: int
@@ -91,7 +93,7 @@ def scope_warning(raw: str, scope: PathScope) -> str | None:
     if len(scope.repositories) < 2:
         return None
     return (
-        f"> **Warning:** path '{raw}' matches files in {len(scope.repositories)} "
+        f"{WARNING_PREFIX}path '{raw}' matches files in {len(scope.repositories)} "
         f"repositories ({', '.join(sorted(scope.repositories))}). "
         "Include the repository directory to narrow matches; this is not "
         "root-anchored and can also match nested paths in other repositories."

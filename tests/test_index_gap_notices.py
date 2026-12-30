@@ -8,6 +8,7 @@ import subprocess
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import ExitStack, asynccontextmanager, contextmanager, suppress
 from pathlib import Path
+from threading import Event
 from typing import Any
 
 import httpx
@@ -31,7 +32,10 @@ from chunkhound.mcp_server.tools import MAX_RESPONSE_TOKENS, estimate_tokens
 from chunkhound.providers.database.duckdb.schema_constants import (
     _create_embedding_table_sql,
 )
-from chunkhound.providers.database.duckdb_provider import DuckDBProvider
+from chunkhound.providers.database.duckdb_provider import (
+    DuckDBProvider,
+    DuckDBTransactionConflictError,
+)
 from chunkhound.providers.database.serial_executor import (
     DatabaseCompactionInProgressError,
     DatabaseRustPipelineInProgressError,
@@ -55,15 +59,20 @@ INCOMPLETE = "1 file has incomplete index data"
 LIVE = "1 file failed to update live and may be missing or outdated"
 SCAN = "The last directory scan failed; check `daemon_status` for details."
 BUILDING = "The index is still being built; check `daemon_status` and retry."
-EMPTY_CLI = "The index is empty; run `chunkhound index`."
+EMPTY_CLI = (
+    "The index is empty; run `chunkhound index` with the same project path "
+    "and database settings."
+)
 EMPTY_SERVER = "The index is empty; check `daemon_status` and retry."
 EMPTY_READ_ONLY = (
     "The index is empty and database.read_only (--read-only) prevents indexing; "
-    "stop the MCP server, turn read-only off and run `chunkhound index`."
+    "stop the MCP server, turn read-only off and run `chunkhound index` "
+    "with the same project path and database settings."
 )
 EMPTY_REALTIME_DISABLED = (
     "The index is empty and mcp.realtime_indexing=false prevents indexing; "
-    "stop the MCP server and run `chunkhound index`."
+    "stop the MCP server and run `chunkhound index` with the same project path "
+    "and database settings."
 )
 NO_CONTENT = "The index holds no searchable content."
 NO_RESULTS = "No results found."
@@ -343,13 +352,14 @@ async def _cli_search(
     single_hop: bool = False,
     query: str = "alpha_marker",
     last_n_commits: int | None = None,
+    path: str | None = None,
 ) -> None:
     """Run the CLI command against the closed server's persisted index."""
     with _close_cli_databases():
         await search_command(
             argparse.Namespace(
                 verbose=False, regex=regex, single_hop=single_hop, multi_hop=False,
-                query=query, page_size=10, offset=0, path_filter=None,
+                query=query, page_size=10, offset=0, path_filter=path,
                 last_n_commits=last_n_commits,
             ),
             config,
@@ -358,18 +368,23 @@ async def _cli_search(
 
 @asynccontextmanager
 async def _hold_discovery(
-    server: HttpMCPServer, patch: pytest.MonkeyPatch, scan: asyncio.Task | None = None
+    server: HttpMCPServer,
+    patch: pytest.MonkeyPatch,
+    scan: asyncio.Task | None = None,
+    *,
+    after_listing: bool = False,
 ):
-    """Pause a real scan before its database handoff so queries can run."""
+    """Pause a real scan before or after listing so live work can overlap it."""
     entered = asyncio.Event()
     resume = asyncio.Event()
     coordinator = _services(server).indexing_coordinator
     discover = coordinator._discover_files
 
     async def held(*args, **kwargs):
+        files = await discover(*args, **kwargs) if after_listing else None
         entered.set()
         await resume.wait()
-        return await discover(*args, **kwargs)
+        return files if files is not None else await discover(*args, **kwargs)
 
     with patch.context() as scoped:
         scoped.setattr(coordinator, "_discover_files", held)
@@ -414,21 +429,27 @@ def _zero_global_stats(patch: pytest.MonkeyPatch) -> None:
     patch.setattr(DuckDBProvider, "_executor_get_stats", zero_counts)
 
 
-def _commit_empty_git_diff(config: Config) -> None:
-    """Create a revision with a parent and no changes between them."""
+def _commit_git_diff(config: Config, changed_file: Path | None = None) -> None:
+    """Create a revision with a parent and optionally one changed source."""
     git = ["git", "-C", str(_root(config))]
     subprocess.run([*git, "init"], check=True, timeout=10, capture_output=True)
     git.extend([
         "-c", "user.name=Test", "-c", "user.email=test@example.test",
         "-c", "commit.gpgsign=false",
     ])
-    for message in ("parent", "empty diff"):
+    subprocess.run(
+        [*git, "commit", "--allow-empty", "-m", "parent"],
+        check=True, timeout=10, capture_output=True,
+    )
+    if changed_file is not None:
         subprocess.run(
-            [*git, "commit", "--allow-empty", "-m", message],
-            check=True,
-            timeout=10,
-            capture_output=True,
+            [*git, "add", "--", str(changed_file)],
+            check=True, timeout=10, capture_output=True,
         )
+    subprocess.run(
+        [*git, "commit", "--allow-empty", "-m", "diff"],
+        check=True, timeout=10, capture_output=True,
+    )
 
 
 @pytest.mark.parametrize("populated", [False, True], ids=["empty", "filled-zero-stats"])
@@ -587,7 +608,7 @@ async def test_mcp_search_after_scanning_an_empty_directory(project):
 @pytest.mark.parametrize("diff_only", [False, True], ids=["index", "commit-hash"])
 async def test_mcp_research_warns_only_when_it_reads_the_empty_index(project, diff_only):
     if diff_only:
-        _commit_empty_git_diff(project)
+        _commit_git_diff(project)
     options = {"commit_hash": "HEAD"} if diff_only else {}
 
     async with _server(project) as server:
@@ -600,7 +621,7 @@ async def test_mcp_research_warns_only_when_it_reads_the_empty_index(project, di
 
 
 async def test_mcp_semantic_search_of_empty_diff_ignores_empty_index(project):
-    _commit_empty_git_diff(project)
+    _commit_git_diff(project)
 
     async with _server(project) as server:
         answer = await _search(
@@ -641,9 +662,10 @@ async def test_cli_search_miss_warns_only_for_an_empty_index(
     search_type = "semantic" if single_hop else "regex"
     assert f"No results found for {search_type} search: '{MISSING_QUERY}'" in output
     if populated:
-        assert WARNING not in output
+        assert WARNING not in output and "[WARN]" not in output
     else:
-        assert f"{WARNING}{EMPTY_CLI}" in output
+        assert f"[WARN] {EMPTY_CLI}" in output.splitlines()
+        assert WARNING not in output
         assert output.index(EMPTY_CLI) < output.index("No results found")
 
 
@@ -652,7 +674,7 @@ async def test_cli_research_warns_only_when_it_reads_the_empty_index(
     project, monkeypatch, capsys, diff_only
 ):
     if diff_only:
-        _commit_empty_git_diff(project)
+        _commit_git_diff(project)
     async with _server(project):
         pass
     monkeypatch.setenv("CHUNKHOUND_QUICKRESEARCH_QUIET", "1")
@@ -902,6 +924,331 @@ async def test_05_confirmed_live_delete_clears_failure_even_if_path_returns(proj
         assert LIVE not in await _search(server)
 
 
+@pytest.mark.parametrize(
+    ("route", "error"),
+    [
+        ("single", RuntimeError),
+        ("single", DuckDBTransactionConflictError),
+        ("single", DatabaseCompactionInProgressError),
+        ("batch", RuntimeError),
+        ("batch", DuckDBTransactionConflictError),
+        ("batch", DatabaseCompactionInProgressError),
+        ("directory", RuntimeError),
+        ("directory", DatabaseCompactionInProgressError),
+    ],
+)
+async def test_terminal_live_deletes_warn_while_their_rows_remain(
+    project, monkeypatch, route, error
+):
+    async with _server(project) as server:
+        await _seed(server)
+        file = await _seed(server, "old/a.py")
+        file.unlink()
+        worker = _worker(server)
+        budget = worker._MAX_RETRY_BUDGET
+
+        def fail(*args, **kwargs):
+            raise error("delete failed")
+
+        async def fail_async(*args, **kwargs):
+            fail()
+
+        expected = f"{LIVE} in the index: `old/a.py`."
+        if route == "batch":
+            other = await _seed(server, "old/b.py")
+            other.unlink()
+            monkeypatch.setattr(_db(server), "delete_files_batch_async", fail_async)
+            await worker._process_delete_batch([
+                (worker._build_mutation("delete", file, retry_count=budget), True),
+                (worker._build_mutation("delete", other, retry_count=budget), True),
+            ])
+            expected = (
+                "2 files failed to update live and may be missing or outdated "
+                "in the index: `old/a.py`, `old/b.py`."
+            )
+        elif route == "directory":
+            file.parent.rmdir()
+            monkeypatch.setattr(_db(server), "list_file_paths_under_directory", fail)
+            mutation = worker._build_mutation("dir_delete", file.parent, retry_count=budget)
+            await worker._process_deleted_directory_mutation(mutation)
+        else:
+            monkeypatch.setattr(_db(server), "delete_file_completely_async", fail_async)
+            mutation = worker._build_mutation("delete", file, retry_count=budget)
+            await worker._process_delete_mutation(mutation, owned_when_dequeued=True)
+
+        answer = await _search(server)
+        assert answer.startswith(f"{WARNING}{expected}\n\n")
+        assert "good.py" in answer
+
+
+@pytest.mark.parametrize("error", [DuckDBTransactionConflictError, DatabaseCompactionInProgressError])
+async def test_retriable_batch_delete_only_warns_for_exhausted_paths(project, monkeypatch, error):
+    async with _server(project) as server:
+        await _seed(server)
+        exhausted = await _seed(server, "exhausted.py")
+        retrying = await _seed(server, "retrying.py")
+        exhausted.unlink()
+        retrying.unlink()
+        worker = _worker(server)
+        worker._RETRY_BASE_DELAY_SECONDS = 60
+
+        async def fail(*args, **kwargs):
+            raise error("still busy")
+
+        monkeypatch.setattr(_db(server), "delete_files_batch_async", fail)
+        try:
+            await worker._process_delete_batch([
+                (worker._build_mutation("delete", exhausted, retry_count=worker._MAX_RETRY_BUDGET), True),
+                (worker._build_mutation("delete", retrying), True),
+            ])
+            answer = await _search(server)
+        finally:
+            await worker._transient_tasks.cancel_all()
+
+        assert answer.startswith(f"{WARNING}{LIVE} in the index: `exhausted.py`.\n\n")
+        assert "retrying.py" in answer and "good.py" in answer
+
+
+@pytest.mark.parametrize("route", ["single", "batch"])
+@pytest.mark.parametrize("prior_failure", [False, True])
+@pytest.mark.parametrize("error", [RuntimeError, DatabaseCompactionInProgressError])
+async def test_delete_that_becomes_stale_does_not_change_live_notice(
+    project, monkeypatch, route, prior_failure, error
+):
+    async with _server(project) as server:
+        await _seed(server)
+        file = await _seed(server, "old.py")
+        files = [file]
+        if route == "batch":
+            files.append(await _seed(server, "other.py"))
+        worker = _worker(server)
+        entered, resume = asyncio.Event(), asyncio.Event()
+        for path in files:
+            path.unlink()
+            worker._record_accepted_event("deleted", path)
+
+        async def fail(*args, **kwargs):
+            if not first_attempt:
+                entered.set()
+                await resume.wait()
+            raise error("delete failed")
+
+        first_attempt = prior_failure
+        method = "delete_file_completely_async" if route == "single" else "delete_files_batch_async"
+        monkeypatch.setattr(_db(server), method, fail)
+
+        async def attempt():
+            mutations = [worker._build_mutation(
+                "delete", path, retry_count=worker._MAX_RETRY_BUDGET,
+                source_generation=worker._current_source_generation(path),
+            ) for path in files]
+            if route == "single":
+                await worker._process_delete_mutation(mutations[0], owned_when_dequeued=True)
+            else:
+                await worker._process_delete_batch([(mutation, True) for mutation in mutations])
+
+        if prior_failure:
+            await attempt()
+        first_attempt = False
+        before = await _search(server)
+        task = asyncio.create_task(attempt())
+        try:
+            await asyncio.wait_for(entered.wait(), 10)
+            for path in files:
+                _source(project, path.name)
+                worker._record_accepted_event("created", path)
+        finally:
+            resume.set()
+            await asyncio.wait_for(task, 10)
+
+        assert await _search(server) == before
+        assert ("failed to update live" in before) == prior_failure
+
+
+@pytest.mark.parametrize("repair", ["live-update", "live-delete", "scan"])
+async def test_failed_file_delete_follows_the_row_not_the_filesystem(
+    project, monkeypatch, repair
+):
+    async with _server(project) as server:
+        await _seed(server)
+        file = await _seed(server, "old.py")
+        file.unlink()
+        worker = _worker(server)
+
+        async def fail(*args, **kwargs):
+            raise RuntimeError("delete failed")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(_db(server), "delete_file_completely_async", fail)
+            await worker._process_delete_mutation(
+                worker._build_mutation("delete", file), owned_when_dequeued=True
+            )
+        _source(project, file.name, SOURCE + "# recreated\n")
+        answer = await _search(server)
+        assert answer.startswith(f"{WARNING}{LIVE} in the index: `old.py`.\n\n")
+
+        if repair == "live-update":
+            await _live(worker, file)
+        else:
+            file.unlink()
+            if repair == "scan":
+                await _scan(server)
+                _source(project, file.name)
+                assert LIVE not in await _search(server)
+                await _scan(server)
+                assert LIVE in await _search(server)
+            else:
+                await worker.remove_file(file)
+                await _seed(server, file.name)
+
+        assert (LIVE in await _search(server)) == (repair == "scan")
+
+
+async def test_live_update_of_differently_cased_path_keeps_failed_delete_notice(
+    project, monkeypatch
+):
+    async with _server(project) as server:
+        deleted = await _seed(server, "Old.py")
+        deleted.unlink()
+        worker = _worker(server)
+
+        async def fail(*args, **kwargs):
+            raise RuntimeError("delete failed")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(_db(server), "delete_file_completely_async", fail)
+            await worker._process_delete_mutation(
+                worker._build_mutation("delete", deleted), owned_when_dequeued=True
+            )
+        notice = f"{WARNING}{LIVE} in the index: `Old.py`.\n\n"
+        assert (await _search(server)).startswith(notice)
+        replacement = _source(project, "old.py", SOURCE + "# replacement\n")
+
+        await _live(worker, replacement)
+
+        answer = await _search(server)
+        assert answer.startswith(notice)
+        assert "## `old.py`" in answer
+
+
+@pytest.mark.parametrize("directory", ["old", "old_%'"])
+async def test_failed_directory_delete_warns_only_for_remaining_unconfirmed_rows(
+    project, monkeypatch, directory
+):
+    async with _server(project) as server:
+        file = await _seed(server, f"{directory}/a.py")
+        await _seed(server, f"{directory}/sub/b.py")
+        await _seed(server, "old_2/x.py")
+        await _seed(server, "old-x.py")
+        await _seed(server, "oldZanything'/x.py")
+        file.parent.rename(_root(project).parent / "renamed")
+        worker = _worker(server)
+        cleanup = worker._build_mutation("dir_delete", file.parent)
+
+        def fail(*args, **kwargs):
+            raise RuntimeError("directory lookup failed")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(_db(server), "list_file_paths_under_directory", fail)
+            await worker._process_deleted_directory_mutation(cleanup)
+        _source(project, f"{directory}/a.py", SOURCE + "# recreated\n")
+        answer = await _search(server)
+        assert answer.split("\n\n", 1)[0] == (
+            f"{WARNING}2 files failed to update live and may be missing or outdated "
+            f"in the index: `{directory}/a.py`, `{directory}/sub/b.py`."
+        )
+        scoped = await _search(server, path=f"{directory}/sub")
+        assert scoped.startswith(f"{WARNING}{LIVE} in the index: `{directory}/sub/b.py`.\n\n")
+        assert f"`{directory}/a.py`" not in scoped
+
+        await _live(worker, file)
+
+        answer = await _search(server)
+        assert answer.startswith(f"{WARNING}{LIVE} in the index: `{directory}/sub/b.py`.\n\n")
+        await worker._process_deleted_directory_mutation(
+            worker._build_mutation("dir_delete", file.parent)
+        )
+        assert WARNING not in await _search(server)
+
+
+@pytest.mark.parametrize("route", ["file", "directory"])
+async def test_delete_notice_keeps_its_snapshot_during_live_repair(project, monkeypatch, route):
+    async with _server(project) as server:
+        await _seed(server)
+        file = await _seed(server, "old/a.py")
+        file.unlink()
+        worker = _worker(server)
+        db = _db(server)
+
+        def fail(*args, **kwargs):
+            raise RuntimeError("delete failed")
+
+        async def fail_async(*args, **kwargs):
+            fail()
+
+        with monkeypatch.context() as patch:
+            if route == "file":
+                patch.setattr(db, "delete_file_completely_async", fail_async)
+                await worker._process_delete_mutation(
+                    worker._build_mutation("delete", file), owned_when_dequeued=True
+                )
+            else:
+                file.parent.rmdir()
+                patch.setattr(db, "list_file_paths_under_directory", fail)
+                await worker._process_deleted_directory_mutation(
+                    worker._build_mutation("dir_delete", file.parent)
+                )
+        _source(project, "old/a.py", SOURCE + "# repaired while checking\n")
+        read = db.execute_query
+        entered, resume = Event(), Event()
+
+        def pause_first_contents_read(sql, params=None):
+            if "AS has_chunks" in sql and not entered.is_set():
+                entered.set()
+                if not resume.wait(10):
+                    raise TimeoutError("repair did not finish")
+            return read(sql, params)
+
+        monkeypatch.setattr(db, "execute_query", pause_first_contents_read)
+        task = asyncio.create_task(_search(server))
+        try:
+            assert await asyncio.to_thread(entered.wait, 10)
+            await _live(worker, file)
+        finally:
+            resume.set()
+            answer = await asyncio.wait_for(task, 10)
+
+        assert answer.startswith(f"{WARNING}{LIVE} in the index: `old/a.py`.\n\n")
+        assert WARNING not in await _search(server)
+
+
+async def test_failed_delete_keeps_the_logical_link_name_and_ignores_outside_paths(
+    project, monkeypatch
+):
+    async with _server(project) as server:
+        await _seed(server)
+        outside = _root(project).parent / "outside.py"
+        outside.write_text(SOURCE, encoding="utf-8")
+        file = _root(project) / "link_'%.py"
+        file.symlink_to(outside)
+        await _skip_row(_db(server), file.name, "binary_file")
+        outside.unlink()
+        worker = _worker(server)
+
+        async def fail(*args, **kwargs):
+            raise OSError("delete failed")
+
+        monkeypatch.setattr(_db(server), "delete_file_completely_async", fail)
+        for path in (file, outside):
+            await worker._process_delete_mutation(
+                worker._build_mutation("delete", path), owned_when_dequeued=True
+            )
+
+        answer = await _search(server)
+        assert answer.startswith(f"{WARNING}{LIVE} in the index: `{file.name}`.\n\n")
+        assert CHECK not in answer and "outside.py" not in answer
+
+
 async def test_06_discovery_and_scan_failure_leave_public_status_keys_unchanged(project, monkeypatch):
     async with _server(project) as server:
         await _seed(server)
@@ -942,6 +1289,128 @@ async def test_06_discovery_and_scan_failure_leave_public_status_keys_unchanged(
         await _scan(server)
         assert WARNING not in await _search(server)
         assert keys == await public_keys()
+
+
+def _report_walk_error(patch, directory):
+    """Inject a tolerated walk error independently of OS permissions."""
+    walk = os.walk
+
+    def partial_walk(top, *, onerror=None, **options):
+        for current, dirs, files in walk(top, onerror=onerror, **options):
+            if Path(current) == directory and "private" in dirs:
+                dirs.remove("private")
+                if onerror is not None:
+                    onerror(PermissionError("cannot list private child"))
+            yield current, dirs, files
+
+    patch.setattr(os, "walk", partial_walk)
+
+
+async def test_partial_live_discovery_queues_readable_files_and_warns(project, monkeypatch):
+    async with _server(project) as server:
+        await _seed(server)
+        worker = _worker(server)
+        file = _source(project, "new/readable.py")
+        (file.parent / "private").mkdir()
+        worker._debounce_delay = 0
+        _report_walk_error(monkeypatch, file.parent)
+
+        await worker._index_directory(file.parent)
+
+        _, _, queued = await asyncio.wait_for(worker.file_queue.get(), 10)
+        assert queued.path == file
+        assert (await _search(server)).startswith(f"{WARNING}{DISCOVERY}\n\n")
+
+
+@pytest.mark.parametrize("stage", ["collecting", "queueing"])
+async def test_live_discovery_exception_warns(project, monkeypatch, stage):
+    async with _server(project) as server:
+        await _seed(server)
+        directory = _source(project, "new/readable.py").parent
+        worker = _worker(server)
+
+        def fail_listing(*args, **kwargs):
+            raise PermissionError("listing failed")
+
+        async def fail_admission(*args, **kwargs):
+            raise OSError("admission failed")
+
+        if stage == "collecting":
+            monkeypatch.setattr(worker, "_collect_supported_files", fail_listing)
+        else:
+            monkeypatch.setattr(worker, "add_file", fail_admission)
+
+        await worker._index_directory(directory)
+
+        assert (await _search(server)).startswith(f"{WARNING}{DISCOVERY}\n\n")
+
+
+@pytest.mark.parametrize(
+    "outcome", ["coalesced", "gone", "replaced-by-file", "cancelled"]
+)
+async def test_live_discovery_does_not_warn_for_expected_outcomes(
+    project, monkeypatch, outcome
+):
+    async with _server(project) as server:
+        await _seed(server)
+        file = _source(project, "new/readable.py")
+        worker = _worker(server)
+        entered = asyncio.Event()
+
+        async def coalesced(*args, **kwargs):
+            entered.set()
+            return False
+
+        async def wait_for_cancellation(*args, **kwargs):
+            entered.set()
+            await asyncio.Future()
+
+        if outcome in {"gone", "replaced-by-file"}:
+            file.unlink()
+            file.parent.rmdir()
+            if outcome == "replaced-by-file":
+                file.parent.write_text("replacement", encoding="utf-8")
+        elif outcome == "coalesced":
+            monkeypatch.setattr(worker, "add_file", coalesced)
+        else:
+            monkeypatch.setattr(worker, "add_file", wait_for_cancellation)
+
+        if outcome == "cancelled":
+            task = asyncio.create_task(worker._index_directory(file.parent))
+            try:
+                await asyncio.wait_for(entered.wait(), 10)
+            finally:
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+        else:
+            await worker._index_directory(file.parent)
+
+        if outcome == "coalesced":
+            assert entered.is_set()
+        answer = await _search(server)
+        assert WARNING not in answer and "good.py" in answer
+
+
+async def test_older_clean_scan_keeps_live_discovery_notice_until_next_scan(
+    project, monkeypatch
+):
+    async with _server(project) as server:
+        await _seed(server)
+        async with _hold_discovery(server, monkeypatch, after_listing=True):
+            directory = _root(project) / "new"
+            (directory / "private").mkdir(parents=True)
+            with monkeypatch.context() as patch:
+                _report_walk_error(patch, directory)
+                await _worker(server)._index_directory(directory)
+
+        answer = await _search(server)
+        assert answer.startswith(f"{WARNING}{DISCOVERY}\n\n")
+        assert "good.py" in answer
+        _source(project, "new/readable.py")
+        await _scan(server)
+        repaired = await _search(server)
+        assert WARNING not in repaired and "new/readable.py" in repaired
 
 
 async def test_07_complete_rescan_restart_and_chosen_skips_stay_silent(project, monkeypatch):
@@ -1016,6 +1485,49 @@ async def test_10_failed_query_leaves_other_causes_and_hits(project, monkeypatch
         assert CHECK not in answer and INCOMPLETE in answer and LIVE in answer
 
 
+async def test_cli_search_renders_gap_and_scope_warnings_without_markdown(project, capsys):
+    async with _server(project) as server:
+        for repo in ("one", "two"):
+            await _seed(server, f"{repo}/tests/good.py")
+            (_root(project) / repo / ".git").mkdir()
+        await _skip_row(_db(server), "one/tests/bad.py", "timeout")
+        mcp = await _search(server, path="tests")
+    capsys.readouterr()
+
+    await _cli_search(project, regex=True, path="tests")
+
+    gap = f"{PARSE}: `one/tests/bad.py`."
+    scope = (
+        "path 'tests' matches files in 2 repositories (one, two). "
+        "Include the repository directory to narrow matches; this is not "
+        "root-anchored and can also match nested paths in other repositories."
+    )
+    assert mcp.split("\n\n", 1)[0].splitlines() == [WARNING + gap, WARNING + scope]
+    output = capsys.readouterr().out
+    warnings = [line for line in output.splitlines() if line.startswith("[WARN] ")]
+    assert warnings == ["[WARN] " + gap, "[WARN] " + scope]
+    assert WARNING not in output
+    assert output.index(scope) < output.index("good.py")
+
+
+async def test_cli_unmatched_path_error_renders_its_gap_without_markdown(project, capsys):
+    async with _server(project) as server:
+        await _skip_row(_db(server), "other.py", "binary_file")
+        mcp = await _search(server, path="missing")
+    capsys.readouterr()
+
+    with pytest.raises(SystemExit) as error:
+        await _cli_search(project, regex=True, path="missing")
+
+    assert error.value.code == 1
+    message = json.loads(mcp)["error"]["message"]
+    assert message.endswith(f"\n\n{WARNING}{NO_CONTENT}")
+    captured = capsys.readouterr()
+    assert "Search failed: path 'missing' matches no indexed file." in captured.out
+    assert captured.out.rstrip().endswith(f"\n\n{NO_CONTENT}")
+    assert WARNING not in captured.out and WARNING not in captured.err
+
+
 async def test_11_cli_semantic_strategy_shows_same_notice(project, capsys):
     async with _server(project) as server:
         await _seed(server)
@@ -1023,7 +1535,8 @@ async def test_11_cli_semantic_strategy_shows_same_notice(project, capsys):
     for single_hop in (False, True):
         await _cli_search(project, regex=False, single_hop=single_hop)
         output = capsys.readouterr().out
-        assert f"{WARNING}{PARSE}: `bad.py`" in output
+        assert f"[WARN] {PARSE}: `bad.py`." in output.splitlines()
+        assert WARNING not in output
         assert output.index(PARSE) < output.index("good.py")
 
 
@@ -1061,19 +1574,32 @@ async def test_12_live_skips_that_leave_old_chunks_warn_until_repair_or_restart(
         assert WARNING not in await _search(server)
 
 
-@pytest.mark.parametrize("has_chunks", [False, True])
-async def test_13_interrupted_write_warns_in_mcp_and_cli_until_reindexed(project, capsys, has_chunks):
+@pytest.mark.parametrize(
+    ("has_chunks", "reason"),
+    [(True, None), (False, "timeout"), (False, "parse_error: x")],
+)
+async def test_13_interrupted_write_warns_in_mcp_and_cli_until_reindexed(
+    project, capsys, has_chunks, reason
+):
     async with _server(project) as server:
         await _seed(server)
         if has_chunks:
             await _seed(server, "interrupted.py")
         else:
             _source(project, "interrupted.py")
-            await _skip_row(_db(server), "interrupted.py", "binary_file")
+            await _skip_row(_db(server), "interrupted.py", reason)
+            before = await _search(server)
+            assert before.startswith(f"{WARNING}{PARSE}: `interrupted.py`.\n\n")
+            assert INCOMPLETE not in before
+            _db(server).execute_query(
+                "UPDATE files SET modified_time = NULL, content_hash = ? WHERE path = ?",
+                [compute_file_hash(_root(project) / "interrupted.py"), "interrupted.py"],
+            )
+            assert await _search(server) == before
         _db(server).execute_query("UPDATE files SET modified_time = NULL, content_hash = NULL WHERE path = 'interrupted.py'")
         answer = await _search(server)
         assert answer.startswith(f"{WARNING}{INCOMPLETE} and may be missing or outdated: `interrupted.py`.")
-        assert "good.py" in answer
+        assert PARSE not in answer and "good.py" in answer
     await _cli_search(project, regex=True)
     output = capsys.readouterr().out
     assert INCOMPLETE in output and "interrupted.py" in output and "good.py" in output
@@ -1131,11 +1657,37 @@ async def test_14_first_build_warns_even_after_live_hits_before_first_scan(proje
         assert WARNING not in await _search(server)
 
 
-async def test_live_first_hit_during_search_replaces_empty_notice(project, monkeypatch):
+@pytest.mark.parametrize(
+    ("history", "busy", "has_hit", "notice"),
+    [
+        ("started-empty", False, True, FIRST_NOTICE),
+        ("started-empty", True, True, FIRST_NOTICE),
+        ("not-observed-at-startup", True, True, FIRST_NOTICE),
+        ("not-observed-at-startup", True, False, EMPTY_REALTIME_DISABLED),
+        ("failed", True, True, SCAN),
+        ("succeeded", True, True, None),
+    ],
+)
+async def test_live_first_hit_during_search_replaces_empty_notice(
+    project, monkeypatch, history, busy, has_hit, notice
+):
     async with _server(project) as server:
         db = _db(server)
-        state = _services(server).indexing_coordinator.index_gaps
-        await state.record_startup(db)
+        coordinator = _services(server).indexing_coordinator
+        if history == "started-empty":
+            await coordinator.index_gaps.record_startup(db)
+        if history == "succeeded":
+            await _scan(server)
+        if history == "failed":
+            async def fail_discovery(*args, **kwargs):
+                raise OSError("scan failed")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(coordinator, "_discover_files", fail_discovery)
+                with pytest.raises(DirectoryIndexingError):
+                    await _scan(server)
+        if busy:
+            _make_second_contents_check_busy(monkeypatch, db)
         file = _source(project, "good.py")
         worker = _worker(server)
         search = db.search_regex_async
@@ -1149,10 +1701,107 @@ async def test_live_first_hit_during_search_replaces_empty_notice(project, monke
 
         monkeypatch.setattr(db, "search_regex_async", search_after_live_update)
 
-        answer = await _search(server)
+        answer = await _search(server, query="alpha_marker" if has_hit else MISSING_QUERY)
 
-        assert answer.startswith(WARNING + FIRST_NOTICE)
-        assert "good.py" in answer and answer.count(WARNING) == 1
+        assert answer.count(WARNING) == (0 if notice is None else 1)
+        if notice is not None:
+            assert answer.startswith(f"{WARNING}{notice}\n\n")
+        assert ("good.py" if has_hit else NO_RESULTS) in answer
+
+
+def _make_second_contents_check_busy(patch, db):
+    """Allow retrieval to finish while the later contents read reports busy."""
+    read = db.execute_query
+    observed_contents = 0
+
+    def read_with_busy_after(sql, params=None):
+        nonlocal observed_contents
+        if "AS has_chunks" in sql:
+            observed_contents += 1
+            if observed_contents == 2:
+                raise DatabaseRustPipelineInProgressError("index writer is busy")
+        return read(sql, params)
+
+    patch.setattr(db, "execute_query", read_with_busy_after)
+
+
+@pytest.mark.parametrize(
+    ("tool", "evidence", "notice"),
+    [
+        ("search", "diff", EMPTY_REALTIME_DISABLED),
+        ("search", "mixed", FIRST_NOTICE),
+        ("research", "diff", EMPTY_REALTIME_DISABLED),
+        ("research", "mixed", FIRST_NOTICE),
+        ("research", "indexed", FIRST_NOTICE),
+        ("research", "none", EMPTY_REALTIME_DISABLED),
+    ],
+)
+async def test_busy_check_distinguishes_indexed_and_historical_hits(
+    project, monkeypatch, tool, evidence, notice
+):
+    options = {}
+    if evidence in {"diff", "mixed"}:
+        historical = _source(project, "historical.py")
+        _commit_git_diff(project, historical)
+        historical.unlink()
+        options = {"commit_range": "HEAD~1..HEAD", "vector_source": "both"}
+
+    async with _server(project) as server:
+        search_service = _services(server).search_service
+        search_semantic = search_service.search_semantic
+        indexed = False
+
+        async def search_after_indexing(*args, **kwargs):
+            nonlocal indexed
+            if not indexed:
+                indexed = True
+                await _seed(server, "indexed.py")
+            return await search_semantic(*args, **kwargs)
+
+        if evidence in {"mixed", "indexed"}:
+            monkeypatch.setattr(search_service, "search_semantic", search_after_indexing)
+        _make_second_contents_check_busy(monkeypatch, _db(server))
+
+        if tool == "search":
+            answer = await _search(server, "semantic", **options)
+        else:
+            answer = await _research(server, **options)
+
+    assert answer.startswith(f"{WARNING}{notice}\n\n")
+    assert answer.count(WARNING) == 1
+    assert ("historical.py" in answer) == (evidence in {"diff", "mixed"})
+    assert ("indexed.py" in answer) == (evidence in {"mixed", "indexed"})
+    if tool == "research":
+        assert (EMPTY_RESEARCH_ANSWER if evidence == "none" else ANSWER) in answer
+
+
+@pytest.mark.parametrize("single_hop", [False, True])
+async def test_cli_busy_contents_check_uses_the_indexed_hit(
+    project, monkeypatch, capsys, single_hop
+):
+    async with _server(project) as server:
+        await _seed(server)
+    read = DuckDBProvider.execute_query
+    initial = True
+
+    def read_before_live_hit(provider, sql, params=None):
+        nonlocal initial
+        if "AS has_chunks" in sql:
+            if not initial:
+                raise DatabaseRustPipelineInProgressError("index writer is busy")
+            initial = False
+            return [{"has_chunks": False, "has_files": False}]
+        return read(provider, sql, params)
+
+    monkeypatch.setattr(DuckDBProvider, "execute_query", read_before_live_hit)
+    capsys.readouterr()
+
+    await _cli_search(project, regex=False, single_hop=single_hop)
+
+    output = capsys.readouterr().out
+    assert f"[WARN] {FIRST_NOTICE}" in output.splitlines()
+    assert "The index is empty" not in output
+    assert output.index(FIRST_NOTICE) < output.index("good.py")
 
 
 @pytest.mark.parametrize("transition", ["repair", "new failure", "replace failure"])
@@ -1517,17 +2166,21 @@ async def test_cli_embedding_gap_notice_only_for_vector_queries(
 
     output = " ".join(capsys.readouterr().out.split())
     if mode == "regex":
-        assert WARNING not in output and "bad.py" in output
+        assert WARNING not in output and "[WARN]" not in output and "bad.py" in output
     else:
         hit = ANSWER if mode == "research" else "good.py"
-        assert MISSING_BAD_VECTOR in output
-        assert output.index(MISSING_BAD_VECTOR) < output.index(hit)
+        notice = MISSING_BAD_VECTOR
+        if mode != "research":
+            notice = "[WARN] " + notice.removeprefix(WARNING)
+            assert WARNING not in output
+        assert notice in output
+        assert output.index(notice) < output.index(hit)
 
 
 @pytest.mark.parametrize("tool", ["search", "code_research"])
 @pytest.mark.parametrize("source", ["diff", "both"])
 async def test_embedding_gap_notice_requires_indexed_vectors(project, tool, source):
-    _commit_empty_git_diff(project)
+    _commit_git_diff(project)
     async with _server(project) as server:
         await _seed(server)
         await _seed(server, "bad.py", skip_embeddings=True)

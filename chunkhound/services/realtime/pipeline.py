@@ -558,6 +558,7 @@ class RealtimePipelineMixin:
         )
         log_if_not_mcp("error", f"Error during {op_desc} for {mutation.path}: {error}")
         self.failed_files.add(str(mutation.path))
+        self._record_delete_failure(mutation)
         self._record_processing_error()
         self._set_error(f"Error during {op_desc} for {mutation.path}: {error}")
         return False
@@ -604,6 +605,7 @@ class RealtimePipelineMixin:
             log_if_not_mcp("error", f"Error during {op_desc} for {paths}: {error}")
             for mutation in exhausted:
                 self.failed_files.add(str(mutation.path))
+                self._record_delete_failure(mutation)
             self._record_processing_error()
             self._set_error(f"Error during {op_desc} for {paths}: {error}")
 
@@ -1130,9 +1132,8 @@ class RealtimePipelineMixin:
         deletes for a partial scan.
 
         With ``include_incomplete=False`` the scan is the original ``rglob``
-        pass used by the Python indexing path, unchanged: it cannot report
-        unreadable subtrees. The Rust folder-reconcile callback keeps the
-        default ``True`` and uses the ``os.walk`` pass below, which does.
+        pass, which cannot report unreadable subtrees. By default, live indexing
+        and folder reconciliation use the ``os.walk`` pass, which can.
         """
         simple_handler = SimpleEventHandler(
             None,
@@ -1589,8 +1590,8 @@ class RealtimePipelineMixin:
             self.record_index_change()
         self._watcher_indexed.discard(file_path)
         self._unindexed_changes.discard(file_path)
-        self.services.indexing_coordinator.index_gaps.live_failures.discard(
-            self._normalize_mutation_path(file_path)
+        self.services.indexing_coordinator.index_gaps.confirm_live_path(
+            self._normalize_mutation_path(file_path), self.services.provider
         )
         self._debug(f"removed file from database: {file_path}")
         normalized = normalize_file_path(file_path)
@@ -1626,6 +1627,14 @@ class RealtimePipelineMixin:
                 )
                 logger.debug(f"Removed watch for deleted directory: {dir_path}")
 
+    def _deleted_directory_prefix(self, path: Path) -> str:
+        """Use the logical directory spelling shared by cleanup and its notice."""
+        base_root = self._path_filter_root(path)
+        try:
+            return path.relative_to(base_root).as_posix()
+        except ValueError:
+            return str(path)
+
     async def _cleanup_deleted_directory(
         self, dir_path: str | Path, *, source_generation: int | None = None
     ) -> int:
@@ -1638,11 +1647,7 @@ class RealtimePipelineMixin:
         normalized_dir = self._normalize_mutation_path(dir_path)
         absolute_dir = str(normalized_dir)
 
-        base_root = self._path_filter_root(normalized_dir)
-        try:
-            relative_dir = normalized_dir.relative_to(base_root).as_posix()
-        except ValueError:
-            relative_dir = absolute_dir
+        relative_dir = self._deleted_directory_prefix(normalized_dir)
 
         provider = self.services.provider
         list_paths = getattr(provider, "list_file_paths_under_directory", None)
@@ -1672,6 +1677,8 @@ class RealtimePipelineMixin:
             if accepted:
                 queued_files += 1
 
+        gaps = self.services.indexing_coordinator.index_gaps
+        gaps.confirm_directory_cleanup(relative_dir)
         logger.info(
             "Queued cleanup for "
             f"{queued_files} files from deleted directory: {absolute_dir}"
@@ -1734,6 +1741,7 @@ class RealtimePipelineMixin:
 
             logger.error(f"Error removing file {mutation.path}: {error}")
             self.failed_files.add(str(mutation.path))
+            self._record_delete_failure(mutation)
             self._record_processing_error()
             self._set_error(f"Error removing file {mutation.path}: {error}")
         except DatabaseTemporarilyUnavailableError:
@@ -1742,6 +1750,7 @@ class RealtimePipelineMixin:
         except Exception as error:
             logger.error(f"Error removing file {mutation.path}: {error}")
             self.failed_files.add(str(mutation.path))
+            self._record_delete_failure(mutation)
             self._record_processing_error()
             self._set_error(f"Error removing file {mutation.path}: {error}")
         finally:
@@ -1792,9 +1801,9 @@ class RealtimePipelineMixin:
             )
             if removed:
                 self.record_index_change()
-            failures = self.services.indexing_coordinator.index_gaps.live_failures
+            gaps = self.services.indexing_coordinator.index_gaps
             for mutation in executable_mutations:
-                failures.discard(mutation.path)
+                gaps.confirm_live_path(mutation.path, self.services.provider)
                 self._watcher_indexed.discard(mutation.path)
                 self._unindexed_changes.discard(mutation.path)
                 self._record_processing_finished(mutation.path, completed=True)
@@ -1846,6 +1855,7 @@ class RealtimePipelineMixin:
                 logger.error(f"Error removing files {exhausted_paths}: {error}")
                 for mutation in exhausted_mutations:
                     self.failed_files.add(str(mutation.path))
+                    self._record_delete_failure(mutation)
                 self._record_processing_error()
                 self._set_error(f"Error removing files {exhausted_paths}: {error}")
         except DatabaseTemporarilyUnavailableError:
@@ -1854,6 +1864,7 @@ class RealtimePipelineMixin:
             logger.error(f"Error removing files {sample_paths}: {error}")
             for mutation in executable_mutations:
                 self.failed_files.add(str(mutation.path))
+                self._record_delete_failure(mutation)
             self._record_processing_error()
             self._set_error(f"Error removing files {sample_paths}: {error}")
         finally:
@@ -1881,6 +1892,7 @@ class RealtimePipelineMixin:
                 f"Error cleaning up deleted directory {mutation.path}: {error}"
             )
             self.failed_files.add(str(mutation.path))
+            self._record_delete_failure(mutation)
             self._record_processing_error()
             self._set_error(
                 f"Error cleaning up deleted directory {mutation.path}: {error}"
@@ -1891,16 +1903,21 @@ class RealtimePipelineMixin:
     async def _index_directory(self, dir_path: Path) -> None:
         """Index files in a newly created directory."""
         self._record_processing_started(dir_path)
+        gaps = self.services.indexing_coordinator.index_gaps
         completed = False
         try:
             supported_files = await asyncio.to_thread(
-                self._collect_supported_files, dir_path, include_incomplete=False
+                self._collect_supported_files, dir_path
             )
 
             # Add files to processing queue
             for file_path in supported_files:
                 await self.add_file(file_path, priority="change")
 
+            if supported_files.incomplete and not await asyncio.to_thread(
+                dir_path.is_file
+            ):
+                gaps.record_discovery_failure()
             logger.debug(
                 f"Queued {len(supported_files)} files from new directory: {dir_path}"
             )
@@ -1910,6 +1927,7 @@ class RealtimePipelineMixin:
             completed = True
 
         except Exception as e:
+            gaps.record_discovery_failure()
             logger.error(f"Error indexing new directory {dir_path}: {e}")
             self._record_processing_error()
             self._set_error(f"Error indexing new directory {dir_path}: {e}")
@@ -2177,6 +2195,18 @@ class RealtimePipelineMixin:
                 mutation.path
             )
 
+    def _record_delete_failure(self, mutation: RealtimeMutation) -> None:
+        """Remember an unrepaired terminal delete without overriding newer work."""
+        if mutation.operation not in {"delete", "dir_delete"}:
+            return
+        gaps = self.services.indexing_coordinator.index_gaps
+        if mutation.operation == "dir_delete":
+            gaps.record_directory_delete_failure(
+                self._deleted_directory_prefix(mutation.path)
+            )
+        elif not self._delete_mutation_is_stale(mutation):
+            gaps.record_file_delete_failure(mutation.path, self.services.provider)
+
     async def _process_change_mutation(self, mutation: RealtimeMutation) -> None:
         """Apply a text update, remembering paths that vanished before processing."""
         file_path = mutation.path
@@ -2204,7 +2234,7 @@ class RealtimePipelineMixin:
         result = await coordinator.process_file(file_path, skip_embeddings=True)
         normalized = normalize_file_path(file_path)
         status = result.get("status")
-        failures = coordinator.index_gaps.live_failures
+        gaps = coordinator.index_gaps
         if status in {"error", "skipped"}:
             if (
                 status == "error"
@@ -2213,14 +2243,14 @@ class RealtimePipelineMixin:
             ):
                 self._record_live_failure(mutation)
             else:
-                failures.discard(file_path)
+                gaps.confirm_live_path(file_path, self.services.provider)
             async with self._file_condition:
                 self.failed_files.add(normalized)
                 self._file_condition.notify_all()
             return False
         if hasattr(self.services.provider, "flush"):
             await self.services.provider.flush()
-        failures.discard(file_path)
+        gaps.confirm_live_path(file_path, self.services.provider)
         if result.get("chunks"):
             self.record_index_change()
         self._unindexed_changes.discard(file_path)

@@ -4,18 +4,22 @@ from __future__ import annotations
 
 import asyncio
 import stat
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from chunkhound.core.utils.path_utils import get_relative_path_safe
+from chunkhound.core.utils.path_utils import (
+    get_relative_path_safe,
+    normalize_path_for_lookup,
+)
 from chunkhound.providers.database.serial_executor import (
     DatabaseCompactionInProgressError,
     DatabaseRustPipelineInProgressError,
 )
 from chunkhound.utils.path_filter import normalize_path_filter, path_matches_filter
+from chunkhound.utils.path_scope import WARNING_PREFIX
 
 if TYPE_CHECKING:
     from chunkhound.database_factory import DatabaseServices
@@ -30,23 +34,38 @@ _INDEX_CONTENTS = (
 _PARSE_FAILURES = """
     SELECT f.path FROM files f
     WHERE (f.skip_reason = 'timeout' OR starts_with(f.skip_reason, 'parse_error:'))
+      AND (f.modified_time IS NOT NULL OR f.content_hash IS NOT NULL)
       AND NOT EXISTS (SELECT 1 FROM chunks c WHERE c.file_id = f.id)
     """
 _INCOMPLETE_DATA = """
     SELECT path FROM files WHERE modified_time IS NULL AND content_hash IS NULL
     """
+_DELETE_FAILURE_ROWS = """
+    SELECT path, NULL AS directory FROM files
+    WHERE path IN (SELECT unnest(?::VARCHAR[]))
+    UNION ALL
+    SELECT files.path, failed.directory
+    FROM files JOIN unnest(?::VARCHAR[]) AS failed(directory)
+      ON files.path = failed.directory
+      OR starts_with(files.path, failed.directory || '/')
+    """
 _BUSY_ERRORS = (DatabaseCompactionInProgressError, DatabaseRustPipelineInProgressError)
-_WARNING = "> **Warning:** "
+INDEXED_HITS_METADATA = "_has_indexed_hits"
 
-EMPTY_INDEX_CLI = "The index is empty; run `chunkhound index`."
+EMPTY_INDEX_CLI = (
+    "The index is empty; run `chunkhound index` with the same project path "
+    "and database settings."
+)
 EMPTY_INDEX_SERVER = "The index is empty; check `daemon_status` and retry."
 EMPTY_INDEX_READ_ONLY = (
     "The index is empty and database.read_only (--read-only) prevents indexing; "
-    "stop the MCP server, turn read-only off and run `chunkhound index`."
+    "stop the MCP server, turn read-only off and run `chunkhound index` "
+    "with the same project path and database settings."
 )
 EMPTY_INDEX_REALTIME_DISABLED = (
     "The index is empty and mcp.realtime_indexing=false prevents indexing; "
-    "stop the MCP server and run `chunkhound index`."
+    "stop the MCP server and run `chunkhound index` with the same project path "
+    "and database settings."
 )
 
 
@@ -61,6 +80,60 @@ class IndexGapState:
     discovery_incomplete: bool = False
     started_empty: bool | None = False
     empty_index_advice: str = EMPTY_INDEX_CLI
+    discovery_failure_count: int = 0
+    failed_file_deletes: set[str] = field(default_factory=set)
+    failed_directory_deletes: dict[str, set[str]] = field(default_factory=dict)
+
+    def record_discovery_failure(self) -> None:
+        """Keep a partial live listing visible even across an overlapping scan."""
+        self.discovery_failure_count += 1
+        self.discovery_incomplete = True
+
+    def record_scan_discovery(self, incomplete: bool, prior_failures: int) -> None:
+        """Clear the discovery notice only if the clean listing is still current."""
+        if incomplete or self.discovery_failure_count == prior_failures:
+            self.discovery_incomplete = incomplete
+
+    def record_file_delete_failure(
+        self, path: Path, provider: DatabaseProvider
+    ) -> None:
+        """Remember the database key before the filesystem can change its spelling."""
+        relative = _delete_path(path, provider.get_base_directory())
+        if relative is not None:
+            self.failed_file_deletes.add(relative)
+
+    def record_directory_delete_failure(self, directory: str) -> None:
+        """Remember an unconfirmed cleanup and start tracking subsequent repairs."""
+        self.failed_directory_deletes[directory] = set()
+
+    def confirm_directory_cleanup(self, directory: str) -> None:
+        """Stop reporting directory cleanup once its file deletes are queued."""
+        self.failed_directory_deletes.pop(directory, None)
+
+    def confirm_live_path(self, path: Path, provider: DatabaseProvider) -> None:
+        """Clear earlier live failures covered by a confirmed path update."""
+        self.live_failures.discard(path)
+        if not self.failed_file_deletes and not self.failed_directory_deletes:
+            return
+        relative = _delete_path(path, provider.get_base_directory())
+        if relative is None:
+            return
+        self.failed_file_deletes.discard(relative)
+        for directory, confirmed in self.failed_directory_deletes.items():
+            if relative == directory or relative.startswith(f"{directory}/"):
+                confirmed.add(relative)
+
+    def copy_for_query(self) -> IndexGapState:
+        """Isolate the observations from live work while a query is in flight."""
+        return replace(
+            self,
+            live_failures=self.live_failures.copy(),
+            failed_file_deletes=self.failed_file_deletes.copy(),
+            failed_directory_deletes={
+                directory: confirmed.copy()
+                for directory, confirmed in self.failed_directory_deletes.items()
+            },
+        )
 
     @contextmanager
     def directory_scan(self) -> Iterator[None]:
@@ -119,6 +192,14 @@ def _live_path(path: Path, root: Path) -> str | None:
     return path.as_posix()
 
 
+def _delete_path(path: Path, root: Path) -> str | None:
+    """Use the delete lookup spelling, skipping paths with no valid index key."""
+    try:
+        return normalize_path_for_lookup(path, root)
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
 def _missing_embeddings(
     services: DatabaseServices,
     embedding_manager: EmbeddingManager,
@@ -162,10 +243,12 @@ def _collect(
         and (path_filter is None or path_matches_filter(relative, path_filter))
     }
 
-    def query(sql: str) -> list[dict[str, Any]] | None:
+    def query(sql: str, params: list[Any] | None = None) -> list[dict[str, Any]] | None:
         """Keep the other causes visible if this particular SQL check fails."""
         try:
-            return provider.execute_query(sql)
+            if params is None:
+                return provider.execute_query(sql)
+            return provider.execute_query(sql, params)
         except _BUSY_ERRORS:
             snapshot.database_busy = True
         except Exception:
@@ -184,6 +267,18 @@ def _collect(
             path = row["path"]
             if path_filter is None or path_matches_filter(path, path_filter):
                 paths.add(path)
+    failed_files = state.failed_file_deletes
+    failed_directories = state.failed_directory_deletes
+    if failed_files or failed_directories:
+        rows = query(
+            _DELETE_FAILURE_ROWS, [list(failed_files), list(failed_directories)]
+        )
+        for row in rows or ():
+            path, directory = row["path"], row["directory"]
+            if directory is not None and path in failed_directories[directory]:
+                continue
+            if path_filter is None or path_matches_filter(path, path_filter):
+                snapshot.live_failures.add(path)
     if embedding_manager is not None:
         try:
             snapshot.missing_embeddings = _missing_embeddings(
@@ -204,7 +299,7 @@ async def collect_index_gaps(
     """Read query-time gap evidence without blocking or sharing live state."""
     path_filter = normalize_path_filter(path)
     state = services.indexing_coordinator.index_gaps
-    snapshot = replace(state, live_failures=state.live_failures.copy())
+    snapshot = state.copy_for_query()
     return await asyncio.to_thread(
         _collect, services, snapshot, path_filter, embedding_manager
     )
@@ -251,28 +346,43 @@ def _contents_warning(
     return None
 
 
+def has_indexed_hits(hits: Iterable[dict[str, Any]]) -> bool:
+    """Check whether retrieval used the project index rather than only revisions."""
+    return any(hit.get("source_provenance") != "transient" for hit in hits)
+
+
 def index_gap_warnings(
-    before: IndexGapSnapshot, after: IndexGapSnapshot | None = None
+    before: IndexGapSnapshot,
+    after: IndexGapSnapshot | None = None,
+    *,
+    indexed_hits: bool = False,
 ) -> list[str]:
     """Report the union of observed causes, counting each path only once."""
     observations = (before, after) if after is not None else (before,)
     warnings = []
     scan_failed = any(item.state.last_scan_failed for item in observations)
     # New chunks make the empty warning obsolete, but not the earlier scan state.
+    after_contents = after
+    if indexed_hits and after is not None and after.has_chunks is None:
+        after_contents = replace(after, has_chunks=True)
     before_contents = before
-    if before.has_chunks is False and after is not None and after.has_chunks is True:
-        before_contents = after
+    if (
+        before.has_chunks is False
+        and after_contents is not None
+        and after_contents.has_chunks is True
+    ):
+        before_contents = after_contents
     contents = _contents_warning(
         before.state,
         before_contents,
         scan_failed,
         observed_empty=before.has_chunks is False,
     )
-    if contents is None and after is not None:
-        after_contents = after
-        if after.has_chunks is None and after.database_busy:
-            after_contents = before
-        contents = _contents_warning(after.state, after_contents, scan_failed)
+    if contents is None and after_contents is not None:
+        now = after_contents
+        if now.has_chunks is None and now.database_busy:
+            now = before
+        contents = _contents_warning(after_contents.state, now, scan_failed)
     if contents:
         warnings.append(contents)
 
@@ -333,7 +443,7 @@ def index_gap_warnings(
         )
     ):
         warnings.append("Could not check whether the index is complete.")
-    return [_WARNING + warning for warning in warnings]
+    return [WARNING_PREFIX + warning for warning in warnings]
 
 
 async def finish_index_gap_check(
@@ -341,9 +451,11 @@ async def finish_index_gap_check(
     path: str | None,
     before: IndexGapSnapshot | None,
     embedding_manager: EmbeddingManager | None = None,
+    *,
+    indexed_hits: bool = False,
 ) -> list[str]:
     """Combine the gap evidence from before and after the query, if enabled."""
     if before is None:
         return []
     after = await collect_index_gaps(services, path, embedding_manager)
-    return index_gap_warnings(before, after)
+    return index_gap_warnings(before, after, indexed_hits=indexed_hits)

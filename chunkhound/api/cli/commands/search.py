@@ -12,7 +12,12 @@ from chunkhound.core.config.embedding_factory import EmbeddingProviderFactory
 from chunkhound.database_factory import create_services
 from chunkhound.embeddings import EmbeddingManager
 from chunkhound.mcp_server.tools import search_impl
-from chunkhound.services.index_gaps import collect_index_gaps, finish_index_gap_check
+from chunkhound.services.index_gaps import (
+    collect_index_gaps,
+    finish_index_gap_check,
+    has_indexed_hits,
+)
+from chunkhound.utils.path_scope import WARNING_PREFIX
 
 from ..utils.rich_output import RichOutputFormatter
 
@@ -162,20 +167,31 @@ async def search_command(args: argparse.Namespace, config: Config) -> None:
                 "results": results,
                 "pagination": pagination,
                 "warnings": await finish_index_gap_check(
-                    services, args.path_filter, before, embedding_manager
+                    services,
+                    args.path_filter,
+                    before,
+                    embedding_manager,
+                    indexed_hits=has_indexed_hits(results),
                 ),
             }
 
         # Surface any warnings from diff injection (e.g. truncation)
         for w in result_dict.get("warnings", []):
-            formatter.warning(w)
+            formatter.warning(w.removeprefix(WARNING_PREFIX))
 
         # Format and display results
         _format_search_results(formatter, result_dict, args.query, args.regex)
 
     except Exception as e:
-        formatter.error(f"Search failed: {e}")
-        logger.exception("Full error details:")
+        raw_message = str(e)
+        message = "".join(
+            line.removeprefix(WARNING_PREFIX)
+            for line in raw_message.splitlines(keepends=True)
+        )
+        formatter.error(f"Search failed: {message}")
+        # The traceback would repeat the raw MCP-formatted notices on stderr.
+        if message == raw_message:
+            logger.exception("Full error details:")
         sys.exit(1)
 
 

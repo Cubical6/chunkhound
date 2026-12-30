@@ -1225,6 +1225,7 @@ class IndexingCoordinator(BaseService):
                 )
 
             # Phase 1: Discovery - Discover files in directory (now parallelized)
+            prior_discovery_failures = self.index_gaps.discovery_failure_count
             realtime_files: set[Path] = set()
             self._files_seen_during_discovery = realtime_files
             try:
@@ -1277,7 +1278,9 @@ class IndexingCoordinator(BaseService):
                     return DiscoveryResult(reconciled, incomplete=files.incomplete)
 
                 files = await asyncio.to_thread(_reconcile_realtime_files)
-            self.index_gaps.discovery_incomplete = files.incomplete
+            self.index_gaps.record_scan_discovery(
+                files.incomplete, prior_discovery_failures
+            )
             _t1 = _t.perf_counter()
             if discovery_task is not None and self.progress:
                 self.progress.update(
