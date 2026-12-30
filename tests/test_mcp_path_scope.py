@@ -212,7 +212,7 @@ async def test_path_search_on_empty_index_returns_no_results(tmp_path):
         )
         assert response["results"] == []
         assert response["warnings"] == [
-            "> **Warning:** The index is empty; run `chunkhound index` if it stays empty."
+            "> **Warning:** The index is empty; run `chunkhound index`."
         ]
     finally:
         db.disconnect()

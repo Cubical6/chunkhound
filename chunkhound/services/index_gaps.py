@@ -6,7 +6,7 @@ import asyncio
 import stat
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -37,6 +37,17 @@ _INCOMPLETE_DATA = """
 _BUSY_ERRORS = (DatabaseCompactionInProgressError, DatabaseRustPipelineInProgressError)
 _WARNING = "> **Warning:** "
 
+EMPTY_INDEX_CLI = "The index is empty; run `chunkhound index`."
+EMPTY_INDEX_SERVER = "The index is empty; check `daemon_status` and retry."
+EMPTY_INDEX_READ_ONLY = (
+    "The index is empty and database.read_only (--read-only) prevents indexing; "
+    "stop the MCP server, turn read-only off and run `chunkhound index`."
+)
+EMPTY_INDEX_REALTIME_DISABLED = (
+    "The index is empty and mcp.realtime_indexing=false prevents indexing; "
+    "stop the MCP server and run `chunkhound index`."
+)
+
 
 @dataclass
 class IndexGapState:
@@ -48,6 +59,7 @@ class IndexGapState:
     last_scan_failed: bool = False
     discovery_incomplete: bool = False
     started_empty: bool | None = False
+    empty_index_advice: str = EMPTY_INDEX_CLI
 
     @contextmanager
     def directory_scan(self) -> Iterator[None]:
@@ -148,14 +160,7 @@ async def collect_index_gaps(
     """Read query-time gap evidence without blocking or sharing live state."""
     path_filter = normalize_path_filter(path)
     state = services.indexing_coordinator.index_gaps
-    snapshot = IndexGapState(
-        live_failures=state.live_failures.copy(),
-        scanning=state.scanning,
-        scan_succeeded=state.scan_succeeded,
-        last_scan_failed=state.last_scan_failed,
-        discovery_incomplete=state.discovery_incomplete,
-        started_empty=state.started_empty,
-    )
+    snapshot = replace(state, live_failures=state.live_failures.copy())
     return await asyncio.to_thread(_collect, services.provider, snapshot, path_filter)
 
 
@@ -176,17 +181,20 @@ def _contents_warning(
     state: IndexGapState,
     contents: IndexGapSnapshot,
     scan_failed: bool,
+    *,
+    observed_empty: bool = False,
 ) -> str | None:
     """Describe the observed contents in light of the scan history."""
     if contents.has_chunks is False:
         if state.scanning:
-            return "The index is still being built."
+            return "The index is still being built; check `daemon_status` and retry."
         if contents.has_files or state.scan_succeeded:
             return "The index holds no searchable content."
-        return "The index is empty; run `chunkhound index` if it stays empty."
+        return state.empty_index_advice
     if (
         contents.has_chunks
-        and state.started_empty
+        and state.started_empty is not None
+        and (state.started_empty or observed_empty)
         and not state.scan_succeeded
         and not scan_failed
     ):
@@ -208,7 +216,12 @@ def index_gap_warnings(
     before_contents = before
     if before.has_chunks is False and after is not None and after.has_chunks is True:
         before_contents = after
-    contents = _contents_warning(before.state, before_contents, scan_failed)
+    contents = _contents_warning(
+        before.state,
+        before_contents,
+        scan_failed,
+        observed_empty=before.has_chunks is False,
+    )
     if contents is None and after is not None:
         after_contents = after
         if after.has_chunks is None and after.database_busy:
@@ -240,7 +253,9 @@ def index_gap_warnings(
             f"outdated in the index: {_sample(live)}."
         )
     if scan_failed:
-        warnings.append("The last directory scan failed.")
+        warnings.append(
+            "The last directory scan failed; check `daemon_status` for details."
+        )
     if any(item.state.discovery_incomplete for item in observations):
         warnings.append("File discovery was incomplete.")
     # Either edge can supply the SQL evidence when the other is busy.

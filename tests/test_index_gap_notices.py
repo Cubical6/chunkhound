@@ -23,6 +23,7 @@ from chunkhound.database_factory import DatabaseServices
 from chunkhound.interfaces.embedding_provider import RerankResult
 from chunkhound.interfaces.llm_provider import LLMResponse, OutputLimitIntent
 from chunkhound.llm_manager import LLMManager
+from chunkhound.mcp_server.base import MCPServerBase
 from chunkhound.mcp_server.common import handle_tool_call
 from chunkhound.mcp_server.http_server import HttpMCPServer
 from chunkhound.mcp_server.tools import MAX_RESPONSE_TOKENS, estimate_tokens
@@ -48,7 +49,21 @@ WARNING = "> **Warning:** "
 PARSE = "1 file is missing from the index after a parse failure"
 INCOMPLETE = "1 file has incomplete index data"
 LIVE = "1 file failed to update live and may be missing or outdated"
-SCAN = "The last directory scan failed."
+SCAN = "The last directory scan failed; check `daemon_status` for details."
+BUILDING = "The index is still being built; check `daemon_status` and retry."
+EMPTY_CLI = "The index is empty; run `chunkhound index`."
+EMPTY_SERVER = "The index is empty; check `daemon_status` and retry."
+EMPTY_READ_ONLY = (
+    "The index is empty and database.read_only (--read-only) prevents indexing; "
+    "stop the MCP server, turn read-only off and run `chunkhound index`."
+)
+EMPTY_REALTIME_DISABLED = (
+    "The index is empty and mcp.realtime_indexing=false prevents indexing; "
+    "stop the MCP server and run `chunkhound index`."
+)
+NO_CONTENT = "The index holds no searchable content."
+NO_RESULTS = "No results found."
+MISSING_QUERY = "no_such_symbol"
 DISCOVERY = "File discovery was incomplete."
 CHECK = "Could not check whether the index is complete."
 FIRST = "The first scan of this index has not finished"
@@ -57,6 +72,13 @@ SOURCE = "def alpha_marker():\n    return 'a searchable value'\n"
 JSON_SOURCE = '{"alpha_marker": "a searchable value"}\n'
 LARGE_CONFIG = json.dumps({"alpha_marker": "x" * 2048})
 ANSWER = "The alpha function returns a searchable value to its caller."
+EMPTY_RESEARCH_ANSWER = (
+    "No relevant code context found for: 'What does alpha do?'.\n\n"
+    "Try a more code-specific question. Helpful patterns:\n"
+    "- Name files or modules (e.g., 'services/deep_research_service.py')\n"
+    "- Mention classes/functions (e.g., 'DeepResearchService._single_pass_synthesis')\n"
+    "- Include keywords that appear in code (constants, config keys)\n"
+)
 TIMEOUT = f"{pipeline_bridge.PARSE_TIMEOUT_ERROR_PREFIX} 1s"
 
 
@@ -155,25 +177,28 @@ def _root(config: Config) -> Path:
 
 
 @asynccontextmanager
-async def _server(config: Config) -> AsyncIterator[HttpMCPServer]:
+async def _server(
+    config: Config, *, wait_for_deferred_start: bool = True
+) -> AsyncIterator[HttpMCPServer]:
     """Start the real server lifecycle without opening a listening socket."""
     server = HttpMCPServer(config, args=argparse.Namespace(path=_root(config)))
     try:
         await server.initialize()
         server._initialization_complete.set()
-        assert server._deferred_start_task is not None
-        await asyncio.wait_for(server._deferred_start_task, timeout=15)
+        if wait_for_deferred_start:
+            assert server._deferred_start_task is not None
+            await asyncio.wait_for(server._deferred_start_task, timeout=15)
         yield server
     finally:
         await server.cleanup()
 
 
-def _services(server: HttpMCPServer) -> DatabaseServices:
+def _services(server: MCPServerBase) -> DatabaseServices:
     assert server.services is not None
     return server.services
 
 
-def _db(server: HttpMCPServer) -> DuckDBProvider:
+def _db(server: MCPServerBase) -> DuckDBProvider:
     provider = _services(server).provider
     assert isinstance(provider, DuckDBProvider)
     return provider
@@ -183,7 +208,7 @@ def _worker(server: HttpMCPServer) -> RealtimeIndexingService:
     return RealtimeIndexingService(_services(server), server.config)
 
 
-async def _call(server: HttpMCPServer, tool: str, **arguments: Any) -> str:
+async def _call(server: MCPServerBase, tool: str, **arguments: Any) -> str:
     """Return the serialized text a caller receives from the MCP handler."""
     content = await handle_tool_call(
         tool_name=tool,
@@ -199,8 +224,15 @@ async def _call(server: HttpMCPServer, tool: str, **arguments: Any) -> str:
     return content[0].text
 
 
-async def _search(server: HttpMCPServer, kind: str = "regex", **options: Any) -> str:
-    return await _call(server, "search", query="alpha_marker", type=kind, **options)
+async def _search(
+    server: MCPServerBase,
+    kind: str = "regex",
+    *,
+    query: str = "alpha_marker",
+    **options: Any,
+) -> str:
+    """Search the corpus through the MCP tool handler."""
+    return await _call(server, "search", query=query, type=kind, **options)
 
 
 async def _research(server: HttpMCPServer, **options: Any) -> str:
@@ -280,13 +312,21 @@ def _close_cli_databases() -> Iterator[None]:
         yield
 
 
-async def _cli_search(config: Config, *, regex: bool, single_hop: bool = False) -> None:
+async def _cli_search(
+    config: Config,
+    *,
+    regex: bool,
+    single_hop: bool = False,
+    query: str = "alpha_marker",
+    last_n_commits: int | None = None,
+) -> None:
     """Run the CLI command against the closed server's persisted index."""
     with _close_cli_databases():
         await search_command(
             argparse.Namespace(
                 verbose=False, regex=regex, single_hop=single_hop, multi_hop=False,
-                query="alpha_marker", page_size=10, offset=0, path_filter=None,
+                query=query, page_size=10, offset=0, path_filter=None,
+                last_n_commits=last_n_commits,
             ),
             config,
         )
@@ -323,10 +363,11 @@ async def _hold_discovery(
 async def test_01_empty_index_distinguishes_build_disabled_and_binary(project, monkeypatch):
     project.indexing.index_unknown_files = True
     async with _server(project) as server:
-        assert "The index is empty; run `chunkhound index`" in await _search(server)
+        expected = f"{WARNING}{EMPTY_REALTIME_DISABLED}\n\n{NO_RESULTS}"
+        assert await _search(server) == expected
         _source(project, "binary.bin").write_bytes(b"\x00\x00\xff")
         async with _hold_discovery(server, monkeypatch) as (_, scan):
-            assert "The index is still being built." in await _search(server)
+            assert await _search(server) == f"{WARNING}{BUILDING}\n\n{NO_RESULTS}"
             scan.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await scan
@@ -334,8 +375,279 @@ async def test_01_empty_index_distinguishes_build_disabled_and_binary(project, m
         assert "The index is empty" in cancelled_answer and SCAN not in cancelled_answer
         await _scan(server)
         answer = await _search(server)
-        assert "The index holds no searchable content." in answer
+        assert NO_CONTENT in answer
         assert "chunkhound index" not in answer
+
+
+def _zero_global_stats(patch: pytest.MonkeyPatch) -> None:
+    """Simulate a failed stats read without changing the stored chunks."""
+
+    def zero_counts(
+        provider: DuckDBProvider, conn: Any, state: dict[str, Any]
+    ) -> dict[str, int]:
+        return {"files": 0, "chunks": 0, "embeddings": 0, "providers": 0}
+
+    patch.setattr(DuckDBProvider, "_executor_get_stats", zero_counts)
+
+
+def _commit_empty_git_diff(config: Config) -> None:
+    """Create a revision with a parent and no changes between them."""
+    git = ["git", "-C", str(_root(config))]
+    subprocess.run([*git, "init"], check=True, timeout=10, capture_output=True)
+    git.extend([
+        "-c", "user.name=Test", "-c", "user.email=test@example.test",
+        "-c", "commit.gpgsign=false",
+    ])
+    for message in ("parent", "empty diff"):
+        subprocess.run(
+            [*git, "commit", "--allow-empty", "-m", message],
+            check=True,
+            timeout=10,
+            capture_output=True,
+        )
+
+
+@pytest.mark.parametrize("populated", [False, True], ids=["empty", "filled-zero-stats"])
+async def test_mcp_search_miss_during_first_scan(project, monkeypatch, populated):
+    if populated:
+        async with _server(project) as server:
+            await _seed(server)
+        _zero_global_stats(monkeypatch)
+    project.mcp.realtime_indexing = True
+
+    async with _server(project) as server:
+        assert server._scan_task is not None
+        async with _hold_discovery(server, monkeypatch, server._scan_task):
+            answer = await _search(server, query=MISSING_QUERY)
+
+    expected = NO_RESULTS if populated else f"{WARNING}{BUILDING}\n\n{NO_RESULTS}"
+    assert answer == expected
+
+
+async def test_mcp_search_miss_keeps_notice_when_first_scan_finishes_before_rendering(
+    project, monkeypatch
+):
+    project.mcp.realtime_indexing = True
+    async with _server(project) as server:
+        assert server._scan_task is not None
+        hold = _hold_discovery(server, monkeypatch, server._scan_task)
+        async with hold as (resume, scan):
+            db = _db(server)
+            search = db.search_regex_async
+
+            async def finish_scan_after_read(
+                *args: Any, **kwargs: Any
+            ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+                """Let discovery see a file only after DuckDB returned an empty page."""
+                result = await search(*args, **kwargs)
+                _source(project, "good.py")
+                resume.set()
+                await asyncio.wait_for(scan, timeout=20)
+                return result
+
+            with monkeypatch.context() as patch:
+                patch.setattr(db, "search_regex_async", finish_scan_after_read)
+                answer = await _search(server, query=MISSING_QUERY)
+
+        assert answer == f"{WARNING}{FIRST_NOTICE}\n\n{NO_RESULTS}"
+        assert await _search(server, query=MISSING_QUERY) == NO_RESULTS
+
+
+async def test_stdio_search_miss_before_record_startup_keeps_first_scan_notice(
+    project, monkeypatch
+):
+    from chunkhound.mcp_server.stdio import StdioMCPServer
+
+    project.mcp.realtime_indexing = True
+    startup_entered = asyncio.Event()
+    resume_startup = asyncio.Event()
+    record_startup = IndexGapState.record_startup
+
+    async def hold_startup(state: IndexGapState, provider: DuckDBProvider) -> None:
+        """Let the tool read the empty index before startup observes it."""
+        startup_entered.set()
+        await resume_startup.wait()
+        await record_startup(state, provider)
+
+    monkeypatch.setattr(IndexGapState, "record_startup", hold_startup)
+    server = StdioMCPServer(project, args=argparse.Namespace(path=_root(project)))
+    async with server.server_lifespan():
+        await asyncio.wait_for(startup_entered.wait(), timeout=10)
+        assert server._deferred_start_task is not None
+        deferred_start = server._deferred_start_task
+        db = _db(server)
+        search = db.search_regex_async
+
+        async def finish_startup_after_read(
+            *args: Any, **kwargs: Any
+        ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+            """Finish the initial scan between retrieval and the second check."""
+            result = await search(*args, **kwargs)
+            _source(project, "good.py")
+            resume_startup.set()
+            await asyncio.wait_for(deferred_start, timeout=15)
+            assert server._scan_task is not None
+            await asyncio.wait_for(server._scan_task, timeout=20)
+            return result
+
+        with monkeypatch.context() as patch:
+            patch.setattr(db, "search_regex_async", finish_startup_after_read)
+            answer = await _search(server)
+
+        assert answer == f"{WARNING}{FIRST_NOTICE}\n\n{NO_RESULTS}"
+        next_answer = await _search(server)
+        assert "good.py" in next_answer and WARNING not in next_answer
+
+
+@pytest.mark.parametrize(
+    ("read_only", "realtime", "advice"),
+    [
+        pytest.param(True, True, EMPTY_READ_ONLY, id="read-only"),
+        pytest.param(False, False, EMPTY_REALTIME_DISABLED, id="realtime-disabled"),
+        pytest.param(True, False, EMPTY_READ_ONLY, id="read-only-wins"),
+    ],
+)
+async def test_mcp_empty_index_advice_names_the_mode(project, read_only, realtime, advice):
+    if read_only:
+        async with _server(project):
+            pass
+    project.database.read_only = read_only
+    project.mcp.realtime_indexing = realtime
+
+    async with _server(project) as server:
+        answer = await _search(server, commit_hash="HEAD")
+
+    assert answer == (
+        f"{WARNING}{advice}\n\n"
+        f"{WARNING}Regex search ignores git diff params (commit_hash); "
+        f"searching the indexed corpus instead.\n\n{NO_RESULTS}"
+    )
+
+
+async def test_mcp_empty_index_advice_is_set_before_deferred_start(project, monkeypatch):
+    project.mcp.realtime_indexing = True
+    entered = asyncio.Event()
+    resume = asyncio.Event()
+    start = MCPServerBase._deferred_connect_and_start
+
+    async def hold_deferred_start(server: MCPServerBase, target_path: Path) -> None:
+        """Keep deferred startup from running until the tool has answered."""
+        entered.set()
+        await resume.wait()
+        await start(server, target_path)
+
+    monkeypatch.setattr(MCPServerBase, "_deferred_connect_and_start", hold_deferred_start)
+    async with _server(project, wait_for_deferred_start=False) as server:
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=10)
+            services = _services(server)
+            state = services.indexing_coordinator.index_gaps
+            assert state.empty_index_advice == EMPTY_SERVER
+
+            answer = await _search(server)
+        finally:
+            resume.set()
+
+    assert answer == f"{WARNING}{EMPTY_SERVER}\n\n{NO_RESULTS}"
+
+
+async def test_mcp_search_after_scanning_an_empty_directory(project):
+    async with _server(project) as server:
+        await _scan(server)
+
+        answer = await _search(server)
+
+    assert answer == f"{WARNING}{NO_CONTENT}\n\n{NO_RESULTS}"
+
+
+@pytest.mark.parametrize("diff_only", [False, True], ids=["index", "commit-hash"])
+async def test_mcp_research_warns_only_when_it_reads_the_empty_index(project, diff_only):
+    if diff_only:
+        _commit_empty_git_diff(project)
+    options = {"commit_hash": "HEAD"} if diff_only else {}
+
+    async with _server(project) as server:
+        answer = await _research(server, **options)
+
+    expected = EMPTY_RESEARCH_ANSWER
+    if not diff_only:
+        expected = f"{WARNING}{EMPTY_REALTIME_DISABLED}\n\n{expected}"
+    assert answer == expected
+
+
+async def test_mcp_semantic_search_of_empty_diff_ignores_empty_index(project):
+    _commit_empty_git_diff(project)
+
+    async with _server(project) as server:
+        answer = await _search(
+            server, "semantic", commit_range="HEAD~1..HEAD", vector_source="diff"
+        )
+
+    assert answer == NO_RESULTS
+
+
+@pytest.mark.parametrize(
+    ("populated", "zero_stats", "single_hop"),
+    [
+        pytest.param(False, False, False, id="empty"),
+        pytest.param(True, False, False, id="filled"),
+        pytest.param(True, True, False, id="filled-zero-stats"),
+        pytest.param(False, False, True, id="single-hop-last-n-zero"),
+    ],
+)
+async def test_cli_search_miss_warns_only_for_an_empty_index(
+    project, monkeypatch, capsys, populated, zero_stats, single_hop
+):
+    async with _server(project) as server:
+        if populated:
+            await _seed(server)
+    if zero_stats:
+        _zero_global_stats(monkeypatch)
+    capsys.readouterr()
+
+    await _cli_search(
+        project,
+        regex=not single_hop,
+        single_hop=single_hop,
+        query=MISSING_QUERY,
+        last_n_commits=0 if single_hop else None,
+    )
+
+    output = capsys.readouterr().out
+    search_type = "semantic" if single_hop else "regex"
+    assert f"No results found for {search_type} search: '{MISSING_QUERY}'" in output
+    if populated:
+        assert WARNING not in output
+    else:
+        assert f"{WARNING}{EMPTY_CLI}" in output
+        assert output.index(EMPTY_CLI) < output.index("No results found")
+
+
+@pytest.mark.parametrize("diff_only", [False, True], ids=["index", "commit-hash"])
+async def test_cli_research_warns_only_when_it_reads_the_empty_index(
+    project, monkeypatch, capsys, diff_only
+):
+    if diff_only:
+        _commit_empty_git_diff(project)
+    async with _server(project):
+        pass
+    monkeypatch.setenv("CHUNKHOUND_QUICKRESEARCH_QUIET", "1")
+    args = argparse.Namespace(
+        verbose=False,
+        query="What does alpha do?",
+        path_filter=None,
+        previous_query=None,
+        commit_hash="HEAD" if diff_only else None,
+    )
+    capsys.readouterr()
+
+    with _close_cli_databases():
+        await research_command(args, project)
+
+    expected = EMPTY_RESEARCH_ANSWER.rstrip()
+    if not diff_only:
+        expected = f"{WARNING}{EMPTY_CLI}\n\n{expected}"
+    assert capsys.readouterr().out.strip() == expected
 
 
 async def test_02_scan_timeout_warns_above_hits_until_repaired(project, monkeypatch):
@@ -449,18 +761,31 @@ async def test_05_failed_scan_survives_retry_and_research_keeps_before(project, 
         _source(project, "extra.py")
         coordinator = _services(server).indexing_coordinator
 
-        async def fail_compaction():
-            return {"status": "error", "error": "forced compaction failure"}
+        failure = "forced compaction failure\nsecond line of the scan error"
+
+        async def fail_compaction() -> dict[str, str]:
+            return {"status": "error", "error": failure}
 
         with monkeypatch.context() as patch:
             patch.setattr(coordinator, "compact_database_with_metrics", fail_compaction)
             with pytest.raises(RuntimeError) as failed:
                 await _scan(server)
-        assert "forced compaction failure" in str(failed.value)
-        assert SCAN in await _search(server)
+        first_line, second_line = failure.splitlines()
+        assert failure in str(failed.value)
+        status = json.loads(await _call(server, "daemon_status"))
+        assert status["scan_progress"]["scan_error"] == str(failed.value)
+        notice = WARNING + SCAN
+        hit = await _search(server)
+        assert hit.split("\n\n", 1)[0] == notice and "good.py" in hit
+        assert first_line not in hit and second_line not in hit
+        assert await _search(server, query=MISSING_QUERY) == f"{notice}\n\n{NO_RESULTS}"
 
         async with _hold_discovery(server, monkeypatch) as (resume, retry):
-            assert SCAN in await _search(server)
+            hit = await _search(server)
+            assert hit.split("\n\n", 1)[0] == notice and "good.py" in hit
+            assert first_line not in hit and second_line not in hit
+            miss = await _search(server, query=MISSING_QUERY)
+            assert miss == f"{notice}\n\n{NO_RESULTS}"
             model = server.llm_manager.get_synthesis_provider()
 
             async def finish_retry():
@@ -472,6 +797,8 @@ async def test_05_failed_scan_survives_retry_and_research_keeps_before(project, 
             assert answer.startswith(WARNING + SCAN)
             assert ANSWER in answer
         assert SCAN not in await _research(server)
+        assert WARNING not in await _search(server)
+        assert await _search(server, query=MISSING_QUERY) == NO_RESULTS
 
 
 @pytest.mark.parametrize("error", ["parse error", TIMEOUT])
@@ -946,21 +1273,41 @@ _UNKNOWN_STARTUP = IndexGapSnapshot(IndexGapState(started_empty=None), has_chunk
         pytest.param(_ACTIVE_FIRST_SCAN, _COMPLETE, [FIRST_NOTICE], id="scan-finishes"),
         pytest.param(_EMPTY_AFTER_SCAN, _COMPLETE, [], id="already-scanned"),
         pytest.param(
+            IndexGapSnapshot(IndexGapState(started_empty=False), has_chunks=False),
+            _COMPLETE,
+            [FIRST_NOTICE],
+            id="before-recording-startup",
+        ),
+        pytest.param(
+            IndexGapSnapshot(
+                IndexGapState(started_empty=False, scan_succeeded=True), has_chunks=False
+            ),
+            _COMPLETE,
+            [],
+            id="already-scanned-without-recording-startup",
+        ),
+        pytest.param(
+            IndexGapSnapshot(IndexGapState(started_empty=None), has_chunks=False),
+            _COMPLETE,
+            [CHECK],
+            id="unknown-startup-before-chunks",
+        ),
+        pytest.param(
             _EMPTY_FIRST_BUILD,
             _EMPTY_FIRST_BUILD,
-            ["The index is empty; run `chunkhound index` if it stays empty."],
+            [EMPTY_CLI],
             id="still-empty",
         ),
         pytest.param(
             _ACTIVE_FIRST_SCAN,
             _ACTIVE_FIRST_SCAN,
-            ["The index is still being built."],
+            [BUILDING],
             id="still-building",
         ),
         pytest.param(
             _EMPTY_AFTER_SCAN,
             _EMPTY_AFTER_SCAN,
-            ["The index holds no searchable content."],
+            [NO_CONTENT],
             id="still-no-searchable-content",
         ),
         pytest.param(

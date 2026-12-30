@@ -44,6 +44,11 @@ from chunkhound.services.directory_indexing_service import (
     DirectoryIndexingService,
 )
 from chunkhound.services.embedding_service import best_effort_embedding_result
+from chunkhound.services.index_gaps import (
+    EMPTY_INDEX_READ_ONLY,
+    EMPTY_INDEX_REALTIME_DISABLED,
+    EMPTY_INDEX_SERVER,
+)
 from chunkhound.services.realtime import RealtimeStartupStatusTracker
 from chunkhound.services.realtime.service import RealtimeIndexingService
 from chunkhound.utils import work_lock
@@ -502,6 +507,15 @@ class MCPServerBase(ABC):
                     db_path=db_path,
                     config=self.config,
                     embedding_manager=self.embedding_manager,
+                )
+
+                empty_index_advice: str = EMPTY_INDEX_SERVER
+                if self.config.database.read_only:
+                    empty_index_advice = EMPTY_INDEX_READ_ONLY
+                elif not self.config.mcp.realtime_indexing:
+                    empty_index_advice = EMPTY_INDEX_REALTIME_DISABLED
+                self.services.indexing_coordinator.index_gaps.empty_index_advice = (
+                    empty_index_advice
                 )
 
                 # Determine target path for scanning and watching
