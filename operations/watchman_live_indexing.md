@@ -288,8 +288,8 @@ During an incident, confirm that:
 The Linux and Windows native Watchman rollout is gated on all of the following:
 
 1. The `watchman-runtime-validation` job in
-   `.github/workflows/ci.yml` is green on `ubuntu-latest` and
-   `windows-latest`.
+   `.github/workflows/ci.yml` is green on `ubuntu-26.04` and
+   `windows-2025`.
    - Each host-native lane builds its own wheel, proves host-native runtime
      resources, and proves installed-wheel live indexing for that host.
    - The downstream aggregate `watchman-rollout-gate` lane downloads both

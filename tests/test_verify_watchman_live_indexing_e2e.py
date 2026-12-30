@@ -63,7 +63,7 @@ def test_rollout_gate_workflow_runs_single_aggregate_fallback_proof() -> None:
     runtime_legs = expand_ci_matrix(
         jobs["watchman-runtime-validation"], "workflow_dispatch"
     )
-    assert {leg["os"] for leg in runtime_legs} == {"ubuntu-latest", "windows-latest"}
+    assert {leg["os"] for leg in runtime_legs} == {"ubuntu-26.04", "windows-2025"}
 
     rollout_gate = jobs["watchman-rollout-gate"]
     assert rollout_gate.get("needs") == "watchman-runtime-validation"
@@ -72,7 +72,7 @@ def test_rollout_gate_workflow_runs_single_aggregate_fallback_proof() -> None:
         "fallback proof is intentionally platform-neutral and not matrixed"
     )
     runs_on = rollout_gate["runs-on"]
-    assert runs_on == "ubuntu-latest", (
+    assert runs_on == "ubuntu-26.04", (
         f"rollout gate should run on a single aggregate host, got {runs_on}"
     )
 

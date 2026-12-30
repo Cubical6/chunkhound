@@ -629,7 +629,7 @@ class TestDocsVersionWorkflowContract:
         job = _job(".github/workflows/ci.yml", "site-build-validation")
         steps = cast(list[dict[str, Any]], job["steps"])
 
-        assert job["runs-on"] == "ubuntu-latest"
+        assert job["runs-on"] == "ubuntu-26.04"
         assert "strategy" not in job
         assert not any(
             str(step.get("uses", "")).startswith("actions/upload-artifact@")
@@ -639,9 +639,9 @@ class TestDocsVersionWorkflowContract:
     def test_site_tests_job_runs_on_linux_only(self) -> None:
         job = _job(".github/workflows/ci.yml", "site-tests")
 
-        assert job["strategy"]["matrix"]["os"] == ["ubuntu-latest"]
+        assert job["strategy"]["matrix"]["os"] == ["ubuntu-26.04"]
         assert {e["os"] for e in job["strategy"]["matrix"]["include"]} == {
-            "ubuntu-latest"
+            "ubuntu-26.04"
         }
 
     def test_publish_site_build_job_uses_shared_action_and_uploads_pages(self) -> None:

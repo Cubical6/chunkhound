@@ -1357,12 +1357,13 @@ class MCPServerBase(ABC):
         return future
 
     def _quiesce_database_work(self) -> None:
-        """Refuse new connects and compactions, and cancel scans."""
+        """Refuse new database work and request cancellation of active runs."""
         self._provider_connects_refused = True
         if self.services is not None:
             self.services.provider.refuse_new_compactions()
         if self.realtime_indexing is not None:
             self.realtime_indexing.refuse_new_resyncs()
+            self.realtime_indexing.request_rust_consumer_stop()
         for task in (self._deferred_start_task, self._scan_task):
             if task is not None and not task.done() and not task.cancelling():
                 task.cancel()
@@ -1374,6 +1375,12 @@ class MCPServerBase(ABC):
         """
         self._quiesce_database_work()
         await self._wait_for_database_owners()
+        # Quiesce closed consumer admission. The provider flag ends before
+        # reconnect and is never set for folder reads; wait for either owner,
+        # but not for callbacks that can no longer reach the database.
+        realtime = self.realtime_indexing
+        while realtime is not None and realtime.rust_consumer_owns_database():
+            await asyncio.sleep(0.1)
         while not work_lock.close_if_idle():
             await asyncio.sleep(0.1)
 
@@ -1401,11 +1408,17 @@ class MCPServerBase(ABC):
     async def cleanup(self) -> None:
         """Clean up resources and start at most one provider close attempt.
 
-        The timeout only bounds how long each cleanup call waits. A blocking
-        synchronous provider close keeps running on its daemon thread, and later
-        cleanup calls reuse that same in-flight attempt instead of starting a
-        second one.
+        The provider-close timeout does not bound the database owner drain.
+        A blocking provider close keeps running on its daemon thread, and later
+        cleanup calls reuse that in-flight attempt rather than starting another.
         """
+        # Stdio and HTTP reach cleanup without the daemon's pre-cleanup drain.
+        if (
+            self.realtime_indexing is not None
+            and self.config.indexing.realtime_consumer == "rust"
+        ):
+            await self._drain_database_work()
+
         if (
             self._deferred_start_task is not None
             and not self._deferred_start_task.done()

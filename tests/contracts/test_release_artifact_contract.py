@@ -377,14 +377,14 @@ def test_release_workflows_keep_native_first_and_isolate_alpha_approvals():
             " }}"
         )
     assert jobs["build-native-wheel"]["strategy"]["matrix"]["os"] == [
-        "ubuntu-latest",
+        "ubuntu-26.04",
         "ubuntu-24.04-arm",
-        "macos-latest",
-        "windows-latest",
+        "macos-26",
+        "windows-2025",
     ]
     assert jobs["build-runtime-wheels"]["strategy"]["matrix"]["os"] == [
-        "ubuntu-latest",
-        "windows-latest",
+        "ubuntu-26.04",
+        "windows-2025",
     ]
     stable = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())
     assert stable[True] == {"release": {"types": ["published"]}}

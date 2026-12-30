@@ -23,20 +23,20 @@ defaults:
 jobs:
   version:
     if: github.repository != 'chunkhound/chunkhound'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     outputs:
       version: ${{ steps.version.outputs.version }}
       cargo_version: ${{ steps.version.outputs.cargo_version }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           fetch-depth: 0
       - name: Fetch upstream version tags (runner only)
         run: |
           set -euo pipefail
           git fetch --no-tags https://github.com/chunkhound/chunkhound.git '+refs/tags/v*:refs/tags/v*'
-      - uses: astral-sh/setup-uv@v3
+      - uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
       - name: Derive hatch-vcs default version and Cargo SemVer
         id: version
         run: |
@@ -84,19 +84,19 @@ jobs:
   python-wheels:
     if: github.repository != 'chunkhound/chunkhound'
     needs: version
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 25
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           fetch-depth: 0
       - name: Fetch upstream version tags (runner only)
         run: |
           set -euo pipefail
           git fetch --no-tags https://github.com/chunkhound/chunkhound.git '+refs/tags/v*:refs/tags/v*'
-      - uses: astral-sh/setup-uv@v3
+      - uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
       - name: Build Linux and portable Python wheels
         run: |
           set -euo pipefail
@@ -123,7 +123,7 @@ jobs:
               lines.append(line)
           Path('python-wheels/constraints.txt').write_text('\n'.join(lines) + '\n')
           PY
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: fork-python-wheels
           path: python-wheels/
@@ -138,19 +138,19 @@ jobs:
       fail-fast: false
       matrix:
         # Free public-repo Intel runner; retirement planned for fall 2027.
-        os: [ubuntu-latest, macos-15-intel]
+        os: [ubuntu-26.04, macos-15-intel]
     env:
       VERSION: ${{ needs.version.outputs.version }}
       CARGO_VERSION: ${{ needs.version.outputs.cargo_version }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           fetch-depth: 0
       - name: Fetch upstream version tags (runner only)
         run: |
           set -euo pipefail
           git fetch --no-tags https://github.com/chunkhound/chunkhound.git '+refs/tags/v*:refs/tags/v*'
-      - uses: astral-sh/setup-uv@v3
+      - uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
       - name: Patch exactly one package version
         run: |
           set -euo pipefail
@@ -196,7 +196,7 @@ jobs:
           pattern = r'manylinux_2_31_x86_64' if os.environ['RUNNER_OS'] == 'Linux' else r'macosx_\d+_\d+_x86_64'
           assert re.fullmatch(pattern, tag), name
           PY
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: fork-native-${{ matrix.os }}
           path: native-wheels/*.whl
@@ -210,17 +210,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15-intel]
+        os: [ubuntu-26.04, macos-15-intel]
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v6
-      - uses: astral-sh/setup-uv@v3
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: fork-python-wheels
           path: artifacts/python
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: fork-native-${{ matrix.os }}
           path: artifacts/native
@@ -259,7 +259,7 @@ jobs:
       github.ref == 'refs/heads/main' &&
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     needs: [version, verify]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     permissions:
       contents: write
@@ -273,14 +273,14 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           fetch-depth: 0
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: fork-*
           path: artifacts
-      - uses: astral-sh/setup-uv@v3
+      - uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
       - name: Assemble archives and integrity manifest in a clean directory
         run: |
           set -euo pipefail
@@ -313,7 +313,7 @@ jobs:
               assert len(matches) == 1, (pattern, matches)
               return matches[0]
 
-          for platform, runner in [('linux', 'ubuntu-latest'), ('macos', 'macos-15-intel')]:
+          for platform, runner in [('linux', 'ubuntu-26.04'), ('macos', 'macos-15-intel')]:
               files = [one(f'fork-python-wheels/{platform}/*.whl'), one(f'fork-native-{runner}/*.whl')]
               if platform == 'linux':
                   files.append(one('fork-python-wheels/constraints.txt'))
