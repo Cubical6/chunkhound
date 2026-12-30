@@ -428,6 +428,7 @@ def _bases_by_line(
 @dataclass(frozen=True)
 class _PhpPart:
     line: int
+    end: int
     text: str
     item: PhpImport | None
     block: int | None
@@ -445,15 +446,11 @@ class _PhpSource:
 
 def _php_parts(site: _Import) -> list[tuple[str, PhpImport | None]]:
     """Pair each resolver statement with its parsed binding, if recognized."""
-    parts = _import_parts(Language.PHP, site.text)
-    items = (
-        imports_from_statement(site.text)
-        if site.text.lstrip()[:3].lower() == "use"
-        else []
-    )
-    if items:
-        return [(part, item) for part, item in zip(parts, items, strict=True)]
-    return [(part, None) for part in parts]
+    if site.text.lstrip()[:3].lower() == "use":
+        items = imports_from_statement(site.text)
+        if items:
+            return [(item.canonical_statement(), item) for item in items]
+    return [(part, None) for part in _import_parts(Language.PHP, site.text)]
 
 
 def _prepare_php_parts(
@@ -485,7 +482,7 @@ def _prepare_php_parts(
                 names = bound_names(Language.PHP, text)
                 status_body = body
             status = _status(Language.PHP, site, names, status_body, set(), path)
-            prepared.append(_PhpPart(site.line, text, item, block, status))
+            prepared.append(_PhpPart(site.line, site.end, text, item, block, status))
     return prepared
 
 
@@ -544,7 +541,7 @@ def _php_references(
     declarations: dict[str, set[str]],
 ) -> list[Reference]:
     """Resolve PHP imports and usages by scope and kind after collecting all types."""
-    bindings: dict[tuple[int, ImportKind, str], _Binding] = {}
+    bindings: dict[tuple[int, ImportKind, str], tuple[_Binding, int]] = {}
     references = []
     for part in php.parts:
         item, block = part.item, part.block
@@ -569,20 +566,29 @@ def _php_references(
                 )
             )
         if item is not None and block is not None and len(targets) == 1:
-            bindings[block, item.kind, item.alias] = _Binding(targets[0], part.status)
+            bindings[block, item.kind, item.alias] = (
+                _Binding(targets[0], part.status),
+                part.end,
+            )
     for index, uses in enumerate(php.uses_by_block):
         for use in uses:
-            binding = bindings.get((index, use.kind, use.alias))
-            if binding is not None:
-                references.append(
-                    _reference(
-                        php.source.relative,
-                        use.line,
-                        binding.target,
-                        use.relation,
-                        binding.status,
-                    )
+            resolved = bindings.get((index, use.kind, use.alias))
+            if resolved is None:
+                continue
+            binding, import_end = resolved
+            if use.start < import_end:
+                continue
+            if use.qualified and not binding.target.startswith("package:"):
+                continue
+            references.append(
+                _reference(
+                    php.source.relative,
+                    use.line,
+                    binding.target,
+                    use.relation,
+                    binding.status,
                 )
+            )
     return references
 
 

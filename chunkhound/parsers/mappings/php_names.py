@@ -16,6 +16,11 @@ _DECLARATIONS: dict[str, DeclarationKind] = {
     "trait_declaration": "trait",
     "enum_declaration": "enum",
 }
+_NAME_QUERY = tree_sitter.Query(
+    _PHP,
+    "[(class_declaration) (interface_declaration) (trait_declaration) "
+    "(enum_declaration) (namespace_use_declaration)] @name",
+)
 _STATEMENT_BLOCKS = frozenset(
     {
         "program",
@@ -59,6 +64,13 @@ class PhpImport:
     kind: ImportKind
     line: int
     namespace_block: int
+
+    def canonical_statement(self) -> str:
+        """Render a single binding for text-based import resolvers."""
+        qualifier = f"{self.kind} " if self.kind != "class" else ""
+        local_name = self.full_name.rsplit("\\", 1)[-1]
+        alias = f" as {self.alias}" if self.alias != local_name else ""
+        return f"use {qualifier}{self.full_name}{alias};"
 
 
 def class_name_key(name: str) -> str:
@@ -133,12 +145,18 @@ def _import_name(
 
 
 def _import_list(
-    tokens: list[tree_sitter.Node], line: int, block: int
+    tokens: list[tree_sitter.Node], node: tree_sitter.Node, block: int
 ) -> list[PhpImport]:
     """Resolve shared prefixes and qualifiers while rejecting malformed lists."""
-    if len(tokens) < 3 or tokens[0].type != "use" or tokens[-1].type != ";":
+    if len(tokens) < 2 or tokens[0].type != "use":
         return []
-    tokens = tokens[1:-1]
+    if tokens[-1].type == ";":
+        tokens = tokens[1:-1]
+    elif node.has_error:
+        return []
+    else:
+        tokens = tokens[1:]
+    line = node.start_point.row + 1
     default_kind = _import_kind(tokens)
     if default_kind != "class":
         tokens = tokens[1:]
@@ -175,33 +193,46 @@ def _import_list(
     return imports
 
 
-def _block_names(
-    node: tree_sitter.Node,
-    namespace: str,
-    block: int,
-    declarations: list[PhpDeclaration],
-    imports: list[PhpImport],
-) -> None:
-    """Append names found within a single namespace scope."""
-    stack = [node]
-    while stack:
-        current = stack.pop()
-        node_type = current.type
-        kind = _DECLARATIONS.get(node_type)
-        if kind is not None:
-            name = current.child_by_field_name("name")
-            if name is not None and (local_name := _identifier(name)):
-                full_name = f"{namespace}\\{local_name}" if namespace else local_name
-                declarations.append(
-                    PhpDeclaration(kind, full_name, current.start_point.row + 1)
-                )
-        elif node_type == "namespace_use_declaration":
-            imports.extend(
-                _import_list(_leaves(current), current.start_point.row + 1, block)
-            )
-        elif node_type in _STATEMENT_BLOCKS:
-            # Stay in statement scope to exclude function and expression internals.
-            stack.extend(reversed(current.named_children))
+def _in_import_scope(node: tree_sitter.Node, root: tree_sitter.Node) -> bool:
+    """Keep imports in file and namespace statement blocks, not function bodies."""
+    while (parent := node.parent) is not None:
+        if parent == root:
+            return True
+        if parent.type == "namespace_definition":
+            return parent.parent == root and parent.child_by_field_name("body") == node
+        if parent.type not in _STATEMENT_BLOCKS:
+            return False
+        node = parent
+    return False
+
+
+def _inside_error(node: tree_sitter.Node) -> bool:
+    """Check whether recovery syntax encloses a declaration."""
+    while (parent := node.parent) is not None:
+        if parent.is_error:
+            return True
+        node = parent
+    return False
+
+
+def _is_compiler_halt(statement: tree_sitter.Node) -> bool:
+    """Recognize the standalone directive that starts uninterpreted data."""
+    expression = statement.named_child(0)
+    if expression is None or expression.type != "function_call_expression":
+        return False
+    name = expression.child_by_field_name("function")
+    if (
+        name is None
+        or name.type != "name"
+        or (name.text or b"").lower() != b"__halt_compiler"
+    ):
+        return False
+    arguments = expression.child_by_field_name("arguments")
+    return (
+        not statement.has_error
+        and arguments is not None
+        and all(child.type == "comment" for child in arguments.named_children)
+    )
 
 
 def names_from_tree(
@@ -210,19 +241,45 @@ def names_from_tree(
     """Return declared types and individual imports in source order."""
     declarations: list[PhpDeclaration] = []
     imports: list[PhpImport] = []
+    nodes = tree_sitter.QueryCursor(_NAME_QUERY).captures(root).get("name", [])
+    code_end = root.end_byte
+    for node in root.named_children:
+        node_type = node.type
+        if node_type == "namespace_definition":
+            nodes.append(node)
+        elif node_type == "expression_statement" and _is_compiler_halt(node):
+            code_end = node.end_byte
+            break
+    damaged = root.has_error
     block = 0
     namespace = ""
-    for node in root.named_children:
-        if node.type != "namespace_definition":
-            _block_names(node, namespace, block, declarations, imports)
+    scope_end = root.end_byte
+    for node in sorted(nodes, key=lambda node: node.start_byte):
+        if node.start_byte >= code_end:
+            break
+        if node.type == "namespace_definition":
+            block += 1
+            name = node.child_by_field_name("name")
+            namespace = _qualified_name(_leaves(name)) if name is not None else ""
+            body = node.child_by_field_name("body")
+            scope_end = body.end_byte if body is not None else root.end_byte
             continue
-        block += 1
-        name = node.child_by_field_name("name")
-        namespace = _qualified_name(_leaves(name)) if name is not None else ""
-        body = node.child_by_field_name("body")
-        if body is not None:
-            _block_names(body, namespace, block, declarations, imports)
+        if node.start_byte >= scope_end:
             namespace = ""
+        if node.type == "namespace_use_declaration":
+            if _in_import_scope(node, root):
+                imports.extend(_import_list(_leaves(node), node, block))
+            continue
+        if damaged and _inside_error(node):
+            continue
+        name = node.child_by_field_name("name")
+        if name is not None and (local_name := _identifier(name)):
+            full_name = f"{namespace}\\{local_name}" if namespace else local_name
+            declarations.append(
+                PhpDeclaration(
+                    _DECLARATIONS[node.type], full_name, node.start_point.row + 1
+                )
+            )
     return declarations, imports
 
 
@@ -235,15 +292,20 @@ def declarations_from_source(source: bytes) -> list[PhpDeclaration]:
 
 def _parse_use_statement(text: str) -> tree_sitter.Node | None:
     """Find an import node only when it is the entire statement supplied."""
+    # The closing tag can terminate the statement without being part of its node.
     try:
-        source = ("<?php " + text).encode("utf-8")
+        source = ("<?php " + text + " ?>").encode("utf-8")
     except UnicodeEncodeError:
         return None
     # A parser belongs to one call so concurrent callers never share mutable state.
     parser = tree_sitter.Parser(_PHP)
     root = parser.parse(source).root_node
     nodes = [node for node in root.children if node.type != "comment"]
-    if [node.type for node in nodes] != ["php_tag", "namespace_use_declaration"]:
+    if [node.type for node in nodes] != [
+        "php_tag",
+        "namespace_use_declaration",
+        "text_interpolation",
+    ]:
         return None
     return nodes[1]
 
@@ -253,7 +315,7 @@ def imports_from_statement(text: str) -> list[PhpImport]:
     node = _parse_use_statement(text)
     if node is None:
         return []
-    return _import_list(_leaves(node), node.start_point.row + 1, 0)
+    return _import_list(_leaves(node), node, 0)
 
 
 def split_use_statement(text: str) -> list[str] | None:
@@ -266,10 +328,4 @@ def split_use_statement(text: str) -> list[str] | None:
     tokens = _leaves(node)
     if not any(token.type in {"{", ","} for token in tokens):
         return None
-    parts = []
-    for item in _import_list(tokens, node.start_point.row + 1, 0):
-        qualifier = f"{item.kind} " if item.kind != "class" else ""
-        local_name = item.full_name.rsplit("\\", 1)[-1]
-        alias = f" as {item.alias}" if item.alias != local_name else ""
-        parts.append(f"use {qualifier}{item.full_name}{alias};")
-    return parts
+    return [item.canonical_statement() for item in _import_list(tokens, node, 0)]

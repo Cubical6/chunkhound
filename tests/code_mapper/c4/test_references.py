@@ -172,7 +172,7 @@ async def test_static_reference_rules(fixture_repo: Path) -> None:
             [
                 (2, "package:Other\\Foo", "call", "counts"),
                 (2, "package:Other\\Foo", "import", "counts"),
-                (2, "src/Task.php", "import", "counts"),
+                (2, "src/Task.php", "import", "unused"),
             ],
             ["Other\\Foo"],
             id="only-scoped-receiver-binds",
@@ -268,6 +268,44 @@ async def test_php_import_bindings_keep_independent_evidence(
         ),
         pytest.param(
             "a.php",
+            "use P\\Remote; new Remote;",
+            {
+                "y.php": "<?php namespace P; function f() { class Remote {} }",
+                "z.php": "<?php namespace P; class Remote {}",
+            },
+            [],
+            {},
+            id="function-declaration-makes-import-ambiguous",
+        ),
+        pytest.param(
+            "a.php",
+            "use P\\Remote; new Remote;",
+            {
+                "y.php": "<?php namespace P; f(function () { class Remote {} });",
+                "z.php": "<?php namespace P; class Remote {}",
+            },
+            [],
+            {},
+            id="closure-argument-declaration-makes-import-ambiguous",
+        ),
+        pytest.param(
+            "a.php",
+            "use P\\Remote; new Remote;",
+            {"y.php": "<?php namespace P; function f() { class Remote {} }"},
+            [(2, "y.php", "call", "counts"), (2, "y.php", "import", "counts")],
+            {},
+            id="unique-function-declaration",
+        ),
+        pytest.param(
+            "a.php",
+            "use P\\Remote; new Remote;",
+            {"y.php": "<?php namespace P; f(function () { class Remote {} });"},
+            [(2, "y.php", "call", "counts"), (2, "y.php", "import", "counts")],
+            {},
+            id="unique-closure-argument-declaration",
+        ),
+        pytest.param(
+            "a.php",
             "use N\\Task; new Task();",
             {"z.php": "<?php echo 'Task';"},
             [
@@ -294,6 +332,112 @@ async def test_php_import_bindings_keep_independent_evidence(
         ),
         pytest.param(
             "a.php",
+            "namespace App;\nQ\\f();\nuse P\\Q;",
+            {},
+            [(4, "package:P\\Q", "import", "counts")],
+            {"P\\Q": [("a.php", 4)]},
+            id="qualified-call-before-import",
+        ),
+        pytest.param(
+            "a.php",
+            "namespace App;\nnew Task();\nuse P\\Q\\Task;",
+            {},
+            [(4, "package:P\\Q", "import", "counts")],
+            {"P\\Q": [("a.php", 4)]},
+            id="constructor-before-import",
+        ),
+        pytest.param(
+            "a.php",
+            "namespace App;\nf();\nuse function P\\f;",
+            {},
+            [(4, "package:P\\f", "import", "counts")],
+            {"P\\f": [("a.php", 4)]},
+            id="function-before-import",
+        ),
+        pytest.param(
+            "a.php",
+            "namespace App;\nclass X extends Task {}\nuse P\\Q\\Task;",
+            {},
+            [(4, "package:P\\Q", "import", "counts")],
+            {"P\\Q": [("a.php", 4)]},
+            id="inheritance-before-import",
+        ),
+        pytest.param(
+            "a.php",
+            "use P\\Q; new Q\\Task();",
+            {},
+            [
+                (2, "package:P\\Q", "call", "counts"),
+                (2, "package:P\\Q", "import", "counts"),
+            ],
+            {"P\\Q": [("a.php", 2)]},
+            id="qualified-constructor-after-import-on-same-line",
+        ),
+        pytest.param(
+            "a.php",
+            "/* café */ f(); use function P\\f;f();",
+            {},
+            [
+                (2, "package:P\\f", "call", "counts"),
+                (2, "package:P\\f", "import", "counts"),
+            ],
+            {"P\\f": [("a.php", 2)]},
+            id="only-adjacent-function-after-import-on-same-line",
+        ),
+        pytest.param(
+            "a.php",
+            "use P\\Q;\nnew Q();\nnew Q\\Task();",
+            {
+                "src/Q.php": "<?php namespace P; class Q {}",
+                "composer.json": '{"autoload": {"psr-4": {"P\\\\": "src/"}}}',
+            },
+            [(2, "src/Q.php", "import", "counts"), (3, "src/Q.php", "call", "counts")],
+            {},
+            id="namespace-prefix-does-not-bind-to-composer-file",
+        ),
+        pytest.param(
+            "a.php",
+            "use P\\Q;\nnew Q\\Task();",
+            {
+                "src/Q/Task.php": "<?php namespace P\\Q; class Task {}",
+                "composer.json": '{"autoload": {"psr-4": {"P\\\\": "src/"}}}',
+            },
+            [
+                (2, "package:P\\Q", "import", "counts"),
+                (3, "package:P\\Q", "call", "counts"),
+            ],
+            {"P\\Q": [("a.php", 2)]},
+            id="namespace-alias-does-not-resolve-qualified-class-itself",
+        ),
+        pytest.param(
+            "a.php",
+            "use function P\\Q;\nQ\\f();",
+            {},
+            [(2, "package:P\\Q", "import", "unused")],
+            {"P\\Q": [("a.php", 2)]},
+            id="namespace-prefix-does-not-use-function-import",
+        ),
+        pytest.param(
+            "a.php",
+            "use P\\Q\\Task;\nfunction Task() {}",
+            {},
+            [(2, "package:P\\Q", "import", "unused")],
+            {"P\\Q": [("a.php", 2)]},
+            id="function-declaration-does-not-use-class-import",
+        ),
+        pytest.param(
+            "a.php",
+            "use P\\Q as R;\nR\\f();",
+            {},
+            [
+                (2, "package:P\\Q", "import", "counts"),
+                (3, "package:P\\Q", "call", "counts"),
+            ],
+            {"P\\Q": [("a.php", 2)]},
+            id="explicit-namespace-alias-keeps-original-package",
+        ),
+        pytest.param(
+            "a.php",
             "use function N\\Task; use const N\\VALUE; Task(); echo VALUE;",
             {"z.php": "<?php namespace N; class Task {} class VALUE {}"},
             [
@@ -314,6 +458,87 @@ async def test_php_import_bindings_keep_independent_evidence(
             ],
             {"Broken\\Thing": [("a.php", 2)], "Other\\Working": [("a.php", 4)]},
             id="malformed-use-keeps-legacy-import-evidence-only",
+        ),
+        pytest.param(
+            "a.php",
+            "use P\\Remote; new Remote;",
+            {
+                "y.php": "<?php __halt_compiler(); namespace P; "
+                "function f() { class Remote {} }",
+                "z.php": "<?php namespace P; class Remote {}",
+            },
+            [(2, "z.php", "call", "counts"), (2, "z.php", "import", "counts")],
+            {},
+            id="halt-ignores-nested-declaration-in-data",
+        ),
+        pytest.param(
+            "a.php",
+            "use P\\Remote; new Remote;",
+            {
+                "y.php": "<?php __halt_compiler(); namespace P; class Remote {}",
+                "z.php": "<?php namespace P; class Remote {}",
+            },
+            [(2, "z.php", "call", "counts"), (2, "z.php", "import", "counts")],
+            {},
+            id="halt-ignores-top-level-declaration-in-data",
+        ),
+        pytest.param(
+            "a.php",
+            "use P\\Remote; new Remote;",
+            {
+                "y.php": "<?php namespace P; __HALT_COMPILER(); class Remote {}",
+                "z.php": "<?php namespace P; class Remote {}",
+            },
+            [(2, "z.php", "call", "counts"), (2, "z.php", "import", "counts")],
+            {},
+            id="uppercase-halt-in-semicolon-namespace",
+        ),
+        pytest.param(
+            "a.php",
+            "use P\\Remote; new Remote;",
+            {
+                "y.php": "<?php namespace P; __halt_compiler() ?>\n"
+                "<?php class Remote {}",
+                "z.php": "<?php namespace P; class Remote {}",
+            },
+            [(2, "z.php", "call", "counts"), (2, "z.php", "import", "counts")],
+            {},
+            id="halt-terminated-by-closing-tag",
+        ),
+        pytest.param(
+            "a.php",
+            "use P\\Remote; new Remote;",
+            {"z.php": "<?php namespace P; class Remote {} __halt_compiler();"},
+            [(2, "z.php", "call", "counts"), (2, "z.php", "import", "counts")],
+            {},
+            id="declaration-before-halt-counts",
+        ),
+        pytest.param(
+            "a.php",
+            "use P\\Remote; new Remote;",
+            {
+                "z.php": "<?php namespace P; function f() { __halt_compiler(); } "
+                "class Remote {}",
+            },
+            [(2, "z.php", "call", "counts"), (2, "z.php", "import", "counts")],
+            {},
+            id="nested-halt-does-not-limit-declaration-scan",
+        ),
+        pytest.param(
+            "a.php",
+            "__halt_compiler();\nuse P\\Remote; new Remote;",
+            {"z.php": "<?php namespace P; class Remote {}"},
+            [(3, "z.php", "call", "counts"), (3, "z.php", "import", "counts")],
+            {},
+            id="halt-keeps-import-and-usage-sites-in-data",
+        ),
+        pytest.param(
+            "a.php",
+            "use P\\Remote; new Remote;",
+            {"z.php": "<?php namespace P; class Remote {} $x = ;"},
+            [(2, "z.php", "call", "counts"), (2, "z.php", "import", "counts")],
+            {},
+            id="declaration-outside-error-counts",
         ),
         pytest.param(
             "a.php",
@@ -350,6 +575,91 @@ async def test_php_class_imports_resolve_against_scanned_files(
     assert all(r.from_file == entry and r.relation is None for r in scan.references)
     assert [(r.line, r.to, r.kind, r.status) for r in scan.references] == rows
     assert scan.external_sites == external
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("body", "other_files", "rows", "external"),
+    [
+        pytest.param(
+            "<?php use P\\Q\\{Task, Other} ?>\n<?php new Task ?>",
+            {},
+            [
+                (1, "package:P\\Q", "import", "counts"),
+                (1, "package:P\\Q", "import", "unused"),
+                (2, "package:P\\Q", "call", "counts"),
+            ],
+            {"P\\Q": [("a.php", 1)]},
+            id="group",
+        ),
+        pytest.param(
+            "<?php use P\\Remote ?>\n<?php new Remote ?>",
+            {"z.php": "<?php namespace P; class Remote {}"},
+            [(1, "z.php", "import", "counts"), (2, "z.php", "call", "counts")],
+            {},
+            id="local-class",
+        ),
+        pytest.param(
+            "<?php use function P\\f ?>\n<?php f();",
+            {},
+            [
+                (1, "package:P\\f", "import", "counts"),
+                (2, "package:P\\f", "call", "counts"),
+            ],
+            {"P\\f": [("a.php", 1)]},
+            id="function",
+        ),
+        pytest.param(
+            "<?php use P\\Q\\Task as Run // comment ?>\n<?php new Run ?>",
+            {},
+            [
+                (1, "package:P\\Q", "import", "counts"),
+                (2, "package:P\\Q", "call", "counts"),
+            ],
+            {"P\\Q": [("a.php", 1)]},
+            id="aliased-class-with-line-comment",
+        ),
+    ],
+)
+async def test_php_closing_tag_terminates_import(
+    tmp_path: Path,
+    body: str,
+    other_files: dict[str, str],
+    rows: list[tuple[int, str, ReferenceKind, ReferenceStatus]],
+    external: dict[str, list[tuple[str, int]]],
+) -> None:
+    for name, content in other_files.items():
+        (tmp_path / name).write_text(content, encoding="utf-8")
+    (tmp_path / "a.php").write_text(body, encoding="utf-8")
+
+    scan = await scan_references(project_root=tmp_path, files=["a.php", *other_files])
+
+    assert [(r.line, r.to, r.kind, r.status) for r in scan.references] == rows
+    assert scan.external_sites == external
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("statement", "call", "line"),
+    [
+        pytest.param(r"USE V\W\Tosk;", "new Tosk;", 3, id="uppercase-class-use"),
+        pytest.param(r"use /* x */ V\W\Tosk;", "new Tosk;", 3, id="block-comment"),
+        pytest.param("use # x\nV\\W\\Tosk;", "new Tosk;", 4, id="hash-comment"),
+        pytest.param(r"USE FUNCTION V\W\f;", "f();", 3, id="uppercase-function-use"),
+    ],
+)
+async def test_php_external_package_uses_parsed_spelling(
+    tmp_path: Path, statement: str, call: str, line: int
+) -> None:
+    (tmp_path / "a.php").write_text(f"<?php\n{statement}\n{call}", encoding="utf-8")
+
+    scan = await scan_references(project_root=tmp_path, files=["a.php"])
+
+    assert [(r.line, r.to, r.kind, r.status) for r in scan.references] == [
+        (2, "package:V\\W", "import", "counts"),
+        (line, "package:V\\W", "call", "counts"),
+    ]
+    assert scan.external_sites == {"V\\W": [("a.php", 2)]}
 
 
 @pytest.mark.asyncio
@@ -416,6 +726,30 @@ async def test_php_declarations_count_distinct_real_files_inside_project(
             id="implements",
         ),
         pytest.param(
+            "$x = new class extends Task {};",
+            ("counts", "unused", "unused"),
+            [(5, "package:Demo\\Task", "inherit", "counts")],
+            id="anonymous-extends",
+        ),
+        pytest.param(
+            "new class implements Task {};",
+            ("counts", "unused", "unused"),
+            [(5, "package:Demo\\Task", "inherit", "counts")],
+            id="anonymous-implements",
+        ),
+        pytest.param(
+            "$x = new #[A] class\n    extends Task {};",
+            ("counts", "unused", "unused"),
+            [(5, "package:Demo\\Task", "inherit", "counts")],
+            id="anonymous-attribute-and-multiline-base",
+        ),
+        pytest.param(
+            "$x = new #[A]\n    class\n    extends Task {};",
+            ("counts", "unused", "unused"),
+            [(6, "package:Demo\\Task", "inherit", "counts")],
+            id="anonymous-inheritance-cites-class-keyword-not-attribute",
+        ),
+        pytest.param(
             "class X\n    extends Task {}",
             ("counts", "unused", "unused"),
             [(5, "package:Demo\\Task", "inherit", "counts")],
@@ -472,20 +806,83 @@ async def test_php_declarations_count_distinct_real_files_inside_project(
         pytest.param(
             r"Task\Sub::run();",
             ("counts", "unused", "unused"),
-            [],
-            id="namespace-prefix-class-status-only",
+            [(5, "package:Demo\\Task", "call", "counts")],
+            id="namespace-alias-static-call-uses-class-table",
         ),
         pytest.param(
             "$o->Task();",
-            ("counts", "counts", "counts"),
+            ("unused", "unused", "unused"),
             [],
-            id="member-call-text-only",
+            id="member-call-name-is-not-an-import-use",
         ),
         pytest.param(
             "Foo::Task();",
+            ("unused", "unused", "unused"),
+            [],
+            id="static-member-name-is-not-an-import-use",
+        ),
+        pytest.param(
+            "$o?->Task();",
+            ("unused", "unused", "unused"),
+            [],
+            id="nullsafe-member-call",
+        ),
+        pytest.param(
+            "$o->Task;", ("unused", "unused", "unused"), [], id="property-access"
+        ),
+        pytest.param(
+            "Foo::Task;", ("unused", "unused", "unused"), [], id="class-constant-access"
+        ),
+        pytest.param(
+            "Foo::{Task};",
+            ("unused", "unused", "counts"),
+            [],
+            id="dynamic-class-constant",
+        ),
+        pytest.param(
+            "$o->{Task}();",
+            ("unused", "unused", "counts"),
+            [],
+            id="dynamic-member-call",
+        ),
+        pytest.param(
+            "Foo::{Task}();",
+            ("unused", "unused", "counts"),
+            [],
+            id="dynamic-static-call",
+        ),
+        pytest.param(
+            "f(Task: 1);", ("unused", "unused", "unused"), [], id="named-argument"
+        ),
+        pytest.param(
+            "class X { function Task() {} }",
+            ("unused", "unused", "unused"),
+            [],
+            id="method-declaration",
+        ),
+        pytest.param(
+            "enum E { case Task; }", ("unused", "unused", "unused"), [], id="enum-case"
+        ),
+        pytest.param(
+            "class X { use A { foo as Task; } }",
+            ("unused", "unused", "unused"),
+            [],
+            id="trait-alias",
+        ),
+        pytest.param(
+            "goto Task; Task:", ("unused", "unused", "unused"), [], id="goto-label"
+        ),
+        pytest.param(
+            'echo "$o->Task";',
             ("counts", "counts", "counts"),
             [],
-            id="static-member-text-only",
+            id="interpolated-member",
+        ),
+        pytest.param(
+            "$out = `echo $o->Task`;",
+            ("counts", "counts", "counts"),
+            [],
+            id="backtick-interpolated-member",
         ),
         pytest.param(
             "echo Task;", ("unused", "unused", "counts"), [], id="bare-constant"
@@ -547,6 +944,42 @@ async def test_php_usage_matches_only_the_right_name_kind(
         "Lib\\invoke": [("a.php", 3)],
         "Lib\\VALUE": [("a.php", 4)],
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("code", "status", "relation"),
+    [
+        pytest.param(r"new Q\Task();", "counts", "call", id="constructor"),
+        pytest.param(r"new Q\R\Task();", "counts", "call", id="deeper-constructor"),
+        pytest.param(r"Q\Task::run();", "counts", "call", id="static-call"),
+        pytest.param(r"Q\f();", "counts", "call", id="function-call"),
+        pytest.param(r"class X extends Q\Task {}", "counts", "inherit", id="extends"),
+        pytest.param(
+            r"class X implements Q\Task {}", "counts", "inherit", id="implements"
+        ),
+        pytest.param(
+            r"new class extends Q\Task {};", "counts", "inherit", id="anonymous-extends"
+        ),
+        pytest.param(r"new \Q\Task();", "unused", None, id="absolute-name"),
+        pytest.param(r"new namespace\Q\Task();", "unused", None, id="relative-name"),
+        pytest.param(r"new Sub\Q();", "unused", None, id="alias-is-not-the-prefix"),
+    ],
+)
+async def test_php_namespace_aliases_reference_external_package(
+    tmp_path: Path, code: str, status: ReferenceStatus, relation: ReferenceKind | None
+) -> None:
+    (tmp_path / "a.php").write_text(f"<?php\nuse P\\Q;\n{code}", encoding="utf-8")
+    expected: list[tuple[int, str, ReferenceKind, ReferenceStatus]] = [
+        (2, "package:P\\Q", "import", status)
+    ]
+    if relation is not None:
+        expected.append((3, "package:P\\Q", relation, "counts"))
+
+    scan = await scan_references(project_root=tmp_path, files=["a.php"])
+
+    assert [(r.line, r.to, r.kind, r.status) for r in scan.references] == expected
+    assert scan.external_sites == {"P\\Q": [("a.php", 2)]}
 
 
 @pytest.mark.asyncio

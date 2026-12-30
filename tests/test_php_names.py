@@ -128,6 +128,15 @@ def test_braced_namespaces_scope_conditional_classes_and_imports() -> None:
             [(r"A\Function\X", "X", "class"), (r"A\List", "List", "class")],
         ),
         (r"use Legacy_Task;", [("Legacy_Task", "Legacy_Task", "class")]),
+        pytest.param(r"use A\{B}", [(r"A\B", "B", "class")], id="implicit-group-end"),
+        pytest.param(
+            r"use A\B // c", [(r"A\B", "B", "class")], id="implicit-end-line-comment"
+        ),
+        pytest.param(
+            r"use A\{B, C} /* c */",
+            [(r"A\B", "B", "class"), (r"A\C", "C", "class")],
+            id="implicit-group-end-block-comment",
+        ),
         pytest.param(
             "use A\\{ // c, d;\n B,\n # {x}\n C };",
             [(r"A\B", "B", "class"), (r"A\C", "C", "class")],
@@ -151,31 +160,40 @@ def test_use_yields_individual_names_aliases_and_kinds(
         r"use A\{B C};",
         r"use A\{};",
         r"use A\{B}; use C\D;",
-        r"use A\{B}",
         r"use A\{B;",
+        r"use A\{B C}",
+        r"use A\{}",
+        r"use A\B as",
+        r"use A\B as ;",
     ],
 )
 def test_invalid_or_incomplete_statement_has_no_imports(text: str) -> None:
     assert imports_from_statement(text) == []
 
 
-def test_declarations_stay_in_statement_scope() -> None:
+def test_declarations_include_functions_and_expressions_in_source_order() -> None:
     root = parse_php(
         "<?php\n"
         "namespace App;\n"
         "function boot() { class InFunction {} }\n"
         "{ class InBlock {} }\n"
-        "class Container { function boot() { class InMethod {} } }\n"
+        "class Container {}\n"
         "$boot = function () { class InExpression {} };\n"
         "if ($a) { if ($b) { class InNestedIf {} } }\n"
+        "f(function () { interface Contract {} trait Shared {} enum Mode {} });\n"
     )
 
     declarations, _ = names_from_tree(root)
 
     assert declarations == [
+        PhpDeclaration("class", "App\\InFunction", 3),
         PhpDeclaration("class", "App\\InBlock", 4),
         PhpDeclaration("class", "App\\Container", 5),
+        PhpDeclaration("class", "App\\InExpression", 6),
         PhpDeclaration("class", "App\\InNestedIf", 7),
+        PhpDeclaration("interface", "App\\Contract", 8),
+        PhpDeclaration("trait", "App\\Shared", 8),
+        PhpDeclaration("enum", "App\\Mode", 8),
     ]
 
 
@@ -209,12 +227,12 @@ def test_declarations_stay_in_statement_scope() -> None:
         ),
         pytest.param(
             "function boot() { try { class Task {} } finally {} }",
-            [],
-            id="function-body-excluded",
+            ["App\\Task"],
+            id="function-body",
         ),
     ],
 )
-def test_only_file_scope_statement_blocks_contribute_declarations(
+def test_declarations_are_found_in_nested_blocks(
     body: str, expected: list[str]
 ) -> None:
     root = parse_php("<?php\nnamespace App;\n" + body)
@@ -223,6 +241,42 @@ def test_only_file_scope_statement_blocks_contribute_declarations(
 
     assert not root.has_error
     assert declarations == [PhpDeclaration("class", name, 3) for name in expected]
+    assert imports == []
+
+
+def test_compiler_halt_keeps_only_earlier_declarations_and_imports() -> None:
+    root = parse_php(
+        "<?php\n"
+        "namespace P;\n"
+        "use A\\ImportedBefore;\n"
+        "class Before {}\n"
+        "__halt_compiler(/* data follows */);\n"
+        "namespace Q;\n"
+        "use A\\ImportedAfter;\n"
+        "class After {}\n"
+    )
+
+    declarations, imports = names_from_tree(root)
+
+    assert declarations == [PhpDeclaration("class", "P\\Before", 4)]
+    assert imports == [PhpImport("A\\ImportedBefore", "ImportedBefore", "class", 3, 1)]
+
+
+def test_recovery_node_does_not_contribute_declarations() -> None:
+    root = parse_php("<?php $x = [function () { class Recovered {} }")
+
+    declarations, _ = names_from_tree(root)
+
+    assert root.has_error
+    assert declarations == []
+
+
+def test_recovered_use_without_a_real_terminator_has_no_imports() -> None:
+    root = parse_php("<?php use P\\{A\nclass X {}")
+
+    _, imports = names_from_tree(root)
+
+    assert root.has_error
     assert imports == []
 
 

@@ -11,7 +11,13 @@ from chunkhound.parsers.mappings.php_names import ImportKind
 
 _NAME_NODES = {"name", "qualified_name", "relative_name"}
 _IMPORT_KINDS: tuple[ImportKind, ...] = ("class", "function", "const")
-_STRING_NODES = {"string", "encapsed_string", "heredoc", "nowdoc"}
+_STRING_NODES = {
+    "string",
+    "encapsed_string",
+    "heredoc",
+    "nowdoc",
+    "shell_command_expression",
+}
 _BASE_CLAUSES = {"base_clause", "class_interface_clause"}
 _CLASS_LISTS = _BASE_CLAUSES | {
     "named_type",
@@ -45,12 +51,14 @@ class PhpStatement:
 
 @dataclass(frozen=True)
 class PhpUse:
-    """Describe a direct call or base type named by an unqualified alias."""
+    """Describe a direct call or base type named through an import alias."""
 
     alias: str
     kind: ImportKind
     relation: Literal["call", "inherit"]
     line: int
+    start: int
+    qualified: bool
 
 
 @dataclass(frozen=True)
@@ -142,6 +150,14 @@ def _first_name(node: Node, parent: Node) -> bool:
     )
 
 
+def _braced_name_kind(node: Node) -> ImportKind | None:
+    """Recognize a constant evaluated to compute a dynamic name."""
+    previous = node.prev_sibling
+    while previous is not None and previous.type == "comment":
+        previous = previous.prev_sibling
+    return "const" if previous is not None and previous.type == "{" else None
+
+
 def _name_kind(node: Node, parent: Node) -> ImportKind | None:
     """Distinguish expression names from declarations, member names, and labels."""
     role = parent.type
@@ -153,43 +169,63 @@ def _name_kind(node: Node, parent: Node) -> ImportKind | None:
     if role in _CLASS_LISTS:
         return "class"
     if role in _FIRST_CLASS_NAME:
-        return "class" if _first_name(node, parent) else None
+        return "class" if _first_name(node, parent) else _braced_name_kind(node)
     if role in {"scoped_call_expression", "scoped_property_access_expression"}:
-        return "class" if parent.child_by_field_name("scope") == node else None
+        if parent.child_by_field_name("scope") == node:
+            return "class"
+        return _braced_name_kind(node)
     if role == "binary_expression" and parent.child_by_field_name("right") == node:
         operator = parent.child_by_field_name("operator")
         if operator is not None and operator.type == "instanceof":
             return "class"
-    if role in _OTHER_NAMES or parent.child_by_field_name("name") == node:
-        return None
+    if role in _OTHER_NAMES:
+        return _braced_name_kind(node) if role == "dynamic_variable_name" else None
+    if parent.child_by_field_name("name") == node:
+        return _braced_name_kind(node)
     if role == "const_element" and _first_name(node, parent):
         return None
     return "const"
 
 
-def _direct_usage(node: Node, parent: Node, kind: ImportKind | None) -> PhpUse | None:
+def _direct_usage(
+    node: Node,
+    parent: Node,
+    kind: ImportKind | None,
+    offset: Callable[[int], int],
+    *,
+    prefix: Node | None = None,
+) -> PhpUse | None:
     """Cite direct imported calls and inheritance at the existing source lines."""
     if kind is None or kind == "const":
         return None
+    relation: Literal["call", "inherit"] = "call"
+    anchor: Node | None
     if kind == "function" or parent.type == "object_creation_expression":
-        return PhpUse(
-            (node.text or b"").decode(), kind, "call", node.start_point.row + 1
-        )
-    if parent.type == "scoped_call_expression":
-        member = parent.child_by_field_name("name") or node
-        return PhpUse(
-            (node.text or b"").decode(), kind, "call", member.start_point.row + 1
-        )
-    if parent.type in _BASE_CLAUSES:
+        anchor = node
+    elif parent.type == "scoped_call_expression":
+        anchor = parent.child_by_field_name("name") or node
+    elif parent.type in _BASE_CLAUSES:
         declaration = parent.parent
-        if (
-            declaration is not None
-            and (name := declaration.child_by_field_name("name")) is not None
-        ):
-            return PhpUse(
-                (node.text or b"").decode(), kind, "inherit", name.start_point.row + 1
+        if declaration is None:
+            return None
+        anchor = declaration.child_by_field_name("name")
+        if declaration.type == "anonymous_class":
+            anchor = next(
+                (child for child in declaration.children if child.type == "class"), None
             )
-    return None
+        if anchor is None:
+            return None
+        relation = "inherit"
+    else:
+        return None
+    return PhpUse(
+        ((prefix or node).text or b"").decode(),
+        "class" if prefix is not None else kind,
+        relation,
+        anchor.start_point.row + 1,
+        offset(node.start_byte),
+        qualified=prefix is not None,
+    )
 
 
 def _qualified_parts(node: Node) -> Iterator[Node]:
@@ -215,15 +251,21 @@ def _collect_name(
     parts: list[tuple[Node, ImportKind | None]]
     if node.type == "name":
         kind = _name_kind(node, parent)
-        if (use := _direct_usage(node, parent, kind)) is not None:
+        if (use := _direct_usage(node, parent, kind, offset)) is not None:
             uses.append(use)
-        parts = [(node, kind)] if kind is not None else []
+        parts = [(node, kind)]
     else:
         absolute = node.type == "relative_name" or (node.text or b"").startswith(b"\\")
         parts = [
             (part, "class" if index == 0 and not absolute else None)
             for index, part in enumerate(_qualified_parts(node))
         ]
+        if not absolute and parts:
+            use = _direct_usage(
+                node, parent, _name_kind(node, parent), offset, prefix=parts[0][0]
+            )
+            if use is not None:
+                uses.append(use)
     if not in_string:
         for part, allowed in parts:
             span = (offset(part.start_byte), offset(part.end_byte))

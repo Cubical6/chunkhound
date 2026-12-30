@@ -8,6 +8,7 @@ import pytest
 from chunkhound.parsers.mappings.php import PHPMapping
 from chunkhound.parsers.mappings.php_psr4 import (
     ClassUseResolution,
+    resolve_class_use,
     resolve_class_use_details,
 )
 from chunkhound.parsers.parser_factory import ParserFactory
@@ -64,6 +65,20 @@ def test_resolves_each_class_without_guessing(package: Path, text: str) -> None:
     paths = PHPMapping().resolve_import_paths(text, package, package / "index.php")
 
     assert paths == [package / "src" / "Task.php"]
+
+
+@pytest.mark.parametrize("ending", [";", ""], ids=["semicolon", "implicit-end"])
+def test_resolve_class_use_accepts_group_without_semicolon(
+    package: Path, ending: str
+) -> None:
+    other = package / "src" / "Other.php"
+    other.touch()
+
+    paths = resolve_class_use(
+        r"use Demo\{Task, Other}" + ending, package, package / "index.php"
+    )
+
+    assert paths == [package / "src" / "Task.php", other]
 
 
 @pytest.mark.parametrize(
