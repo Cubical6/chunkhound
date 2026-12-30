@@ -15,16 +15,18 @@ RATIONALE:
 - Single point of maintenance and testing
 """
 
+import io
 import re
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 
 from loguru import logger
 
 from chunkhound.core.types.common import Language
 
-# Content detection byte limit (performance optimization)
-# Language markers must fit in the first 1KB.
-CONTENT_DETECTION_READ_BYTES = 1024
+# Content detection byte limit (performance optimization).
+# Drupal PHP markers must fit in the first 1 KB.
+_DRUPAL_PHP_HEADER_BYTES = 1024
 DRUPAL_PHP_EXTENSIONS = frozenset(
     {".module", ".install", ".inc", ".theme", ".profile", ".engine"}
 )
@@ -35,6 +37,21 @@ DRUPAL_PHP_EXTENSIONS = frozenset(
 # Example: b"#!/usr/bin/env php\n<?PHP\n".
 _PHP_OPENING_TAG = re.compile(
     rb"(?:\xef\xbb\xbf)?(?:#![^\n]*\n)?\s*<\?php(?=[ \t\r\n]|\Z)", re.IGNORECASE
+)
+
+# Upper bound for .m content detection. License headers are a few KB; a data
+# dump on one huge line must not be loaded whole.
+CONTENT_DETECTION_MAX_BYTES = 1024 * 1024
+
+# What: an Objective-C directive at the start of a line, such as "@class Foo".
+# Leading C block comments are removed first, so `/* header */ #import` counts.
+# Why: a bare word match also hits MATLAB handles such as cellfun(@class, x).
+_OBJC_DIRECTIVE = re.compile(
+    r"""
+    \s* (?: @ (?:interface|implementation|protocol|class|import) \s+ [A-Za-z_]
+          | \# \s* import\b )
+    """,
+    re.VERBOSE,
 )
 
 
@@ -110,22 +127,47 @@ def _detect_drupal_php(file_path: Path) -> Language:
     """Recognize an opening tag without mistaking a truncated header for EOF."""
     try:
         with file_path.open("rb") as f:
-            header = f.read(CONTENT_DETECTION_READ_BYTES + 1)
+            header = f.read(_DRUPAL_PHP_HEADER_BYTES + 1)
     except OSError:
         return Language.UNKNOWN
 
     match = _PHP_OPENING_TAG.match(header)
-    if match is not None and match.end() <= CONTENT_DETECTION_READ_BYTES:
+    if match is not None and match.end() <= _DRUPAL_PHP_HEADER_BYTES:
         return Language.PHP
     return Language.UNKNOWN
+
+
+def _without_leading_c_comments(lines: Iterable[str]) -> Iterator[str]:
+    """Yield directive candidates with leading block comments treated as whitespace."""
+    in_comment = False
+    for line in lines:
+        start = 0
+        while True:
+            if in_comment:
+                closing = line.find("*/", start)
+                if closing == -1:
+                    break
+                start = closing + 2
+                in_comment = False
+
+            # Search forward rather than backtracking over possible comment ends.
+            opening = line.find("/*", start)
+            if opening == -1 or line[start:opening].strip():
+                yield line[start:]
+                break
+            start = opening + 2
+            in_comment = True
 
 
 def _detect_objc_vs_matlab(file_path: Path) -> Language:
     """Disambiguate .m files between Objective-C and MATLAB.
 
-    Objective-C markers:
-    - @interface, @implementation, @protocol, @class (unique to ObjC)
+    Objective-C markers, at the start of a line after any leading block comments:
+    - @interface, @implementation, @protocol, @class, @import
     - #import (ObjC convention; MATLAB uses %)
+
+    Looks for a marker in the first CONTENT_DETECTION_MAX_BYTES: a license header
+    alone is often longer than 1KB.
 
     Default: MATLAB (more common in wild, predates ObjC .m usage)
 
@@ -137,27 +179,23 @@ def _detect_objc_vs_matlab(file_path: Path) -> Language:
     """
     try:
         with open(file_path, "rb") as f:
-            header = f.read(CONTENT_DETECTION_READ_BYTES).decode(
-                "utf-8", errors="ignore"
-            )
+            head = io.BytesIO(f.read(CONTENT_DETECTION_MAX_BYTES))
 
-        # Objective-C markers (highly distinctive)
-        # These directives are unique to Objective-C and never appear in MATLAB
-        objc_markers = ["@interface", "@implementation", "@protocol", "@class"]
-        if any(marker in header for marker in objc_markers):
-            logger.debug(f"Detected Objective-C in {file_path.name} via @-directive")
-            return Language.OBJC
-
-        # #import is Objective-C convention (MATLAB uses % for imports)
-        if "#import" in header:
-            logger.debug(f"Detected Objective-C in {file_path.name} via #import")
-            return Language.OBJC
+        # utf-8-sig drops a BOM, which would hide a marker on the first line
+        lines = io.TextIOWrapper(head, encoding="utf-8-sig", errors="ignore")
+        for line in _without_leading_c_comments(lines):
+            if match := _OBJC_DIRECTIVE.match(line):
+                logger.debug(
+                    f"Detected Objective-C in {file_path.name} "
+                    f"via {match.group().strip()!r}"
+                )
+                return Language.OBJC
 
         # Default to MATLAB for .m files without Objective-C markers
         # Rationale: MATLAB predates Objective-C's .m extension usage
         return Language.MATLAB
 
-    except (OSError, UnicodeDecodeError) as e:
+    except OSError as e:
         # If file can't be read, default to MATLAB (backward compatibility)
         logger.debug(
             f"Failed to read {file_path.name} for language detection "
