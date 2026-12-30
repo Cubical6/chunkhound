@@ -12,7 +12,7 @@ description: >
   Intel macOS is deliberately excluded: free Intel macOS runners are retired,
   and arm64 cross-compilation has unresolved PyO3 framework-linking failures.
   Linux wheels are built inside a pinned Ubuntu 20.04 container (glibc 2.31)
-  instead of on the runner's own glibc (>=2.34 on ubuntu-latest/ubuntu-24.04-arm),
+  instead of on the runner's own glibc (>=2.34 on ubuntu-26.04/ubuntu-24.04-arm),
   so the wheel installs on glibc 2.31+ hosts (including Ubuntu 20.04) rather
   than only 2.34+. `auditwheel repair --plat manylinux_2_31_<arch>` then
   bundles DuckDB and rejects any ELF symbol version above the 2.31 floor, so
@@ -85,7 +85,7 @@ runs:
     # workspace so a caller's own target/ cache never picks them up.
     - name: Cache manylinux_2_31 Rust build
       if: runner.os == 'Linux'
-      uses: actions/cache@v4
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
       with:
         path: ${{ runner.temp }}/manylinux-build
         key: manylinux_2_31-${{ runner.arch }}-${{ env.MANYLINUX_RUST_TOOLCHAIN }}-cargo-${{ hashFiles('**/Cargo.lock') }}
@@ -176,7 +176,9 @@ runs:
         # Build an un-repaired wheel, then let auditwheel bundle DuckDB, enforce
         # the explicit manylinux_2_31 policy, and tag the result.
         mkdir -p /out/unrepaired
-        maturin build --release --compatibility linux --auditwheel skip --out /out/unrepaired/
+        # Release patches only Cargo.toml; sync our version without updating dependencies.
+        cargo update --workspace
+        maturin build --release --compatibility linux --auditwheel skip --out /out/unrepaired/ --locked
         shopt -s nullglob
         wheels=(/out/unrepaired/chunkhound_native-*.whl)
         if [[ ${#wheels[@]} -ne 1 ]]; then
@@ -248,7 +250,9 @@ runs:
         # delocate/delvewheel on macOS/Windows -- see maturin >=1.13).
         # Without this flag maturin only *warns* about the external
         # dependency instead of fixing it.
-        uvx --python 3.12 maturin build --release --auditwheel repair --out "${{ inputs.out-dir }}/"
+        # Release patches only Cargo.toml; sync our version without updating dependencies.
+        cargo update --workspace
+        uvx --python 3.12 maturin build --release --auditwheel repair --out "${{ inputs.out-dir }}/" --locked
         mv pyproject.toml.hidden pyproject.toml
 
     - name: Add source commit link to native wheel
