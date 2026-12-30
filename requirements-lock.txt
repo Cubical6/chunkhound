@@ -2,7 +2,7 @@
 #    uv pip compile pyproject.toml --all-extras -o requirements-lock.txt
 aiohappyeyeballs==2.6.1
     # via aiohttp
-aiohttp==3.13.0
+aiohttp==3.14.5
     # via
     #   chunkhound (pyproject.toml)
     #   voyageai
@@ -14,13 +14,14 @@ annotated-types==0.7.0
     # via pydantic
 anthropic==0.125.0
     # via chunkhound (pyproject.toml)
-anyio==4.11.0
+anyio==4.16.0
     # via
     #   chunkhound (pyproject.toml)
     #   anthropic
     #   google-genai
     #   httpx
     #   httpx2
+    #   langsmith
     #   mcp
     #   openai
     #   sse-starlette
@@ -34,13 +35,14 @@ attrs==25.4.0
     #   referencing
 beautifulsoup4==4.15.0
     # via markdownify
-black==25.9.0
+black==26.12.0
     # via chunkhound (pyproject.toml)
 certifi==2026.11.20
     # via
     #   curl-cffi
     #   httpcore
     #   httpx
+    #   langchain-core
     #   requests
 cffi==2.1.1
     # via
@@ -74,6 +76,7 @@ distro==1.9.0
     # via
     #   anthropic
     #   google-genai
+    #   langsmith
     #   openai
 docstring-parser==0.17.0
     # via anthropic
@@ -81,15 +84,17 @@ duckdb==1.5.4
     # via chunkhound (pyproject.toml)
 emoji==2.16.0
     # via zendriver
-filelock==3.19.1
-    # via huggingface-hub
+filelock==3.32.7
+    # via
+    #   chunkhound (pyproject.toml)
+    #   huggingface-hub
 flatbuffers==25.12.19
     # via onnxruntime
 frozenlist==1.8.0
     # via
     #   aiohttp
     #   aiosignal
-fsspec==2025.9.0
+fsspec==2026.9.0
     # via huggingface-hub
 google-auth==2.62.2
     # via google-genai
@@ -110,11 +115,12 @@ httpx==0.28.1
     # via
     #   chunkhound (pyproject.toml)
     #   anthropic
-    #   langsmith
+    #   langchain-core
     #   openai
 httpx2==2.16.0
     # via
     #   google-genai
+    #   langsmith
     #   mcp
 huggingface-hub==0.35.3
     # via tokenizers
@@ -136,18 +142,22 @@ joblib==1.5.2
 jsonpatch==1.33
     # via langchain-core
 jsonpointer==3.0.0
-    # via jsonpatch
+    # via
+    #   jsonpatch
+    #   langchain-core
 jsonschema==4.25.1
     # via
     #   chunkhound (pyproject.toml)
     #   mcp
 jsonschema-specifications==2025.9.1
     # via jsonschema
-langchain-core==0.3.78
+langchain-core==1.9.6
     # via langchain-text-splitters
-langchain-text-splitters==0.3.11
+langchain-protocol==0.0.22
+    # via langchain-core
+langchain-text-splitters==1.2.0
     # via voyageai
-langsmith==0.4.32
+langsmith==0.18.2
     # via langchain-core
 lark==1.3.1
     # via chunkhound (pyproject.toml)
@@ -165,11 +175,13 @@ mcp-types==2.3.0
     #   mcp
 mdurl==0.1.2
     # via markdown-it-py
+meteorjson==3.13.0
+    # via langsmith
 msgpack==1.2.4
     # via chunkhound (pyproject.toml)
 mss==10.2.0
     # via zendriver
-multidict==6.7.0
+multidict==7.3.0
     # via
     #   aiohttp
     #   yarl
@@ -195,8 +207,6 @@ openai==2.2.0
     # via chunkhound (pyproject.toml)
 opentelemetry-api==1.45.2
     # via mcp
-orjson==3.11.3
-    # via langsmith
 packaging==25.0
     # via
     #   chunkhound (pyproject.toml)
@@ -210,18 +220,18 @@ packaging==25.0
     #   pytest-rerunfailures
 pandas==3.1.2
     # via chunkhound (pyproject.toml)
-pathspec==0.12.1
+pathspec==1.1.1
     # via
     #   chunkhound (pyproject.toml)
     #   black
     #   mypy
-pillow==11.3.0
+pillow==13.0.0
     # via voyageai
 platformdirs==4.4.0
     # via black
 pluggy==1.6.0
     # via pytest
-propcache==0.4.0
+propcache==0.5.4
     # via
     #   aiohttp
     #   yarl
@@ -253,7 +263,7 @@ pydantic-core==2.50.4
     # via pydantic
 pydantic-settings==2.11.0
     # via chunkhound (pyproject.toml)
-pygments==2.19.2
+pygments==2.21.1
     # via
     #   pytest
     #   rich
@@ -272,13 +282,13 @@ pymupdf4llm==2.1
     # via
     #   pymupdf
     #   pymupdf-layout
-pytest==8.4.2
+pytest==9.2.0
     # via
     #   chunkhound (pyproject.toml)
     #   pytest-asyncio
     #   pytest-rerunfailures
     #   pytest-timeout
-pytest-asyncio==1.2.0
+pytest-asyncio==1.5.0
     # via chunkhound (pyproject.toml)
 pytest-rerunfailures==16.7
     # via chunkhound (pyproject.toml)
@@ -286,11 +296,11 @@ pytest-timeout==2.4.0
     # via chunkhound (pyproject.toml)
 python-dateutil==4.0.0
     # via pandas
-python-dotenv==1.1.1
+python-dotenv==1.2.4
     # via pydantic-settings
-python-multipart==0.0.20
+python-multipart==0.0.37
     # via mcp
-pytokens==0.1.10
+pytokens==0.4.1
     # via black
 pywin32==312
     # via mcp
@@ -312,7 +322,7 @@ regex==2025.9.18
     # via
     #   chunkhound (pyproject.toml)
     #   tiktoken
-requests==2.32.5
+requests==2.34.2
     # via
     #   google-auth
     #   google-genai
@@ -342,14 +352,14 @@ six==1.17.0
 sniffio==1.3.1
     # via
     #   anthropic
-    #   anyio
     #   google-genai
+    #   langsmith
     #   openai
-soupsieve==4.1
+soupsieve==4.1.6
     # via beautifulsoup4
 sse-starlette==3.0.2
     # via mcp
-starlette==0.48.0
+starlette==1.11.2
     # via
     #   chunkhound (pyproject.toml)
     #   mcp
@@ -437,10 +447,13 @@ truststore==0.10.5
 typing-extensions==4.16.0
     # via
     #   anthropic
+    #   anyio
     #   beautifulsoup4
     #   google-genai
     #   huggingface-hub
     #   langchain-core
+    #   langchain-protocol
+    #   langsmith
     #   mcp
     #   mcp-types
     #   mypy
@@ -458,8 +471,12 @@ tzdata==2026.6
     # via
     #   pandas
     #   python-dateutil
-urllib3==2.5.0
+urllib3==2.8.1
     # via requests
+uuid-utils==1.3.0
+    # via
+    #   langchain-core
+    #   langsmith
 uvicorn==0.37.0
     # via
     #   chunkhound (pyproject.toml)
@@ -471,14 +488,17 @@ watchdog==7.1.1
 websockets==17.4
     # via
     #   google-genai
+    #   langsmith
     #   zendriver
 win32-setctime==1.2.1
     # via loguru
 wrapt==2.5.2
     # via deprecated
 xxhash==3.6.0
-    # via chunkhound (pyproject.toml)
-yarl==1.22.0
+    # via
+    #   chunkhound (pyproject.toml)
+    #   langsmith
+yarl==1.25.1
     # via aiohttp
 zendriver==0.15.3
     # via chunkhound (pyproject.toml)
