@@ -57,7 +57,10 @@ from chunkhound.services.research.shared.import_resolution_helper import (
     ImportResolutionState,
     resolve_and_fetch_imports,
 )
-from chunkhound.services.research.shared.import_resolver import ImportResolverService
+from chunkhound.services.research.shared.import_resolver import (
+    ImportResolution,
+    ImportResolverService,
+)
 from chunkhound.services.research.shared.models import ResearchContext
 from chunkhound.services.research.shared.php_index_imports import (
     find_indexed_php_imports,
@@ -1271,12 +1274,11 @@ def _seed_gap_search(
     *,
     code: str = "<?php require './today.php';\nclass Gap {}",
     directory: str = "",
+    decoy_code: str = "<?php class Decoy {}",
 ) -> None:
-    """Give semantic search a gap source and a lower-scored control result."""
+    """Give semantic search a gap source and a lower-scored result."""
     gap = _seed(index, (Path(directory) / "Gap.php").as_posix(), code)
-    decoy = _seed(
-        index, (Path(directory) / "Decoy.php").as_posix(), "<?php class Decoy {}"
-    )
+    decoy = _seed(index, (Path(directory) / "Decoy.php").as_posix(), decoy_code)
     _seed(index, (Path(directory) / "today.php").as_posix(), "<?php class Today {}")
     index.insert_embeddings_batch(
         [
@@ -1527,6 +1529,216 @@ async def test_full_limit_looks_up_only_previously_counted_today_paths(
         _assert_one_candidate_query(index, "task|spare")
     else:
         assert index.candidate_queries == []
+
+
+@pytest.mark.parametrize(
+    "limit_first", [False, True], ids=["lookup-first", "limit-first"]
+)
+@pytest.mark.parametrize("composer", [False, True], ids=["index", "composer"])
+async def test_full_gap_limit_reuses_today_paths_in_either_statement_order(
+    index, resolver, limit_first, composer
+):
+    models = ResearchModels()
+    strategy = _strategy(
+        _services(index, models), models, resolver, "wide", import_limit=1
+    )
+    if composer:
+        _composer(index)
+        target = "psr/Task.php"
+        namespace = "Psr"
+        class_use = "use Psr\\{Task};"
+    else:
+        target = "A.php"
+        namespace = "Lib"
+        class_use = "use Lib\\Task;"
+    main = _seed(index, "Main.php", f"<?php require './{target}';")
+    _seed(index, target, f"<?php namespace {namespace}; class Task {{}}")
+    _seed(index, "C.php", "<?php class Other {}")
+    statements = [class_use, "require './C.php';"]
+    if limit_first:
+        statements.reverse()
+    _seed_gap_search(
+        index, models, code="<?php " + "\n".join(statements) + "\nclass Gap {}"
+    )
+    models.before_gap = (index.get_base_directory() / "Main.php").unlink
+    extra = []
+
+    chunks, _ = await strategy.explore_raw(
+        "question", [main], 0.5, new_import_chunks=extra
+    )
+
+    assert _paths(chunks) == ["Main.php", target, "Gap.php", "C.php"]
+    assert _paths(extra) == [target]
+    if composer:
+        assert index.candidate_queries == []
+    else:
+        _assert_one_candidate_query(index, "task")
+
+
+@pytest.mark.parametrize("composer", [False, True], ids=["index", "composer"])
+async def test_full_gap_limit_only_reuses_counted_paths_from_a_later_source(
+    index, resolver, composer
+):
+    models = ResearchModels()
+    strategy = _strategy(
+        _services(index, models), models, resolver, "wide", import_limit=1
+    )
+    if composer:
+        _composer(index)
+        target = "psr/Task.php"
+        namespace = "Psr"
+        class_use = "use Psr\\{Task};"
+    else:
+        target = "A.php"
+        namespace = "Lib"
+        class_use = "use Lib\\Task;"
+    main = _seed(index, "Main.php", f"<?php require './{target}';")
+    _seed(index, target, f"<?php namespace {namespace}; class Task {{}}")
+    _seed(index, "Spare.php", "<?php namespace Lib; class Spare {}")
+    _seed_gap_search(
+        index,
+        models,
+        decoy_code=f"<?php {class_use}\nuse Lib\\Spare;\nclass Decoy {{}}",
+    )
+    models.before_gap = (index.get_base_directory() / "Main.php").unlink
+    extra = []
+
+    chunks, _ = await strategy.explore_raw(
+        "question", [main], 0.1, new_import_chunks=extra
+    )
+
+    assert _paths(chunks) == ["Main.php", target, "Gap.php", "Decoy.php", "today.php"]
+    assert _paths(extra) == [target]
+    _assert_one_candidate_query(index, "spare" if composer else "task|spare")
+    assert "Spare.php" in index.candidate_paths
+
+
+async def test_gap_lookup_continues_after_overflow_uses_its_last_slot(index, resolver):
+    models = ResearchModels()
+    strategy = _strategy(
+        _services(index, models), models, resolver, "wide", import_limit=2
+    )
+    main = _seed(index, "Main.php", "<?php require './A.php';\nrequire './today.php';")
+    _seed(index, "A.php", "<?php namespace Lib; class Task {}")
+    _seed(index, "C.php", "<?php class Other {}")
+    _seed(index, "Overflow.php", "<?php class Overflow {}")
+    _seed(index, "Beyond.php", "<?php class Beyond {}")
+    _seed_gap_search(
+        index,
+        models,
+        code=(
+            "<?php require './today.php';\nrequire './C.php';\n"
+            "require './Overflow.php';\nrequire './Beyond.php';\n"
+            "use Lib\\Task;\nclass Gap {}"
+        ),
+    )
+    models.before_gap = (index.get_base_directory() / "Main.php").unlink
+    extra = []
+
+    chunks, _ = await strategy.explore_raw(
+        "question", [main], 0.5, new_import_chunks=extra
+    )
+
+    assert _paths(chunks) == ["Main.php", "A.php", "today.php", "Gap.php", "C.php"]
+    assert _paths(extra) == ["Overflow.php", "A.php"]
+    _assert_one_candidate_query(index, "task")
+
+
+async def test_lookup_only_composer_name_cannot_hide_an_earlier_miss(index, resolver):
+    models = ResearchModels()
+    strategy = _strategy(
+        _services(index, models), models, resolver, "wide", import_limit=1
+    )
+    main = _seed(index, "Main.php", "<?php require './pkg/psr/Task.php';")
+    shared = _seed(index, "Shared.php", "<?php use Psr\\Task;")
+    _seed(index, "pkg/psr/Task.php", "<?php namespace Psr; class Task {}")
+    _write(
+        index,
+        "pkg/composer.json",
+        json.dumps({"autoload": {"psr-4": {"Psr\\": "psr"}}}),
+    )
+    _seed_gap_search(
+        index,
+        models,
+        code="<?php require './today.php';\nuse Psr\\Task;\nclass Gap {}",
+        directory="pkg",
+    )
+    models.before_gap = (index.get_base_directory() / "Main.php").unlink
+    extra = []
+
+    chunks, _ = await strategy.explore_raw(
+        "question", [shared, main], 0.5, new_import_chunks=extra
+    )
+
+    assert _paths(chunks) == [
+        "Shared.php",
+        "Main.php",
+        "pkg/psr/Task.php",
+        "pkg/Gap.php",
+        "pkg/today.php",
+    ]
+    assert _paths(extra) == ["pkg/psr/Task.php"]
+    _assert_one_candidate_query(index, "task")
+
+
+async def test_full_gap_limit_does_not_resolve_later_source_without_a_reusable_path(
+    index, resolver, monkeypatch
+):
+    models = ResearchModels()
+    strategy = _strategy(
+        _services(index, models), models, resolver, "wide", import_limit=1
+    )
+    main = _seed(index, "Main.php", "<?php class Main {}")
+    _seed(index, "A.php", "<?php namespace Lib; class Task {}")
+    _seed_gap_search(index, models, decoy_code="<?php use Lib\\Task;\nclass Decoy {}")
+    resolved_sources: list[str] = []
+    resolve = resolver.resolve_import_details
+
+    async def record_source(
+        file_path: str, content: str, base_dir: Path
+    ) -> list[ImportResolution]:
+        """Record sources while leaving import resolution active."""
+        resolved_sources.append(file_path)
+        return await resolve(file_path, content, base_dir)
+
+    monkeypatch.setattr(resolver, "resolve_import_details", record_source)
+    extra = []
+
+    chunks, _ = await strategy.explore_raw(
+        "question", [main], 0.1, new_import_chunks=extra
+    )
+
+    assert _paths(chunks) == ["Main.php", "Gap.php", "Decoy.php", "today.php"]
+    assert "Gap.php" in resolved_sources
+    assert "Decoy.php" not in resolved_sources
+    assert index.candidate_queries == []
+
+
+async def test_full_gap_limit_recovers_a_counted_file_cut_by_elbow(index, resolver):
+    models = ResearchModels()
+    strategy = _strategy(
+        _services(index, models), models, resolver, "wide", import_limit=1
+    )
+    main = _seed(index, "Main.php", "<?php require './A.php';", score=0.6)
+    middle = _seed(index, "Middle.php", "<?php class Middle {}", score=0.6)
+    task = _seed(index, "A.php", "<?php namespace Lib; class Task {}")
+    _seed_gap_search(
+        index,
+        models,
+        code="<?php require './today.php';\nuse Lib\\Task;\nclass Gap {}",
+    )
+    models.before_gap = (index.get_base_directory() / "Main.php").unlink
+
+    chunks, stats, files = await strategy.explore("question", [main, middle], 0.5)
+
+    assert stats["depth"]["import_chunks_added"] == 1
+    assert stats["elbow_filter"]["original_count"] == 5
+    assert stats["elbow_filter"]["method"] == "elbow"
+    assert _paths(chunks) == ["Main.php", "Middle.php", "Gap.php"]
+    assert "A.php" not in files
+    evidence = stats["import_evidence"]
+    assert list(evidence.contents) == ["A.php"]
+    assert evidence.chunks_by_path["A.php"][0]["id"] == task["id"]
 
 
 async def test_gap_overflow_keeps_the_rest_of_a_partly_selected_source(index, resolver):

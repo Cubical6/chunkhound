@@ -130,6 +130,13 @@ def _reserve_new_paths(
     return reserved
 
 
+def _has_reusable_today(
+    state: ImportResolutionState, selected: dict[str, None]
+) -> bool:
+    """Check whether a previously counted normal path can return as extra evidence."""
+    return not state.today_paths.issubset(selected)
+
+
 async def _select_new_paths(
     composer_paths: Iterator[str],
     unresolved: list[str],
@@ -142,7 +149,7 @@ async def _select_new_paths(
 ) -> dict[str, bool]:
     """Select Composer hits before index hits and mark which can retry by path."""
     counted = state.today_paths | selected.keys() | state.new_files.keys()
-    reusable_today = not state.today_paths.issubset(selected)
+    reusable_today = _has_reusable_today(state, selected)
     if len(counted) >= max_files and not reusable_today:
         return {}
 
@@ -185,13 +192,16 @@ async def resolve_and_fetch_imports(
     selected: dict[str, None] = {}
     overflow: dict[str, None] = {}
     gap_room = 0
+    reusable_today = False
     composer_new: list[Path] = []
     composer_names: set[str] = set()
     missed: list[str] = []
     for source in sources:
         can_overflow = import_state is not None and source in gap_only_sources
         if len(selected) >= max_files:
-            if not gap_only_sources or len(overflow) >= gap_room:
+            if not gap_only_sources or (
+                len(overflow) >= gap_room and not reusable_today
+            ):
                 break
             if not can_overflow:
                 continue
@@ -199,10 +209,17 @@ async def resolve_and_fetch_imports(
         statements = await _resolve_source(source, base_dir, import_resolver)
         for statement in statements:
             result = statement.resolution
+            lookup_only = len(selected) >= max_files and len(overflow) >= gap_room
             if import_state is not None:
                 composer_new.extend(result.found_new)
-                composer_names.update(map(class_name_key, statement.composer_names))
                 missed.extend(result.missed)
+                # A late Composer name could hide an earlier miss without replacing
+                # its evidence: only previously counted files can be handed over now.
+                if not lookup_only:
+                    composer_names.update(map(class_name_key, statement.composer_names))
+            if lookup_only:
+                continue
+
             paths = _eligible_paths(result.found_today, base_dir, normalized_filter)
             if len(selected) < max_files:
                 _select_today_paths(paths, selected, max_files)
@@ -211,12 +228,14 @@ async def resolve_and_fetch_imports(
                     gap_room = max_files - len(
                         selected.keys() - import_state.today_paths
                     )
+                    reusable_today = _has_reusable_today(import_state, selected)
             if len(selected) < max_files:
                 continue
-            if not can_overflow or import_state is None or len(overflow) >= gap_room:
+            if not can_overflow or import_state is None:
                 break
-            _select_gap_overflow(paths, selected, import_state, overflow, gap_room)
-            if len(overflow) >= gap_room:
+            if len(overflow) < gap_room:
+                _select_gap_overflow(paths, selected, import_state, overflow, gap_room)
+            if len(overflow) >= gap_room and not reusable_today:
                 break
 
     extra_paths: dict[str, bool] = {}
