@@ -5,8 +5,10 @@ from dataclasses import dataclass
 
 from loguru import logger
 
+from chunkhound.core.types.common import ChunkType
 from chunkhound.core.utils.chunk_utils import get_chunk_id
 from chunkhound.llm_manager import LLMManager
+from chunkhound.parsers.embedded_sql_detector import unescape_sql_string_content
 from chunkhound.services.clustering_service import ClusterGroup
 from chunkhound.services.research.shared.changed_sources import current_changed_sources
 from chunkhound.services.research.shared.chunk_context_builder import get_chunk_text
@@ -68,6 +70,48 @@ def _fits_group_limit(selection: int, added: int, largest: int) -> bool:
     )
 
 
+def _text_holds_chunk(text: str, chunk_text: str, embedded_sql: bool) -> bool:
+    """Match stored text, allowing only known embedded query escapes."""
+    return chunk_text in text or (
+        embedded_sql and chunk_text in unescape_sql_string_content(text)
+    )
+
+
+def _chunk_was_read(excerpt: BudgetedSourceExcerpt, chunk: dict) -> bool:
+    """Verify text in the whole file or in contiguous lines at its location."""
+    chunk_text = get_chunk_text(chunk)
+    embedded_sql = chunk.get("chunk_type") in (
+        ChunkType.EMBEDDED_SQL,
+        ChunkType.EMBEDDED_SQL.value,
+    )
+    if excerpt.line_spans is None:
+        return _text_holds_chunk(excerpt, chunk_text, embedded_sql)
+    start, end = chunk.get("start_line"), chunk.get("end_line")
+    if start is None or end is None or end < start:
+        return False
+
+    lines: list[str] = []
+    all_whole = True
+    for number in range(start, end + 1):
+        line = excerpt.source_lines.get(number)
+        if line is None:
+            return False
+        text, whole = line
+        lines.append(text)
+        all_whole = all_whole and whole
+    if _text_holds_chunk("\n".join(lines), chunk_text, embedded_sql):
+        return True
+    if not all_whole:
+        return False
+
+    # A parser can strip leading blank lines without advancing the reported start.
+    number = end + 1
+    while (line := excerpt.source_lines.get(number)) is not None:
+        lines.append(line[0])
+        number += 1
+    return _text_holds_chunk("\n".join(lines), chunk_text, embedded_sql)
+
+
 async def read_import_evidence(
     selected: list[dict],
     files: dict[str, str],
@@ -106,7 +150,7 @@ async def read_import_evidence(
         if path in drifted or any(not chunk.get("content_hash") for chunk in chunks):
             continue
         if isinstance(content, BudgetedSourceExcerpt) and any(
-            get_chunk_text(chunk) not in content for chunk in chunks
+            not _chunk_was_read(content, chunk) for chunk in chunks
         ):
             continue
         accepted[path] = content

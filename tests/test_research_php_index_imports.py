@@ -36,6 +36,7 @@ from chunkhound.services.clustering_service import ClusterGroup
 from chunkhound.services.embedding_service import EmbeddingService
 from chunkhound.services.indexing_coordinator import IndexingCoordinator
 from chunkhound.services.research.shared.changed_sources import (
+    EXCERPT_SEPARATOR,
     apply_changed_sources_note,
     current_changed_sources,
 )
@@ -55,6 +56,7 @@ from chunkhound.services.research.shared.file_reader import (
 )
 from chunkhound.services.research.shared.import_resolution_helper import (
     ImportResolutionState,
+    _fetch_import_chunks,
     resolve_and_fetch_imports,
 )
 from chunkhound.services.research.shared.import_resolver import (
@@ -217,19 +219,18 @@ async def _imports(
 @pytest.mark.parametrize("kind", ["class", "interface", "trait", "enum"])
 async def test_unique_live_type_resolves_in_import_order(index, resolver, kind):
     _write(index, "main.php", "<?php use LiB\\tASK;\nuse Legacy_Task;\n")
-    _seed(
-        index,
-        "z.php",
-        f"<?php namespace Lib; {kind} /* separator */ Task {{}}",
-        ChunkType(kind),
-    )
-    _seed(index, "a.php", "<?php class Legacy_Task {}")
-    _seed(index, "other.php", "<?php namespace Lib; class TaskList {}")
-    _seed(index, "legacy.php", "<?php class LegacyXTask {}")
+    for path, code in (
+        ("z.php", f"<?php namespace Lib; {kind} /* separator */ Task {{}}"),
+        ("a.php", "<?php class Legacy_Task {}"),
+        ("other.php", "<?php namespace Lib; class TaskList {}"),
+        ("legacy.php", "<?php class LegacyXTask {}"),
+    ):
+        await _index_php(index, _write(index, path, code))
 
-    result = await _imports(index, resolver, "main.php")
+    today, new = await _imports(index, resolver, "main.php")
 
-    assert result == ([], ["z.php", "a.php"])
+    assert today == []
+    assert list(dict.fromkeys(new)) == ["z.php", "a.php"]
     _assert_one_candidate_query(index, "task|legacy_task")
     assert index.candidate_paths == ["a.php", "z.php"]
 
@@ -335,12 +336,15 @@ async def test_declaration_with_longer_name_is_not_a_candidate(index, resolver, 
 
 async def test_unicode_case_is_verified_on_disk_not_in_sql(index, resolver):
     _write(index, "main.php", "<?php use Lib\\ÉTAGE;")
-    _seed(index, "Right.php", "<?php namespace Lib; class Étage {}")
-    _seed(index, "Other.php", "<?php namespace Lib; class étage {}")
+    right = _write(index, "Right.php", "<?php namespace Lib; class Étage {}")
+    other = _write(index, "Other.php", "<?php namespace Lib; class étage {}")
+    await _index_php(index, right)
+    await _index_php(index, other)
 
-    result = await _imports(index, resolver, "main.php")
+    today, new = await _imports(index, resolver, "main.php")
 
-    assert result == ([], ["Right.php"])
+    assert today == []
+    assert set(new) == {"Right.php"}
     assert index.candidate_paths == ["Other.php", "Right.php"]
 
 
@@ -349,12 +353,18 @@ async def test_duplicate_declaration_even_outside_filter_blocks_resolution(
     index, resolver, filter_arg
 ):
     _write(index, "main.php", "<?php use Lib\\Task;")
-    _seed(index, "src/One.php", "<?php namespace Lib; class Task {}")
-    _seed(index, "other/Two.php", "<?php namespace lib; class /* comment */ TASK {}")
+    first = _write(index, "src/One.php", "<?php namespace Lib; class Task {}")
+    second = _write(
+        index, "other/Two.php", "<?php namespace lib; class /* comment */ TASK {}"
+    )
+    await _index_php(index, first)
+    await _index_php(index, second)
 
     result = await _imports(index, resolver, "main.php", path_filter=filter_arg)
 
     assert result == ([], [])
+    _assert_one_candidate_query(index, "task")
+    assert index.candidate_paths == ["other/Two.php", "src/One.php"]
 
 
 @pytest.mark.parametrize(
@@ -615,6 +625,155 @@ def _class_chunks(index: ObservedIndex, path: str) -> list[dict[str, Any]]:
 
 
 @pytest.mark.parametrize(
+    ("declared", "requested", "found"),
+    [
+        pytest.param("Report_part1", "Report", False, id="not-a-split-suffix"),
+        pytest.param("Report_part1", "Report_part1", True, id="literal-suffix"),
+        pytest.param("Report", "Report", True, id="split-report"),
+    ],
+)
+async def test_readable_report_uses_its_declared_name(
+    index, resolver, declared, requested, found
+):
+    _write(index, "main.php", f"<?php use N\\{requested};")
+    methods = ""
+    if declared == "Report":
+        methods = "".join(
+            f"    public function m{n}(): int {{ return {n}; }}\n" for n in range(90)
+        )
+    code = f"<?php namespace N;\nclass {declared} {{\n{methods}}}"
+    target = _write(index, "A.php", code)
+    await _index_php(index, target)
+    if methods:
+        assert any(
+            row["symbol"].startswith("Report_part")
+            and "class Report" not in row["code"]
+            for row in _class_chunks(index, "A.php")
+        )
+
+    today, new = await _imports(index, resolver, "main.php")
+
+    assert today == []
+    assert set(new) == ({"A.php"} if found else set())
+    _assert_one_candidate_query(index, requested.lower())
+
+
+async def test_braced_namespaces_do_not_share_types(index, resolver):
+    _write(index, "main.php", "<?php use A\\Y;")
+    code = "<?php namespace A { class X {} } namespace B { class Y {} }"
+    target = _write(index, "A.php", code)
+    await _index_php(index, target)
+
+    result = await _imports(index, resolver, "main.php")
+
+    assert result == ([], [])
+    _assert_one_candidate_query(index, "y")
+    assert index.candidate_paths == ["A.php"]
+
+
+@pytest.mark.parametrize("uses", [r"use A\{B as C, D};", r"use A\B, A\D;"])
+async def test_grouped_and_comma_imports_find_both_classes(index, resolver, uses):
+    _write(index, "main.php", f"<?php {uses}")
+    for name in ("B", "D"):
+        code = f"<?php namespace A; class {name} {{}}"
+        await _index_php(index, _write(index, f"{name}.php", code))
+
+    today, new = await _imports(index, resolver, "main.php")
+
+    assert today == []
+    assert set(new) == {"B.php", "D.php"}
+    _assert_one_candidate_query(index, "b|d")
+
+
+@pytest.mark.parametrize("name", ["A", "B"])
+async def test_either_merged_class_can_be_imported_alone(index, resolver, name):
+    _write(index, "main.php", f"<?php use N\\{name};")
+    code = "<?php namespace N; class A {} class B {}"
+    await _index_php(index, _write(index, "Types.php", code))
+    (merged,) = _class_chunks(index, "Types.php")
+    assert "class A {} class B {}" in merged["code"]
+
+    today, new = await _imports(index, resolver, "main.php")
+
+    assert today == []
+    assert set(new) == {"Types.php"}
+    _assert_one_candidate_query(index, name.lower())
+
+
+@pytest.mark.parametrize(
+    ("first_kind", "second_kind"),
+    [
+        pytest.param("class", "class", id="merged-classes"),
+        pytest.param("interface", "interface", id="merged-interfaces"),
+        pytest.param("trait", "trait", id="merged-traits"),
+        pytest.param("enum", "enum", id="merged-enums"),
+        pytest.param("class", "interface", id="interface-after-class"),
+        pytest.param("class", "trait", id="trait-after-class"),
+        pytest.param("class", "enum", id="enum-after-class"),
+    ],
+)
+async def test_second_type_in_readable_file_is_found(
+    index, resolver, first_kind, second_kind
+):
+    _write(index, "main.php", "<?php use N\\Task;")
+    first = f"{first_kind} First {{}}"
+    second = f"{second_kind} Task {{}}"
+    declarations = f"{first}\n{second}"
+    code = f"<?php namespace N;\n{declarations}"
+    await _index_php(index, _write(index, "Types.php", code))
+    rows = [
+        (chunk["chunk_type"], chunk["code"])
+        for chunk in _fetch_import_chunks("Types.php", index, 0.3)
+        if chunk["chunk_type"] in {"class", "interface", "trait", "enum"}
+    ]
+    if first_kind == second_kind:
+        (merged,) = rows
+        assert merged[0] == first_kind
+        assert declarations in merged[1]
+    else:
+        assert rows == [(first_kind, first), (second_kind, second)]
+
+    today, new = await _imports(index, resolver, "main.php")
+
+    assert today == []
+    assert set(new) == {"Types.php"}
+    _assert_one_candidate_query(index, "task")
+
+
+@pytest.mark.parametrize(
+    ("opening", "closing"),
+    [
+        pytest.param("function load() {\n", "}", id="function"),
+        pytest.param(
+            "function load() {\n"
+            + "".join(f"    $v{i} = compute({i});\n" for i in range(300)),
+            "}",
+            id="long-function",
+        ),
+        pytest.param("$f = function () {\n", "};", id="closure"),
+        pytest.param("class A { function m() {\n", "} }", id="method"),
+        pytest.param("if (!class_exists('N\\Task')) {\n", "}", id="if"),
+    ],
+)
+async def test_index_finds_class_declared_inside_a_body(
+    index, resolver, opening, closing
+):
+    _write(index, "main.php", "<?php use N\\Task;")
+    code = (
+        f"<?php\nnamespace N;\n{opening}"
+        f"    class Task {{ public $x = 1; }}\n{closing}\n"
+    )
+    await _index_php(index, _write(index, "A.php", code))
+    assert any("class Task {" in row["code"] for row in _class_chunks(index, "A.php"))
+
+    today, new = await _imports(index, resolver, "main.php")
+
+    assert today == []
+    assert set(new) == {"A.php"}
+    _assert_one_candidate_query(index, "task")
+
+
+@pytest.mark.parametrize(
     ("small_type", "expected"),
     [("", ["Real.php", "Small.php"]), ("\nclass Other {}", ["Real.php"])],
     ids=["split-only", "next-to-small-type"],
@@ -750,15 +909,21 @@ async def test_today_wins_across_files_in_cold_and_warm_cache(index, resolver, r
     _composer(index)
     _write(index, "class.php", "<?php use Psr\\{Task};\nuse Lib\\Other;")
     _write(index, "include.php", "<?php require __DIR__ . '/legacy.php';")
-    _seed(index, "psr/Task.php", "<?php namespace Psr; class Task {}")
-    _seed(index, "Other.php", "<?php namespace Lib; class Other {}")
-    _seed(index, "legacy.php", "<?php class Legacy {}")
+    for path, code in (
+        ("psr/Task.php", "<?php namespace Psr; class Task {}"),
+        ("Other.php", "<?php namespace Lib; class Other {}"),
+        ("legacy.php", "<?php class Legacy {}"),
+    ):
+        await _index_php(index, _write(index, path, code))
     sources = ("include.php", "class.php") if reverse else ("class.php", "include.php")
 
     cold = await _imports(index, resolver, *sources, limit=1)
     warm = await _imports(index, resolver, *sources, limit=1)
 
-    assert cold == warm == (["legacy.php"], [])
+    assert cold == warm
+    today, new = cold
+    assert set(today) == {"legacy.php"}
+    assert new == []
     assert index.candidate_queries == []
 
 
@@ -775,13 +940,15 @@ async def test_first_composer_source_wins_at_limit_outside_project(
     _composer(index)
     _write(index, "a.module", "<?php use Psr\\A;")
     _write(index, "b.php", "<?php use Psr\\B;")
-    _seed(index, "psr/A.php", "<?php namespace Psr; class A {}")
-    _seed(index, "psr/B.php", "<?php namespace Psr; class B {}")
+    for name in ("A", "B"):
+        code = f"<?php namespace Psr; class {name} {{}}"
+        await _index_php(index, _write(index, f"psr/{name}.php", code))
     monkeypatch.chdir(tmp_path)
 
-    result = await _imports(index, resolver, *sources, limit=1)
+    today, new = await _imports(index, resolver, *sources, limit=1)
 
-    assert result == ([expected], [])
+    assert set(today) == {expected}
+    assert new == []
 
 
 @pytest.mark.parametrize("second_class", ["Other", "Task"], ids=["different", "same"])
@@ -859,13 +1026,18 @@ async def test_composer_new_precedes_index_miss_with_or_without_warm_cache(
 ):
     _composer(index)
     _write(index, "main.php", "<?php use Lib\\Other;\nuse Psr\\{Task};")
-    _seed(index, "psr/Task.php", "<?php namespace Psr; class Task {}")
-    _seed(index, "Other.php", "<?php namespace Lib; class Other {}")
+    task = _write(index, "psr/Task.php", "<?php namespace Psr; class Task {}")
+    other = _write(index, "Other.php", "<?php namespace Lib; class Other {}")
+    await _index_php(index, task)
+    await _index_php(index, other)
 
     cold = await _imports(index, resolver, "main.php", limit=1)
     warm = await _imports(index, resolver, "main.php", limit=1)
 
-    assert cold == warm == ([], ["psr/Task.php"])
+    assert cold == warm
+    today, new = cold
+    assert today == []
+    assert set(new) == {"psr/Task.php"}
     assert index.candidate_queries == []
 
 
@@ -875,17 +1047,18 @@ async def test_composer_hit_spends_last_slot_even_without_chunks(
 ):
     _composer(index)
     _write(index, "main.php", "<?php use Psr\\Task;\nuse Lib\\Other;")
-    _seed(index, "Other.php", "<?php namespace Lib; class Other {}")
+    other = _write(index, "Other.php", "<?php namespace Lib; class Other {}")
+    await _index_php(index, other)
+    task = _write(index, "psr/Task.php", "<?php namespace Psr; class Task {}")
     if stored == "indexed":
-        _seed(index, "psr/Task.php", "<?php namespace Psr; class Task {}")
-    else:
-        _write(index, "psr/Task.php", "<?php namespace Psr; class Task {}")
-        if stored == "chunkless":
-            index.insert_file(File(FilePath("psr/Task.php"), 1.0, Language.PHP, 34))
+        await _index_php(index, task)
+    elif stored == "chunkless":
+        index.insert_file(File(FilePath("psr/Task.php"), 1.0, Language.PHP, 34))
 
-    result = await _imports(index, resolver, "main.php", limit=1)
+    today, new = await _imports(index, resolver, "main.php", limit=1)
 
-    assert result == (["psr/Task.php"] if stored == "indexed" else [], [])
+    assert set(today) == ({"psr/Task.php"} if stored == "indexed" else set())
+    assert new == []
     assert index.candidate_queries == []
 
 
@@ -893,12 +1066,15 @@ async def test_filtered_composer_hit_is_not_a_miss_and_costs_no_slot(index, reso
     _composer(index)
     _write(index, "main.php", "<?php use Psr\\Task;\nuse Lib\\Other;")
     _write(index, "psr/Task.php", "<?php namespace Psr; class Task {}")
-    _seed(index, "src/Unchosen.php", "<?php namespace Psr; class Task {}")
-    _seed(index, "src/Other.php", "<?php namespace Lib; class Other {}")
+    task = _write(index, "src/Unchosen.php", "<?php namespace Psr; class Task {}")
+    other = _write(index, "src/Other.php", "<?php namespace Lib; class Other {}")
+    await _index_php(index, task)
+    await _index_php(index, other)
 
-    result = await _imports(index, resolver, "main.php", limit=1, path_filter="src")
+    today, new = await _imports(index, resolver, "main.php", limit=1, path_filter="src")
 
-    assert result == ([], ["src/Other.php"])
+    assert today == []
+    assert set(new) == {"src/Other.php"}
     _assert_one_candidate_query(index, "other")
 
 
@@ -910,14 +1086,17 @@ async def test_composer_names_are_not_queried_when_missed_in_another_package(
     _write(index, "isolated/composer.json", "{}")
     _write(index, "isolated/entry.php", "<?php use psr\\task;\nuse Lib\\Other;")
     _write(index, "psr/Task.php", "<?php namespace Psr; class Task {}")
-    _seed(index, "src/Task.php", "<?php namespace Psr; class Task {}")
-    _seed(index, "src/Other.php", "<?php namespace Lib; class Other {}")
+    task = _write(index, "src/Task.php", "<?php namespace Psr; class Task {}")
+    other = _write(index, "src/Other.php", "<?php namespace Lib; class Other {}")
+    await _index_php(index, task)
+    await _index_php(index, other)
 
-    result = await _imports(
+    today, new = await _imports(
         index, resolver, "isolated/entry.php", "root.php", path_filter="src"
     )
 
-    assert result == ([], ["src/Other.php"])
+    assert today == []
+    assert set(new) == {"src/Other.php"}
     _assert_one_candidate_query(index, "other")
 
 
@@ -926,13 +1105,17 @@ async def test_two_sources_share_one_batched_query_and_distinct_path_limit(
 ):
     _write(index, "first.php", "<?php use Lib\\First;\nuse Lib\\AlsoFirst;")
     _write(index, "second.php", "<?php use Lib\\Second;\nuse Lib\\Third;")
-    _seed(index, "z.php", "<?php namespace Lib; class First {} class AlsoFirst {}")
-    _seed(index, "b.php", "<?php namespace Lib; class Second {}")
-    _seed(index, "a.php", "<?php namespace Lib; class Third {}")
+    for path, code in (
+        ("z.php", "<?php namespace Lib; class First {} class AlsoFirst {}"),
+        ("b.php", "<?php namespace Lib; class Second {}"),
+        ("a.php", "<?php namespace Lib; class Third {}"),
+    ):
+        await _index_php(index, _write(index, path, code))
 
-    result = await _imports(index, resolver, "first.php", "second.php", limit=2)
+    today, new = await _imports(index, resolver, "first.php", "second.php", limit=2)
 
-    assert result == ([], ["z.php", "b.php"])
+    assert today == []
+    assert list(dict.fromkeys(new)) == ["z.php", "b.php"]
     _assert_one_candidate_query(index, "first|alsofirst|second|third")
 
 
@@ -2854,6 +3037,434 @@ async def test_diff_read_accepts_an_unchanged_crlf_import(index):
     (call,) = models.synthesis_calls
     assert code.replace("\r\n", "\n") in call.prompt
     assert "warnings" not in answer["metadata"]
+
+
+async def _index_diff_research_entry(
+    index: ObservedIndex, models: PipelineModels, use: str
+) -> None:
+    """Index an entry point and expose only its class to semantic search."""
+    code = f"<?php\n{use}\nclass Entry {{}}\n"
+    await _index_php(index, _write(index, "Z.php", code))
+    (entry,) = [
+        chunk
+        for chunk in _fetch_import_chunks("Z.php", index, 0.3)
+        if chunk["chunk_type"] == "class"
+    ]
+    index.insert_embeddings_batch(
+        [
+            {
+                "chunk_id": entry["id"],
+                "provider": models.name,
+                "model": models.model,
+                "dims": 3,
+                "embedding": [1.0, 0.0, 0.0],
+            }
+        ]
+    )
+
+
+def _shifted_declaration(padding: int) -> str:
+    """Place the declaration near the character cap without moving its decoy."""
+    methods = []
+    for i in range(70):
+        extra = "x" * padding if i == 20 else ""
+        methods.append(
+            f"    public function m{i}(int $a): int {{ "
+            f"return compute($a, 'text number {i}{extra}', {i}) + {i}; }}\n"
+        )
+    return (
+        "<?php\n$text = 'class Task {}';\n"
+        + "\n" * 11_500
+        + f"class Big {{\n{''.join(methods)}}}\nclass Task {{}}\n"
+    )
+
+
+@pytest.mark.parametrize(
+    ("padding", "tail", "accepted"),
+    [
+        pytest.param(59, "", False, id="before-declaration"),
+        pytest.param(55, "class Ta", False, id="inside-declaration"),
+        pytest.param(52, "class Task {}\n", True, id="after-declaration"),
+    ],
+)
+async def test_diff_read_requires_the_real_declaration_line(
+    index, padding, tail, accepted
+):
+    models = PipelineModels()
+    provider = _DiffResearchProvider(index)
+    code = _shifted_declaration(padding)
+    await _index_php(index, _write(index, "A.php", code))
+    await _index_diff_research_entry(index, models, "use Task;")
+    chunks = _fetch_import_chunks("A.php", index, 0.3)
+    reader = FileReader(_services(provider, models))
+    excerpt = (await reader.read_files_with_budget(chunks, models))["A.php"]
+    assert len(excerpt) == 16_000
+    assert "$text = 'class Task {}';" in excerpt
+    assert excerpt.endswith(f"69', 69) + 69; }}\n}}\n{tail}")
+    assert ("\nclass Task {}\n" in excerpt) is accepted
+
+    answer = await _code_research(provider, models)
+
+    (call,) = models.synthesis_calls
+    assert ("### A.php\n" in _source_sections(call.prompt)) is accepted
+    assert answer["metadata"]["sources"]["files"] == (
+        ["A.php", "Z.php"] if accepted else ["Z.php"]
+    )
+
+
+_SQL_WITH_DOUBLE_QUOTES = (
+    r'return "SELECT id, email, created_at FROM users WHERE name = \"x\" '
+    'AND state = 1 ORDER BY created_at";'
+)
+_SQL_WITH_SINGLE_QUOTES = (
+    r"return 'SELECT id, email, created_at FROM users WHERE name = \'x\' "
+    "AND state = 1 ORDER BY created_at';"
+)
+
+
+def _sql_class(statement: str) -> str:
+    """Put an escaped query in a method so the parser indexes embedded evidence."""
+    return (
+        "<?php\nnamespace Lib;\nclass Task {\n    public function q() {\n"
+        f"        {statement}\n    }}\n}}\n"
+    )
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [_SQL_WITH_DOUBLE_QUOTES, _SQL_WITH_SINGLE_QUOTES],
+    ids=["double", "single"],
+)
+async def test_diff_read_lists_whole_import_with_normalized_sql(index, statement):
+    models = PipelineModels()
+    provider = _DiffResearchProvider(index)
+    code = _sql_class(statement)
+    await _index_php(index, _write(index, "A.php", code))
+    await _index_diff_research_entry(index, models, r"use Lib\Task;")
+    (sql,) = [
+        chunk
+        for chunk in _fetch_import_chunks("A.php", index, 0.3)
+        if chunk["symbol"] == "embedded_sql_line_5"
+    ]
+    assert sql["content"] not in code
+
+    answer = await _code_research(provider, models)
+
+    (call,) = models.synthesis_calls
+    assert code.rstrip() in _source_sections(call.prompt)
+    assert answer["metadata"]["sources"]["files"] == ["A.php", "Z.php"]
+
+
+@pytest.mark.parametrize(
+    "cut_sql", [False, True], ids=["whole-sql-line", "cut-sql-line"]
+)
+async def test_diff_read_requires_normalized_sql_lines_in_a_cut_file(index, cut_sql):
+    models = PipelineModels()
+    provider = _DiffResearchProvider(index)
+    code = _sql_class(_SQL_WITH_DOUBLE_QUOTES) + " " * 17_000
+    await _index_php(index, _write(index, "A.php", code))
+    chunks = _fetch_import_chunks("A.php", index, 0.3)
+    (sql,) = [chunk for chunk in chunks if chunk["symbol"] == "embedded_sql_line_5"]
+    reader = FileReader(_services(provider, models))
+    excerpt = (await reader.read_files_with_budget(chunks, models))["A.php"]
+    assert isinstance(excerpt, BudgetedSourceExcerpt)
+    assert excerpt.line_spans is not None
+    assert _SQL_WITH_DOUBLE_QUOTES in excerpt and sql["content"] not in excerpt
+    if cut_sql:
+        cut = excerpt.index("ORDER BY", excerpt.index(_SQL_WITH_DOUBLE_QUOTES))
+        provider.transient_source_budget_bytes = cut * 4
+        shortened = (await reader.read_files_with_budget(chunks, models))["A.php"]
+        assert shortened == excerpt[:cut]
+        assert _SQL_WITH_DOUBLE_QUOTES not in shortened
+
+    evidence = await read_import_evidence([], {}, chunks, reader, models)
+
+    if cut_sql:
+        assert evidence is None
+    else:
+        assert evidence is not None
+        assert evidence.contents == {"A.php": excerpt}
+
+
+@pytest.mark.parametrize(
+    ("suffix", "accepted"),
+    [
+        pytest.param("{}" + " " * 17_000, True, id="only-trailing-spaces-cut"),
+        pytest.param(
+            "{ const VALUE = '" + "x" * 17_000 + "end'; }",
+            False,
+            id="class-body-cut",
+        ),
+    ],
+)
+async def test_diff_read_distinguishes_complete_code_on_a_cut_single_line(
+    index, suffix, accepted
+):
+    models = PipelineModels()
+    provider = _DiffResearchProvider(index)
+    code = f"<?php class Task {suffix}"
+    await _index_php(index, _write(index, "A.php", code))
+    chunks = _fetch_import_chunks("A.php", index, 0.3)
+    assert chunks
+    reader = FileReader(_services(provider, models))
+    excerpt = (await reader.read_files_with_budget(chunks, models))["A.php"]
+    assert excerpt == code[:16_000]
+
+    evidence = await read_import_evidence([], {}, chunks, reader, models)
+
+    assert (evidence is not None) is accepted
+
+
+async def test_diff_read_accepts_normalized_sql_at_a_cut_before_the_newline(index):
+    models = PipelineModels()
+    provider = _DiffResearchProvider(index)
+    line = f"<?php class Task {{ function q() {{ {_SQL_WITH_DOUBLE_QUOTES} }} }}"
+    code = line + "\n" + " " * 17_000
+    await _index_php(index, _write(index, "A.php", code))
+    chunks = _fetch_import_chunks("A.php", index, 0.3)
+    (sql,) = [chunk for chunk in chunks if chunk["symbol"] == "embedded_sql_line_1"]
+    assert sql["content"] not in line
+    provider.transient_source_budget_bytes = len(line) * 4
+    reader = FileReader(_services(provider, models))
+    excerpt = (await reader.read_files_with_budget(chunks, models))["A.php"]
+    assert excerpt == line
+
+    evidence = await read_import_evidence([], {}, chunks, reader, models)
+
+    assert evidence is not None
+    assert evidence.contents == {"A.php": line}
+
+
+async def test_diff_read_accepts_an_indexed_chunk_ending_on_a_blank_line(index):
+    models = PipelineModels()
+    provider = _DiffResearchProvider(index)
+    prefix = "$load = function () {\n    prepare();\n"
+    code = f"<?php\n{prefix}\n    class Task {{}}\n}};\n" + " " * 17_000
+    await _index_php(index, _write(index, "A.php", code))
+    (block,) = [
+        chunk
+        for chunk in _fetch_import_chunks("A.php", index, 0.3)
+        if chunk["chunk_type"] == "block" and "prepare();" in chunk["code"]
+    ]
+    assert block["end_line"] == 4
+    reader = FileReader(_services(provider, models))
+    excerpt = (await reader.read_files_with_budget([block], models))["A.php"]
+    assert excerpt == prefix
+
+    evidence = await read_import_evidence([], {}, [block], reader, models)
+
+    assert evidence is not None
+    assert evidence.contents == {"A.php": prefix}
+
+
+async def _read_diff_import_candidate(
+    index: ObservedIndex, provider: _DiffResearchProvider, models: PipelineModels
+) -> BudgetedSourceExcerpt:
+    """Read the candidate before import verification decides whether to place it."""
+    chunks = _fetch_import_chunks("A.php", index, 0.3)
+    reader = FileReader(_services(provider, models))
+    excerpt = (await reader.read_files_with_budget(chunks, models))["A.php"]
+    assert isinstance(excerpt, BudgetedSourceExcerpt)
+    return excerpt
+
+
+@pytest.mark.parametrize(
+    ("damage", "cut"),
+    [
+        pytest.param("offset", True, id="old-offset-cut"),
+        pytest.param("latin1", False, id="latin1-whole"),
+        pytest.param("latin1", True, id="latin1-cut"),
+        pytest.param("revision", False, id="wrong-revision-whole"),
+        pytest.param("revision", True, id="wrong-revision-cut"),
+    ],
+)
+async def test_diff_read_rejects_unmatched_php_chunk_text(index, damage, cut):
+    models = PipelineModels()
+    provider = _DiffResearchProvider(index)
+    padding = " " * 17_000 if cut else ""
+    target = index.get_base_directory() / "A.php"
+    if damage == "offset":
+        declaration = "class Task {}"
+        target.write_bytes(("\n" * 20 + f"<?php\n{declaration}\n" + padding).encode())
+        await _index_php(index, target)
+        index.execute_query(
+            "UPDATE chunks SET start_line = start_line - 20, end_line = end_line - 20"
+        )
+    elif damage == "latin1":
+        declaration = "class Task { const LABEL = 'café'; }"
+        target.write_bytes(f"<?php\n{declaration}\n{padding}".encode("latin-1"))
+        await _index_php(index, target)
+    else:
+        declaration = "class Task { const VALUE = 2; }"
+        target.write_bytes(f"<?php\n{declaration}\n{padding}".encode())
+        await _index_php(index, target)
+        current_code = f"<?php\nclass Task {{ const VALUE = 1; }}\n{padding}"
+        target.write_bytes(current_code.encode())
+        index.execute_query(
+            "UPDATE files SET content_hash = ? WHERE path = ?",
+            [xxhash.xxh3_64(target.read_bytes()).hexdigest(), "A.php"],
+        )
+    (stored,) = _class_chunks(index, "A.php")
+    assert declaration in stored["code"]
+    excerpt = await _read_diff_import_candidate(index, provider, models)
+    assert (excerpt.line_spans is not None) is cut
+    assert declaration not in excerpt
+    if damage == "offset":
+        assert not excerpt.strip()
+    elif damage == "latin1":
+        assert "LABEL = 'caf';" in excerpt
+    else:
+        assert "VALUE = 1" in excerpt
+    await _index_diff_research_entry(index, models, "use Task;")
+
+    answer = await _code_research(provider, models)
+
+    assert answer["metadata"]["sources"]["files"] == ["Z.php"]
+
+
+@pytest.mark.parametrize("cut", [False, True], ids=["whole", "cut"])
+async def test_diff_read_rejects_an_embedded_sql_row_with_a_different_query(index, cut):
+    models = PipelineModels()
+    provider = _DiffResearchProvider(index)
+    padding = " " * 17_000 if cut else ""
+    code = _sql_class(_SQL_WITH_DOUBLE_QUOTES) + padding
+    await _index_php(index, _write(index, "A.php", code))
+    (sql,) = [
+        chunk
+        for chunk in _fetch_import_chunks("A.php", index, 0.3)
+        if chunk["chunk_type"] == ChunkType.EMBEDDED_SQL.value
+    ]
+    assert "state = 1" in sql["code"]
+    assert sql["code"] not in code
+    index.execute_query(
+        "UPDATE chunks SET code = ? WHERE id = ?",
+        [sql["code"].replace("state = 1", "state = 2"), sql["id"]],
+    )
+    excerpt = await _read_diff_import_candidate(index, provider, models)
+    assert (excerpt.line_spans is not None) is cut
+    assert _SQL_WITH_DOUBLE_QUOTES in excerpt
+    await _index_diff_research_entry(index, models, r"use Lib\Task;")
+
+    answer = await _code_research(provider, models)
+
+    assert answer["metadata"]["sources"]["files"] == ["Z.php"]
+
+
+@pytest.mark.parametrize("cut", [False, True], ids=["whole", "cut"])
+async def test_diff_read_does_not_unescape_a_class_chunk(index, cut):
+    models = PipelineModels()
+    provider = _DiffResearchProvider(index)
+    declaration = r"class Task { const LABEL = 'first\nsecond'; }"
+    padding = " " * 17_000 if cut else ""
+    code = f"<?php\n{declaration}\n{padding}"
+    await _index_php(index, _write(index, "A.php", code))
+    (stored,) = _class_chunks(index, "A.php")
+    assert declaration in stored["code"]
+    rewritten = stored["code"].replace(r"\n", "\n")
+    index.execute_query(
+        "UPDATE chunks SET code = ? WHERE chunk_type = 'class'", [rewritten]
+    )
+    excerpt = await _read_diff_import_candidate(index, provider, models)
+    assert (excerpt.line_spans is not None) is cut
+    assert declaration in excerpt
+    assert rewritten not in excerpt
+    await _index_diff_research_entry(index, models, "use Task;")
+
+    answer = await _code_research(provider, models)
+
+    assert answer["metadata"]["sources"]["files"] == ["Z.php"]
+
+
+@pytest.mark.parametrize("cut", [False, True], ids=["whole", "cut"])
+async def test_diff_read_accepts_split_chunk_text_below_its_reported_line(index, cut):
+    models = PipelineModels()
+    provider = _DiffResearchProvider(index)
+    statements = "".join(f"echo '{letter * 170}';\n" for letter in "abcdefgh")
+    padding = " " * 17_000 if cut else ""
+    code = f"<?php\nif (true) {{\nclass Task {{}}\n\n{statements}}}\n{padding}"
+    await _index_php(index, _write(index, "A.php", code))
+    (first_part,) = [
+        chunk
+        for chunk in _fetch_import_chunks("A.php", index, 0.3)
+        if chunk["symbol"] == "statement_line_2_part1"
+    ]
+    start, end = first_part["start_line"], first_part["end_line"]
+    own_lines = "\n".join(code.split("\n")[start - 1 : end])
+    assert first_part["content"] not in own_lines
+    assert first_part["content"] in code
+    excerpt = await _read_diff_import_candidate(index, provider, models)
+    assert (excerpt.line_spans is not None) is cut
+    await _index_diff_research_entry(index, models, "use Task;")
+
+    answer = await _code_research(provider, models)
+
+    assert answer["metadata"]["sources"]["files"] == ["A.php", "Z.php"]
+
+
+async def test_diff_read_does_not_match_an_earlier_decoy_for_a_shifted_row(index):
+    models = PipelineModels()
+    provider = _DiffResearchProvider(index)
+    decoy = "$text = 'class Task {}';"
+    code = f"<?php\n{decoy}\n" + "\n" * 20 + "class Task {}\n" + " " * 17_000
+    await _index_php(index, _write(index, "A.php", code))
+    index.execute_query(
+        "UPDATE chunks SET start_line = 10, end_line = 10 WHERE chunk_type = 'class'"
+    )
+    excerpt = await _read_diff_import_candidate(index, provider, models)
+    assert excerpt.line_spans is not None
+    assert decoy in excerpt
+    assert excerpt.count("class Task {}") == 1
+    await _index_diff_research_entry(index, models, "use Task;")
+
+    answer = await _code_research(provider, models)
+
+    assert answer["metadata"]["sources"]["files"] == ["Z.php"]
+
+
+async def test_diff_read_accepts_complete_escaped_sql_on_a_cut_line(index):
+    models = PipelineModels()
+    provider = _DiffResearchProvider(index)
+    line = f"<?php class Task {{ function q() {{ {_SQL_WITH_DOUBLE_QUOTES} }} }}"
+    code = line + " " * 17_000
+    await _index_php(index, _write(index, "A.php", code))
+    excerpt = await _read_diff_import_candidate(index, provider, models)
+    assert excerpt == code[:16_000]
+    assert excerpt.line_spans is not None
+    assert _SQL_WITH_DOUBLE_QUOTES in excerpt
+    await _index_diff_research_entry(index, models, "use Task;")
+
+    answer = await _code_research(provider, models)
+
+    assert answer["metadata"]["sources"]["files"] == ["A.php", "Z.php"]
+
+
+async def test_diff_read_cannot_continue_below_a_cut_line_read_out_of_order(index):
+    models = PipelineModels()
+    provider = _DiffResearchProvider(index)
+    declaration = "class Task {}"
+    next_line = "$next = 1;"
+    prefix = f"<?php\n{declaration}"
+    code = f"{prefix}{' ' * 100}\n{next_line}\n"
+    await _index_php(index, _write(index, "A.php", code))
+    index.execute_query(
+        "UPDATE chunks SET code = ? WHERE chunk_type = 'class'",
+        [f"{declaration}\n{next_line}"],
+    )
+    chunks = _fetch_import_chunks("A.php", index, 0.3)
+    (task,) = [row for row in chunks if row["chunk_type"] == ChunkType.CLASS.value]
+    (block,) = [row for row in chunks if row["code"] == next_line]
+    assert task["start_line"] == task["end_line"] == 2
+    assert block["start_line"] == block["end_line"] == 3
+    pending = [block, task]
+    expected_excerpt = f"{next_line}{EXCERPT_SEPARATOR}{prefix}"
+    provider.transient_source_budget_bytes = len(expected_excerpt) * 4
+    reader = FileReader(_services(provider, models))
+    excerpt = (await reader.read_files_with_budget(pending, models))["A.php"]
+    assert excerpt == expected_excerpt
+
+    evidence = await read_import_evidence([], {}, pending, reader, models)
+
+    assert evidence is None
 
 
 @pytest.mark.parametrize(
