@@ -29,6 +29,7 @@ from chunkhound.interfaces.llm_provider import (
     OutputLimitPolicy,
 )
 from chunkhound.mcp_server.tools import _DiffResearchProvider, deep_research_impl
+from chunkhound.parsers.mappings.php_names import declarations_from_source
 from chunkhound.parsers.parser_factory import ParserFactory
 from chunkhound.providers.database.duckdb_provider import DuckDBProvider
 from chunkhound.services.clustering_service import ClusterGroup
@@ -58,6 +59,9 @@ from chunkhound.services.research.shared.import_resolution_helper import (
 )
 from chunkhound.services.research.shared.import_resolver import ImportResolverService
 from chunkhound.services.research.shared.models import ResearchContext
+from chunkhound.services.research.shared.php_index_imports import (
+    find_indexed_php_imports,
+)
 from chunkhound.services.research.v1.pluggable_research_service import (
     PluggableResearchService,
 )
@@ -70,7 +74,9 @@ class ObservedIndex(DuckDBProvider):
 
     candidate_queries: list[list[Any] | None]
     candidate_paths: list[str]
+    unreadable_queries: list[list[Any] | None]
     fail_query = False
+    fail_unreadable_query = False
 
     def execute_query(
         self, query: str, params: list[Any] | None = None
@@ -82,6 +88,10 @@ class ObservedIndex(DuckDBProvider):
             rows = super().execute_query(query, params)
             self.candidate_paths.extend(row["path"] for row in rows)
             return rows
+        if "SELECT f.path, c.chunk_type" in query:
+            self.unreadable_queries.append(params)
+            if self.fail_unreadable_query:
+                return super().execute_query("SELECT * FROM missing_chunks")
         return super().execute_query(query, params)
 
 
@@ -92,6 +102,7 @@ def index(tmp_path: Path) -> Iterator[ObservedIndex]:
     db = ObservedIndex(tmp_path / "chunks.db", base_directory=root)
     db.candidate_queries = []
     db.candidate_paths = []
+    db.unreadable_queries = []
     db.connect()
     try:
         yield db
@@ -227,14 +238,18 @@ def _assert_one_candidate_query(index: ObservedIndex, names: str) -> None:
     code, symbol = params
     assert f"(?:{names})" in code
     assert symbol.startswith(f"^(?:{names})")
+    assert index.unreadable_queries == []
 
 
 async def _index_php(index: ObservedIndex, target: Path) -> None:
     """Store the real parser's chunks and the current source hash."""
+    await _index_source(index, target, Language.PHP)
+
+
+async def _index_source(index: ObservedIndex, target: Path, language: Language) -> None:
+    """Store chunks produced by a real language parser."""
     coordinator = _services(index).indexing_coordinator
-    coordinator.add_language_parser(
-        Language.PHP, ParserFactory().create_parser(Language.PHP)
-    )
+    coordinator.add_language_parser(language, ParserFactory().create_parser(language))
     indexed = await coordinator.process_file(target, skip_embeddings=True)
     assert indexed["status"] == "success"
 
@@ -339,15 +354,17 @@ async def test_duplicate_declaration_even_outside_filter_blocks_resolution(
     assert result == ([], [])
 
 
-@pytest.mark.parametrize("stale", ["renamed", "deleted", "outside", "unreadable"])
+@pytest.mark.parametrize(
+    "stale", ["renamed", "deleted", "outside", "directory", "loop", "non-directory"]
+)
 async def test_stale_candidate_cannot_block_live_match(
     index, resolver, tmp_path, stale
 ):
     _write(index, "main.php", "<?php use Lib\\Task;")
     code = "<?php namespace Lib; class Task {}"
-    _seed(index, "src/Valid.php", code)
-    _seed(index, "other/Stale.php", code)
-    suspect = index.get_base_directory() / "other/Stale.php"
+    await _index_php(index, _write(index, "src/Valid.php", code))
+    suspect = _write(index, "other/Stale.php", code)
+    await _index_php(index, suspect)
     suspect.unlink()
     if stale == "renamed":
         suspect.write_text("<?php namespace Lib; class Other {}", encoding="utf-8")
@@ -355,12 +372,360 @@ async def test_stale_candidate_cannot_block_live_match(
         outside = tmp_path / "Outside.php"
         outside.write_text(code, encoding="utf-8")
         suspect.symlink_to(outside)
-    elif stale == "unreadable":
+    elif stale == "directory":
         suspect.mkdir()
+    elif stale == "loop":
+        suspect.symlink_to(suspect.name)
+    elif stale == "non-directory":
+        suspect.parent.rmdir()
+        suspect.parent.write_text(code, encoding="utf-8")
 
-    result = await _imports(index, resolver, "main.php")
+    today, new = await _imports(index, resolver, "main.php")
 
-    assert result == ([], ["src/Valid.php"])
+    assert today == []
+    assert set(new) == {"src/Valid.php"}
+    _assert_one_candidate_query(index, "task")
+
+
+def _deny_candidate_read(monkeypatch: pytest.MonkeyPatch, target: Path) -> None:
+    """Deny reads of one working-tree file after it has been indexed."""
+    target = target.resolve()
+    read_bytes = Path.read_bytes
+
+    def read(path: Path) -> bytes:
+        """Deny only the selected read."""
+        if path == target:
+            raise PermissionError("Reading this candidate is not permitted")
+        return read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", read)
+
+
+@pytest.mark.parametrize("real", ["Real.php", "Real.module"])
+async def test_lookup_uses_indexed_file_language(index, real):
+    code = "<?php namespace Lib; class Task {}"
+    python = _write(index, "x.py", f'class Task:\n    """{code}"""\n')
+    await _index_source(index, python, Language.PYTHON)
+    await _index_php(index, _write(index, real, code))
+
+    result = find_indexed_php_imports(
+        index.execute_query, index.get_base_directory(), ["Lib\\Task"], None
+    )
+
+    assert result == [real]
+    assert index.candidate_paths == [real]
+    _assert_one_candidate_query(index, "task")
+
+
+async def test_lookup_prefers_file_language_to_chunk_language_and_suffix(index):
+    code = "<?php namespace Lib; class Task {}"
+    await _index_php(index, _write(index, "Real.php", code))
+    await _index_php(index, _write(index, "Stale.php", code))
+    index.execute_query(
+        "UPDATE files SET language = 'python' WHERE path = ?", ["Stale.php"]
+    )
+
+    result = find_indexed_php_imports(
+        index.execute_query, index.get_base_directory(), ["Lib\\Task"], None
+    )
+
+    assert result == ["Real.php"]
+    assert index.candidate_paths == ["Real.php"]
+    _assert_one_candidate_query(index, "task")
+
+
+@pytest.mark.parametrize(
+    ("name", "duplicate"),
+    [
+        pytest.param("Lib\\Task", "namespace Lib; class Task {}", id="plain"),
+        pytest.param(
+            "Lib\\Task",
+            "namespace Lib;\n\nuse A\\B;\nuse A\\C;\n\nclass Task {}",
+            id="merged-imports",
+        ),
+        pytest.param("Lib\\Task", "namespace Lib { class Task {} }", id="braced"),
+        pytest.param("Task", "class Task {}", id="global"),
+        pytest.param(
+            "Task",
+            "namespace Lib { class Other {} }\nnamespace { class Task {} }",
+            id="braced-global",
+        ),
+        pytest.param(
+            "Lib\\Task", f"namespace Lib;\nclass /* {'word ' * 400}*/ Task {{}}",
+            id="split-class",
+        ),
+        pytest.param(
+            "Lib\\Task",
+            f"namespace /* {'word ' * 400}*/ Lib;\nclass Task {{}}",
+            id="split-namespace",
+        ),
+        pytest.param(
+            "Lib\\Task",
+            "namespace Lib;\nclass Other {}\nclass Task {}",
+            id="merged-types",
+        ),
+        pytest.param("Lib\\Task", "namespace liB; class taSK {}", id="ascii-case"),
+        pytest.param(
+            "Lib\\Sub\\Task", "namespace /* x */ Lib\\ /* y */ Sub; class Task {}",
+            id="namespace-comments",
+        ),
+    ],
+)
+async def test_unreadable_indexed_duplicate_blocks_live_match(
+    index, monkeypatch, name, duplicate
+):
+    namespace, _, short_name = name.rpartition("\\")
+    header = f"namespace {namespace}; " if namespace else ""
+    real = _write(index, "src/Real.php", f"<?php {header}class {short_name} {{}}")
+    suspect = _write(index, "other/Dup.php", f"<?php {duplicate}")
+    await _index_php(index, real)
+    await _index_php(index, suspect)
+    _deny_candidate_read(monkeypatch, suspect)
+
+    result = find_indexed_php_imports(
+        index.execute_query, index.get_base_directory(), [name], "src/"
+    )
+
+    assert result == []
+    assert index.candidate_paths == ["other/Dup.php", "src/Real.php"]
+    assert len(index.candidate_queries) == 1
+    assert index.unreadable_queries == [[["other/Dup.php"]]]
+
+
+@pytest.mark.parametrize("method", ["resolve", "stat"])
+async def test_candidate_metadata_permission_failure_blocks_match(
+    index, monkeypatch, method
+):
+    code = "<?php namespace Lib; class Task {}"
+    real = _write(index, "Real.php", code)
+    suspect = _write(index, "Dup.php", code)
+    await _index_php(index, real)
+    await _index_php(index, suspect)
+    target = suspect if method == "resolve" else suspect.resolve()
+    original = getattr(Path, method)
+
+    def deny(path: Path, *args: Any, **kwargs: Any) -> Any:
+        """Deny only the selected filesystem operation."""
+        if path == target:
+            raise PermissionError("Candidate metadata is not accessible")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, method, deny)
+
+    result = find_indexed_php_imports(
+        index.execute_query, index.get_base_directory(), ["Lib\\Task"], None
+    )
+
+    assert result == []
+    assert index.unreadable_queries == [[["Dup.php"]]]
+
+
+async def test_outside_candidate_with_inaccessible_target_does_not_block(
+    index, tmp_path, monkeypatch
+):
+    code = "<?php namespace Lib; class Task {}"
+    await _index_php(index, _write(index, "Real.php", code))
+    suspect = _write(index, "Link.php", code)
+    await _index_php(index, suspect)
+    outside = tmp_path / "private" / "Task.php"
+    outside.parent.mkdir()
+    outside.write_text(code, encoding="utf-8")
+    suspect.unlink()
+    suspect.symlink_to(outside)
+    resolve = Path.resolve
+
+    def resolve_inaccessible(path: Path, strict: bool = False) -> Path:
+        """Deny strict resolution only for the link to the inaccessible target."""
+        if path == suspect and strict:
+            raise PermissionError("Cannot search the target directory")
+        return resolve(path, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", resolve_inaccessible)
+
+    result = find_indexed_php_imports(
+        index.execute_query, index.get_base_directory(), ["Lib\\Task"], None
+    )
+
+    assert result == ["Real.php"]
+    assert index.candidate_paths == ["Link.php", "Real.php"]
+    _assert_one_candidate_query(index, "task")
+
+
+async def test_unreadable_candidate_blocks_only_the_matching_request(index, monkeypatch):
+    task = _write(index, "Task.php", "<?php namespace Lib; class Task {}")
+    other = _write(index, "Other.php", "<?php namespace Lib; class Other {}")
+    suspect = _write(index, "Dup.php", "<?php namespace Lib; class Task {}")
+    await _index_php(index, task)
+    await _index_php(index, other)
+    await _index_php(index, suspect)
+    _deny_candidate_read(monkeypatch, suspect)
+
+    result = find_indexed_php_imports(
+        index.execute_query,
+        index.get_base_directory(),
+        ["Lib\\Task", "Lib\\Other"],
+        None,
+    )
+
+    assert result == ["Other.php"]
+
+
+@pytest.mark.parametrize(
+    "suspect_code",
+    [
+        pytest.param("namespace M; class Task {}", id="different-namespace"),
+        pytest.param("class Task {}", id="global"),
+        pytest.param(
+            "namespace Lib; class Other { const NOTE = 'class Task {}'; }",
+            id="string-not-type",
+        ),
+        pytest.param("namespace Lib; class Task_part1 {}", id="literal-split-suffix"),
+    ],
+)
+async def test_unreadable_unrelated_candidate_does_not_block(
+    index, monkeypatch, suspect_code
+):
+    real = _write(index, "Real.php", "<?php namespace Lib; class Task {}")
+    suspect = _write(index, "Other.php", f"<?php {suspect_code}")
+    await _index_php(index, real)
+    await _index_php(index, suspect)
+    _deny_candidate_read(monkeypatch, suspect)
+
+    result = find_indexed_php_imports(
+        index.execute_query, index.get_base_directory(), ["Lib\\Task"], None
+    )
+
+    assert result == ["Real.php"]
+    assert index.candidate_paths == ["Other.php", "Real.php"]
+    assert index.unreadable_queries == [[["Other.php"]]]
+
+
+def _class_chunks(index: ObservedIndex, path: str) -> list[dict[str, Any]]:
+    """Retrieve stored fragments to verify the parser produced the intended fixture."""
+    return index.execute_query(
+        """
+        SELECT c.symbol, c.code FROM chunks c JOIN files f ON f.id = c.file_id
+        WHERE f.path = ? AND c.chunk_type = 'class'
+        """,
+        [path],
+    )
+
+
+@pytest.mark.parametrize(
+    ("small_type", "expected"),
+    [("", ["Real.php", "Small.php"]), ("\nclass Other {}", ["Real.php"])],
+    ids=["split-only", "next-to-small-type"],
+)
+async def test_unreadable_split_type_preserves_literal_suffix(
+    index, monkeypatch, small_type, expected
+):
+    real = _write(index, "Real.php", "<?php namespace Lib; class Task {}")
+    small = _write(index, "Small.php", "<?php namespace Lib; class Other {}")
+    methods = "".join(
+        f"    public function m{number}(): int {{ return {number}; }}\n"
+        for number in range(90)
+    )
+    suspect = _write(
+        index,
+        "Suspect.php",
+        f"<?php namespace Lib;\nclass Task_part1 {{\n{methods}}}{small_type}",
+    )
+    await _index_php(index, real)
+    await _index_php(index, small)
+    await _index_php(index, suspect)
+    assert any(
+        row["symbol"].startswith("Task_part1_part")
+        and "class Task_part1" not in row["code"]
+        for row in _class_chunks(index, "Suspect.php")
+    )
+    _deny_candidate_read(monkeypatch, suspect)
+
+    result = find_indexed_php_imports(
+        index.execute_query,
+        index.get_base_directory(),
+        ["Lib\\Task", "Lib\\Other"],
+        None,
+    )
+
+    assert result == expected
+    assert index.unreadable_queries == [[["Suspect.php"]]]
+
+
+@pytest.mark.parametrize(
+    ("opening", "closing"),
+    [("/*", "*/"), ("const NOTE = '", "';")],
+    ids=["block-comment", "string"],
+)
+async def test_unreadable_split_prose_does_not_declare_a_type(
+    index, monkeypatch, opening, closing
+):
+    real = _write(index, "Real.php", "<?php namespace Lib; class Task {}")
+    before = "".join(f"// This is line {number} of the note.\n" for number in range(100))
+    after = "".join(
+        f"// This is line {number} of the note.\n" for number in range(100, 200)
+    )
+    suspect = _write(
+        index,
+        "Prose.php",
+        f"<?php namespace Lib;\nclass Other {{\n"
+        f"{opening}\n{before}class Task {{}}\n{after}{closing}\n}}",
+    )
+    await _index_php(index, real)
+    await _index_php(index, suspect)
+    assert any(
+        declaration.full_name == "Task"
+        for row in _class_chunks(index, "Prose.php")
+        for declaration in declarations_from_source(f"<?php {row['code']}".encode())
+    )
+    _deny_candidate_read(monkeypatch, suspect)
+
+    result = find_indexed_php_imports(
+        index.execute_query, index.get_base_directory(), ["Lib\\Task"], None
+    )
+
+    assert result == ["Real.php"]
+    assert index.unreadable_queries == [[["Prose.php"]]]
+
+
+async def test_unreadable_merged_chunk_blocks_its_second_type(index, monkeypatch):
+    real = _write(index, "Real.php", "<?php namespace Lib; class Task {}")
+    suspect = _write(
+        index, "Merged.php", "<?php namespace Lib;\nclass Earlier {}\nclass Task {}"
+    )
+    await _index_php(index, real)
+    await _index_php(index, suspect)
+    (merged,) = _class_chunks(index, "Merged.php")
+    assert "class Earlier {}\nclass Task {}" in merged["code"]
+    _deny_candidate_read(monkeypatch, suspect)
+
+    result = find_indexed_php_imports(
+        index.execute_query, index.get_base_directory(), ["Lib\\Task"], None
+    )
+
+    assert result == []
+    assert index.unreadable_queries == [[["Merged.php"]]]
+
+
+async def test_unreadable_query_failure_returns_no_matches(index, monkeypatch):
+    real = _write(index, "Real.php", "<?php namespace Lib; class Task {}")
+    suspect = _write(index, "Other.php", "<?php namespace M; class Task {}")
+    await _index_php(index, real)
+    await _index_php(index, suspect)
+    _deny_candidate_read(monkeypatch, suspect)
+    index.fail_unreadable_query = True
+    messages = io.StringIO()
+    sink = logger.add(messages, level="WARNING")
+    try:
+        result = find_indexed_php_imports(
+            index.execute_query, index.get_base_directory(), ["Lib\\Task"], None
+        )
+    finally:
+        logger.remove(sink)
+
+    assert result == []
+    assert len(index.candidate_queries) == 1
+    assert index.unreadable_queries == [[["Other.php"]]]
+    assert messages.getvalue().count("Indexed PHP import lookup failed:") == 1
 
 
 async def test_two_index_rows_for_one_real_file_are_not_ambiguous(index, resolver):

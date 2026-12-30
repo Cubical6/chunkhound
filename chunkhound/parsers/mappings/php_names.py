@@ -290,6 +290,24 @@ def declarations_from_source(source: bytes) -> list[PhpDeclaration]:
     return declarations
 
 
+def namespaces_from_source(source: bytes) -> set[str]:
+    """Read complete, undamaged namespace headers with original casing.
+
+    An explicit global namespace is represented by an empty name.
+    """
+    root = tree_sitter.Parser(_PHP).parse(source).root_node
+    namespaces: set[str] = set()
+    for node in root.named_children:
+        if node.type != "namespace_definition" or node.has_error:
+            continue
+        name = node.child_by_field_name("name")
+        if name is None:
+            namespaces.add("")
+        elif normalized := _qualified_name(_leaves(name)):
+            namespaces.add(normalized)
+    return namespaces
+
+
 def _parse_use_statement(text: str) -> tree_sitter.Node | None:
     """Find an import node only when it is the entire statement supplied."""
     # The closing tag can terminate the statement without being part of its node.
