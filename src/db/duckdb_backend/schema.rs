@@ -99,7 +99,8 @@ impl DuckDbHnswBackend {
             CREATE TABLE IF NOT EXISTS chunks ({chunks});
             CREATE SEQUENCE IF NOT EXISTS embeddings_id_seq START 1;
             CREATE INDEX IF NOT EXISTS idx_files_path ON files(path);
-            CREATE INDEX IF NOT EXISTS idx_files_language ON files(language);
+            -- Drop the legacy index: it blocks language changes with chunks present.
+            DROP INDEX IF EXISTS idx_files_language;
             CREATE INDEX IF NOT EXISTS idx_chunks_file_id ON chunks(file_id);
             CREATE INDEX IF NOT EXISTS idx_chunks_type ON chunks(chunk_type);
             CREATE INDEX IF NOT EXISTS idx_chunks_symbol ON chunks(symbol);
@@ -209,5 +210,49 @@ impl DuckDbHnswBackend {
             })
             .collect();
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn setup_schema_drops_legacy_language_index_with_chunks_present() -> Result<(), DbError> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("index.duckdb");
+        let language_index_count = |conn: &Connection| -> duckdb::Result<i64> {
+            conn.query_row(
+                "SELECT count(*) FROM duckdb_indexes() WHERE index_name = 'idx_files_language'",
+                [],
+                |row| row.get(0),
+            )
+        };
+        {
+            let conn = Connection::open(&path)?;
+            DuckDbHnswBackend::setup_schema(&conn)?;
+            assert_eq!(language_index_count(&conn)?, 0);
+            conn.execute_batch(
+                "INSERT INTO files (id, path, name, language)
+                     VALUES (1, 'sample.php', 'sample.php', 'text');
+                 INSERT INTO chunks (file_id, chunk_type, code)
+                     VALUES (1, 'paragraph', 'example');
+                 CREATE INDEX idx_files_language ON files(language);",
+            )?;
+            assert_eq!(language_index_count(&conn)?, 1);
+        }
+
+        let conn = Connection::open(&path)?;
+        DuckDbHnswBackend::setup_schema(&conn)?;
+        assert_eq!(language_index_count(&conn)?, 0);
+        conn.execute("UPDATE files SET language = 'php' WHERE id = 1", [])?;
+
+        let stored: (String, String) = conn.query_row(
+            "SELECT f.language, c.code FROM files f JOIN chunks c ON c.file_id = f.id",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!(stored, ("php".to_owned(), "example".to_owned()));
+        Ok(())
     }
 }
