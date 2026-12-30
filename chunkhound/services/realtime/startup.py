@@ -476,8 +476,7 @@ class RealtimeStartupMixin:
             )
         except TimeoutError:
             logger.warning(
-                "Realtime Rust consumer stop did not finish within "
-                f"{timeout:.1f}s"
+                f"Realtime Rust consumer stop did not finish within {timeout:.1f}s"
             )
             return
         except Exception as error:  # pragma: no cover - defensive

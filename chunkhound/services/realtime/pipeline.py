@@ -807,9 +807,7 @@ class RealtimePipelineMixin:
                 None,
                 "idle",
             ):
-                drop_count = max(
-                    int(overflow.get("current_burst_dropped", 0) or 0), 1
-                )
+                drop_count = max(int(overflow.get("current_burst_dropped", 0) or 0), 1)
                 try:
                     rust_consumer.complete_overflow_burst(success)
                 except Exception as error:  # pragma: no cover - defensive
