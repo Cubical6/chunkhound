@@ -78,9 +78,17 @@ def _find_class(name: str, metadata: tuple[Path, dict] | None) -> list[Path]:
 
 
 def resolve_class_use_details(
-    text: str, base_dir: Path, source: Path
+    text: str,
+    base_dir: Path,
+    source: Path,
+    *,
+    resolved_names: list[str] | None = None,
 ) -> ClassUseResolution:
-    """Resolve classes from one import statement without running application code."""
+    """Resolve classes without running application code.
+
+    If requested, also collect resolved names so another import of the same type
+    doesn't trigger a second resolution method.
+    """
     match = _CLASS_USE.fullmatch(text)
     names = (
         [match[1]]
@@ -98,6 +106,8 @@ def resolve_class_use_details(
     if match:
         paths = _find_class(names[0], metadata)
         if paths:
+            if resolved_names is not None:
+                resolved_names.append(names[0])
             return ClassUseResolution(found_today=tuple(paths))
         return ClassUseResolution(missed=tuple(names))
 
@@ -107,6 +117,8 @@ def resolve_class_use_details(
         paths = _find_class(name, metadata)
         if paths:
             found.extend(paths)
+            if resolved_names is not None:
+                resolved_names.append(name)
         else:
             missed.append(name)
     return ClassUseResolution(found_new=tuple(found), missed=tuple(missed))

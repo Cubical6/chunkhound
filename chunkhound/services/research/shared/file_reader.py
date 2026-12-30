@@ -297,6 +297,8 @@ async def read_transient_sources_with_budget(
     chunks: list[dict[str, Any]],
     llm_manager: Any,
     max_tokens: int | None,
+    *,
+    transient_bytes_used: int = 0,
 ) -> dict[str, str] | None:
     """Retain bounded selected evidence, not the fetched corpus, for synthesis.
 
@@ -308,6 +310,9 @@ async def read_transient_sources_with_budget(
     byte_budget = getattr(provider, "transient_source_budget_bytes", None)
     if not isinstance(byte_budget, int) or byte_budget <= 0:
         return None
+    byte_budget -= transient_bytes_used
+    if byte_budget <= 0:
+        return {}
     llm = llm_manager.get_utility_provider()
     source_available = getattr(provider, "is_transient_source_available", None)
     grouped: dict[str, list[dict[str, Any]]] = {}
@@ -557,6 +562,8 @@ class FileReader:
         chunks: list[dict[str, Any]],
         llm_manager: Any,
         max_tokens: int | None = None,
+        *,
+        transient_bytes_used: int = 0,
     ) -> dict[str, str]:
         """Read files containing chunks within optional token budget.
 
@@ -567,12 +574,17 @@ class FileReader:
             chunks: List of chunks
             llm_manager: LLM manager for token estimation
             max_tokens: Maximum tokens for file contents (None = unlimited)
+            transient_bytes_used: Bytes retained by a preceding transient read
 
         Returns:
             Dictionary mapping file paths to contents
         """
         transient = await read_transient_sources_with_budget(
-            self._db_services.provider, chunks, llm_manager, max_tokens
+            self._db_services.provider,
+            chunks,
+            llm_manager,
+            max_tokens,
+            transient_bytes_used=transient_bytes_used,
         )
         if transient is not None:
             return transient

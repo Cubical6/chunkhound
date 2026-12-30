@@ -4,14 +4,14 @@ This module handles all citation-related operations for the deep research servic
 including reference mapping, citation remapping, validation, and source footer generation.
 
 Citation System Architecture:
-- File Reference Map: Maps file paths to sequential reference numbers [1], [2], [3]...
+- File Reference Map: Maps file paths to reference numbers; imports keep global IDs
 - Cluster Citations: Local [N] citations within individual cluster summaries
 - Global Citations: Remapped [N] citations in the final combined synthesis
 - Source Footer: Tree-structured display of analyzed files with chunk line ranges
 
 Citation Flow:
 1. Filter chunks to only include files present in synthesis
-2. Build file reference map (alphabetically sorted, 1-indexed)
+2. Build file reference map (alphabetically sorted, 1-indexed, then imports)
 3. Generate reference table for LLM prompt (tells LLM which [N] to use)
 4. Remap cluster-local citations to global numbers (for map-reduce synthesis)
 5. Validate all citations reference valid files
@@ -46,6 +46,7 @@ from chunkhound.services.research.shared.file_reader import BudgetedSourceExcerp
 
 # Pre-compiled regex patterns for citation processing
 _CITATION_PATTERN = re.compile(r"\[\d+\]")  # Matches [N] citations
+IMPORT_REFERENCE_KEY = "import_reference_number"
 
 
 class CitationManager:
@@ -110,38 +111,21 @@ class CitationManager:
     def build_file_reference_map(
         self, chunks: list[dict[str, Any]], files: dict[str, str]
     ) -> dict[str, int]:
-        """Build mapping of file paths to reference numbers.
+        """Number ordinary paths alphabetically and keep global IDs for imports.
 
-        Assigns sequential numbers to unique files in alphabetical order
-        for deterministic, consistent numbering across synthesis steps.
-
-        IMPORTANT: chunks must be pre-filtered to only include files present
-        in the files dict. This ensures consistent numbering without gaps.
-
-        Args:
-            chunks: List of chunks (must be pre-filtered to match files dict)
-            files: Dictionary of files used in synthesis
-
-        Returns:
-            Dictionary mapping file_path -> reference number (1-indexed)
-
-        Examples:
-            >>> files = {"src/main.py": "...", "tests/test.py": "..."}
-            >>> chunks = []  # Empty or pre-filtered to match files
-            >>> ref_map = manager.build_file_reference_map(chunks, files)
-            >>> ref_map
-            {"src/main.py": 1, "tests/test.py": 2}
+        A group can have gaps because an imported file keeps the same number
+        it has in the final answer.
         """
-        # Extract unique file paths from files dict
-        # NOTE: chunks must be pre-filtered to only include files in the files dict
-        # to ensure consistency between reference map, citations, and footer display
-        file_paths = set(files.keys())
-
-        # Sort alphabetically for deterministic numbering
-        sorted_files = sorted(file_paths)
-
-        # Assign sequential numbers (1-indexed)
-        return {file_path: idx + 1 for idx, file_path in enumerate(sorted_files)}
+        imports = {
+            chunk["file_path"]: chunk[IMPORT_REFERENCE_KEY]
+            for chunk in chunks
+            if IMPORT_REFERENCE_KEY in chunk and chunk.get("file_path") in files
+        }
+        references = {
+            path: number
+            for number, path in enumerate(sorted(files.keys() - imports), 1)
+        }
+        return {**references, **imports}
 
     @staticmethod
     def _source_annotation(file_path: str, chunks: list[dict[str, Any]]) -> str:

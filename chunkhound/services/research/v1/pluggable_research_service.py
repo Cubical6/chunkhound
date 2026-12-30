@@ -47,6 +47,9 @@ from chunkhound.services.research.shared.evidence_ledger import (
     extract_facts_with_clustering,
 )
 from chunkhound.services.research.shared.exploration import ExplorationStrategy
+from chunkhound.services.research.shared.exploration.additional_imports import (
+    place_import_evidence,
+)
 from chunkhound.services.research.shared.file_reader import (
     read_transient_sources_with_budget,
     resolve_source_text_async,
@@ -483,6 +486,19 @@ class PluggableResearchService(ProgressEmitterMixin):
         cluster_groups = extraction_result.cluster_groups
         cluster_metadata = extraction_result.cluster_metadata
         evidence_ledger = evidence_ledger.merge(extraction_result.evidence_ledger)
+        synthesis_groups, synthesis_chunks, synthesis_files = (
+            cluster_groups,
+            prioritized_chunks,
+            budgeted_files,
+        )
+        if import_evidence := exploration_stats.get("import_evidence"):
+            synthesis_groups, synthesis_chunks, synthesis_files = place_import_evidence(
+                cluster_groups,
+                prioritized_chunks,
+                budgeted_files,
+                import_evidence,
+                self._llm_manager.get_utility_provider().estimate_tokens,
+            )
 
         # Update evidence ledger event with facts
         if evidence_ledger.facts_count > 0 or evidence_ledger.constants_count > 0:
@@ -500,68 +516,31 @@ class PluggableResearchService(ProgressEmitterMixin):
                 "single_pass" if cluster_metadata["num_clusters"] == 1 else "map_reduce"
             )
 
-        # If only 1 cluster, use single-pass (no benefit from map-reduce)
-        if cluster_metadata["num_clusters"] == 1:
-            logger.info("Single cluster detected - using single-pass synthesis")
-            facts_context = evidence_ledger.get_facts_reduce_prompt_context()
-            answer = await self._synthesis_engine._single_pass_synthesis(
-                chunks=prioritized_chunks,
-                files=budgeted_files,
-                context=context,
-                synthesis_budgets=synthesis_budgets,
-                constants_context=constants_context,
-                facts_context=facts_context,
-            )
-        else:
-            # Map-reduce synthesis with parallel execution
-            logger.info(
-                f"Multiple clusters detected - using map-reduce synthesis with "
-                f"{cluster_metadata['num_clusters']} clusters"
-            )
-
-            # Get provider concurrency limit
-            synthesis_provider = self._llm_manager.get_synthesis_provider()
-            max_concurrency = synthesis_provider.get_synthesis_concurrency()
-            logger.info(f"Using concurrency limit: {max_concurrency}")
-
-            # Map step: Synthesize each cluster in parallel
-            await self._emit_event(
-                "synthesis_map",
-                f"Synthesizing {cluster_metadata['num_clusters']} clusters in parallel "
-                f"(concurrency={max_concurrency})",
-            )
-
-            cluster_results = await self._run_synthesis_maps(
-                cluster_groups=cluster_groups,
-                context=context,
-                prioritized_chunks=prioritized_chunks,
-                synthesis_budgets=synthesis_budgets,
-                constants_context=constants_context,
-                evidence_ledger=evidence_ledger,
-                max_concurrency=max_concurrency,
-            )
-
-            logger.info(
-                f"Map step complete: {len(cluster_results)} cluster summaries generated"
-            )
-
-            # Reduce step: Combine cluster summaries
-            await self._emit_event(
-                "synthesis_reduce",
-                f"Combining {len(cluster_results)} cluster summaries into final answer",
-            )
-
-            # Get global facts context for reduce phase
-            reduce_facts_context = evidence_ledger.get_facts_reduce_prompt_context()
-
-            answer = await self._synthesis_engine._reduce_synthesis(
-                cluster_results,
-                prioritized_chunks,
-                budgeted_files,
+        try:
+            answer = await self._synthesize(
+                synthesis_groups,
+                synthesis_chunks,
+                synthesis_files,
                 context,
                 synthesis_budgets,
-                constants_context=constants_context,
-                facts_context=reduce_facts_context,
+                constants_context,
+                evidence_ledger,
+            )
+        except Exception:
+            if synthesis_files is budgeted_files:
+                raise
+            logger.warning(
+                "Synthesis with additional imports failed; retrying without them"
+            )
+            synthesis_chunks, synthesis_files = prioritized_chunks, budgeted_files
+            answer = await self._synthesize(
+                cluster_groups,
+                synthesis_chunks,
+                synthesis_files,
+                context,
+                synthesis_budgets,
+                constants_context,
+                evidence_ledger,
             )
 
         # Emit validating event
@@ -591,7 +570,7 @@ class PluggableResearchService(ProgressEmitterMixin):
         logger.info(f"Deep research completed: {metadata}")
         # Keep per-source provenance out of completion logs and progress payloads.
         metadata["sources"] = self._citation_manager.build_sources_metadata(
-            prioritized_chunks, budgeted_files
+            synthesis_chunks, synthesis_files
         )
 
         # Emit completion event
@@ -605,6 +584,67 @@ class PluggableResearchService(ProgressEmitterMixin):
 
         return self._attach_structured_reasoning_note(
             {"answer": answer, "metadata": metadata}
+        )
+
+    async def _synthesize(
+        self,
+        cluster_groups: list[ClusterGroup],
+        chunks: list[dict[str, Any]],
+        files: dict[str, str],
+        context: ResearchContext,
+        synthesis_budgets: dict[str, int],
+        constants_context: str,
+        evidence_ledger: EvidenceLedger,
+    ) -> str:
+        """Produce one answer from the supplied synthesis evidence."""
+        num_clusters = len(cluster_groups)
+        if num_clusters == 1:
+            logger.info("Single cluster detected - using single-pass synthesis")
+            return await self._synthesis_engine._single_pass_synthesis(
+                chunks=chunks,
+                files=files,
+                context=context,
+                synthesis_budgets=synthesis_budgets,
+                constants_context=constants_context,
+                facts_context=evidence_ledger.get_facts_reduce_prompt_context(),
+            )
+
+        logger.info(
+            f"Multiple clusters detected - using map-reduce synthesis with "
+            f"{num_clusters} clusters"
+        )
+        synthesis_provider = self._llm_manager.get_synthesis_provider()
+        max_concurrency = synthesis_provider.get_synthesis_concurrency()
+        logger.info(f"Using concurrency limit: {max_concurrency}")
+        await self._emit_event(
+            "synthesis_map",
+            f"Synthesizing {num_clusters} clusters in parallel "
+            f"(concurrency={max_concurrency})",
+        )
+        cluster_results = await self._run_synthesis_maps(
+            cluster_groups=cluster_groups,
+            context=context,
+            prioritized_chunks=chunks,
+            synthesis_budgets=synthesis_budgets,
+            constants_context=constants_context,
+            evidence_ledger=evidence_ledger,
+            max_concurrency=max_concurrency,
+        )
+        logger.info(
+            f"Map step complete: {len(cluster_results)} cluster summaries generated"
+        )
+        await self._emit_event(
+            "synthesis_reduce",
+            f"Combining {len(cluster_results)} cluster summaries into final answer",
+        )
+        return await self._synthesis_engine._reduce_synthesis(
+            cluster_results,
+            chunks,
+            files,
+            context,
+            synthesis_budgets,
+            constants_context=constants_context,
+            facts_context=evidence_ledger.get_facts_reduce_prompt_context(),
         )
 
     async def _run_synthesis_maps(

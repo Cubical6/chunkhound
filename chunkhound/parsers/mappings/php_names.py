@@ -226,6 +226,13 @@ def names_from_tree(
     return declarations, imports
 
 
+def declarations_from_source(source: bytes) -> list[PhpDeclaration]:
+    """Read the declared types from current PHP source."""
+    root = tree_sitter.Parser(_PHP).parse(source).root_node
+    declarations, _ = names_from_tree(root)
+    return declarations
+
+
 def _parse_use_statement(text: str) -> tree_sitter.Node | None:
     """Find an import node only when it is the entire statement supplied."""
     try:

@@ -1,0 +1,1675 @@
+"""Exercise PHP import evidence against a real index and synthesis prompt."""
+
+import asyncio
+import io
+import json
+import os
+import subprocess
+import sys
+from collections.abc import Iterator
+from copy import deepcopy
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Literal
+
+import pytest
+import xxhash
+from loguru import logger
+
+from chunkhound.core.config.config import Config
+from chunkhound.core.config.research_config import ResearchConfig
+from chunkhound.core.models.chunk import Chunk
+from chunkhound.core.models.file import File
+from chunkhound.core.types import ChunkType, FileId, FilePath, Language, LineNumber
+from chunkhound.database_factory import DatabaseServices
+from chunkhound.interfaces.embedding_provider import RerankResult
+from chunkhound.interfaces.llm_provider import (
+    LLMResponse,
+    OutputLimitMetadata,
+    OutputLimitPolicy,
+)
+from chunkhound.mcp_server.tools import _DiffResearchProvider, deep_research_impl
+from chunkhound.parsers.parser_factory import ParserFactory
+from chunkhound.providers.database.duckdb_provider import DuckDBProvider
+from chunkhound.services.clustering_service import ClusterGroup
+from chunkhound.services.embedding_service import EmbeddingService
+from chunkhound.services.indexing_coordinator import IndexingCoordinator
+from chunkhound.services.research.shared.changed_sources import (
+    apply_changed_sources_note,
+    current_changed_sources,
+)
+from chunkhound.services.research.shared.evidence_ledger import EvidenceLedger
+from chunkhound.services.research.shared.exploration import (
+    BFSExplorationStrategy,
+    ParallelExplorationStrategy,
+    WideCoverageStrategy,
+)
+from chunkhound.services.research.shared.exploration.additional_imports import (
+    place_import_evidence,
+    read_import_evidence,
+)
+from chunkhound.services.research.shared.file_reader import (
+    BudgetedSourceExcerpt,
+    FileReader,
+)
+from chunkhound.services.research.shared.import_resolution_helper import (
+    resolve_and_fetch_imports,
+)
+from chunkhound.services.research.shared.import_resolver import ImportResolverService
+from chunkhound.services.research.shared.models import ResearchContext
+from chunkhound.services.research.v1.pluggable_research_service import (
+    PluggableResearchService,
+)
+from chunkhound.services.search_service import SearchService
+from chunkhound.services.web_research_service import _TransientProvider
+
+
+class ObservedIndex(DuckDBProvider):
+    """Record candidate scans while sending them to the real database."""
+
+    candidate_queries: list[list[Any] | None]
+    candidate_paths: list[str]
+    fail_query = False
+
+    def execute_query(
+        self, query: str, params: list[Any] | None = None
+    ) -> list[dict[str, Any]]:
+        if "regexp_matches(c.code" in query:
+            self.candidate_queries.append(params)
+            if self.fail_query:
+                return super().execute_query("SELECT * FROM missing_chunks")
+            rows = super().execute_query(query, params)
+            self.candidate_paths.extend(row["path"] for row in rows)
+            return rows
+        return super().execute_query(query, params)
+
+
+@pytest.fixture
+def index(tmp_path: Path) -> Iterator[ObservedIndex]:
+    root = tmp_path / "project"
+    root.mkdir()
+    db = ObservedIndex(tmp_path / "chunks.db", base_directory=root)
+    db.candidate_queries = []
+    db.candidate_paths = []
+    db.connect()
+    try:
+        yield db
+    finally:
+        db.disconnect()
+
+
+@pytest.fixture
+def resolver() -> ImportResolverService:
+    return ImportResolverService(ParserFactory())
+
+
+def _write(index: DuckDBProvider, path: str, code: str) -> Path:
+    """Write working-tree source independently of the stored revision."""
+    target = index.get_base_directory() / path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(code.encode())
+    return target
+
+
+def _seed(
+    index: DuckDBProvider,
+    path: str,
+    code: str,
+    kind: ChunkType = ChunkType.CLASS,
+    *,
+    score: float = 0.9,
+    constant: str | None = None,
+) -> dict:
+    """Store a source revision with a chunk and return a selected hit for it."""
+    source = _write(index, path, code)
+    file_id = index.insert_file(
+        File(
+            path=FilePath(path),
+            mtime=source.stat().st_mtime,
+            size_bytes=len(code.encode()),
+            content_hash=xxhash.xxh3_64(source.read_bytes()).hexdigest(),
+            language=Language.PHP,
+        )
+    )
+    index.insert_chunks_batch(
+        [
+            Chunk(
+                symbol=source.stem,
+                start_line=LineNumber(1),
+                end_line=LineNumber(len(code.splitlines())),
+                code=code,
+                chunk_type=kind,
+                file_id=FileId(file_id),
+                language=Language.PHP,
+                metadata={"constants": [{"name": constant, "value": "1"}]}
+                if constant
+                else {},
+            )
+        ]
+    )
+    hit = index.get_chunks_by_file_id(file_id, as_model=False)[0]
+    return {
+        **hit,
+        "file_path": path,
+        "content": code,
+        "content_hash": xxhash.xxh3_64(source.read_bytes()).hexdigest(),
+        "rerank_score": score,
+    }
+
+
+def _services(index: Any, embeddings: Any = None) -> DatabaseServices:
+    """Wire the real index and search around an optional embedding provider."""
+    return DatabaseServices(
+        provider=index,
+        indexing_coordinator=IndexingCoordinator(index, index.get_base_directory()),
+        search_service=SearchService(index, embeddings),
+        embedding_service=EmbeddingService(index),
+    )
+
+
+def _composer(index: ObservedIndex) -> None:
+    """Write Composer metadata pointing at a separate indexed directory."""
+    _write(
+        index, "composer.json", json.dumps({"autoload": {"psr-4": {"Psr\\": "psr"}}})
+    )
+
+
+def _paths(chunks: list[dict]) -> list[str]:
+    """List hit paths, keeping their returned order and duplicates visible."""
+    return [chunk["file_path"] for chunk in chunks]
+
+
+async def _imports(
+    index: ObservedIndex,
+    resolver: ImportResolverService,
+    *sources: str,
+    limit: int = 10,
+    path_filter: str | None = None,
+) -> tuple[list[str], list[str]]:
+    """Resolve existing and additional hits through the research entry point."""
+    extra: list[dict] = []
+    today = await resolve_and_fetch_imports(
+        [{"file_path": source} for source in sources],
+        resolver,
+        _services(index),
+        ResearchConfig(import_resolution_max_files=limit),
+        path_filter=path_filter,
+        new_import_chunks=extra,
+    )
+    return _paths(today), _paths(extra)
+
+
+@pytest.mark.parametrize("kind", ["class", "interface", "trait", "enum"])
+async def test_unique_live_type_resolves_in_import_order(index, resolver, kind):
+    _write(index, "main.php", "<?php use LiB\\tASK;\nuse Legacy_Task;\n")
+    _seed(
+        index,
+        "z.php",
+        f"<?php namespace Lib; {kind} /* separator */ Task {{}}",
+        ChunkType(kind),
+    )
+    _seed(index, "a.php", "<?php class Legacy_Task {}")
+    _seed(index, "other.php", "<?php namespace Lib; class TaskList {}")
+    _seed(index, "legacy.php", "<?php class LegacyXTask {}")
+
+    result = await _imports(index, resolver, "main.php")
+
+    assert result == ([], ["z.php", "a.php"])
+    _assert_one_candidate_query(index, "task|legacy_task")
+    assert index.candidate_paths == ["a.php", "z.php"]
+
+
+def _assert_one_candidate_query(index: ObservedIndex, names: str) -> None:
+    """Check that both bound patterns search the same batched short names."""
+    (params,) = index.candidate_queries
+    assert params is not None
+    code, symbol = params
+    assert f"(?:{names})" in code
+    assert symbol.startswith(f"^(?:{names})")
+
+
+async def _index_php(index: ObservedIndex, target: Path) -> None:
+    """Store the real parser's chunks and the current source hash."""
+    coordinator = _services(index).indexing_coordinator
+    coordinator.add_language_parser(
+        Language.PHP, ParserFactory().create_parser(Language.PHP)
+    )
+    indexed = await coordinator.process_file(target, skip_embeddings=True)
+    assert indexed["status"] == "success"
+
+
+@pytest.mark.parametrize("duplicate", [False, True], ids=["unique", "ambiguous"])
+@pytest.mark.parametrize(
+    ("name", "declaration"),
+    [
+        pytest.param("Task", "// Implementation class\nclass Task {}", id="class"),
+        pytest.param("Task", "// The interface\ninterface Task {}", id="interface"),
+        pytest.param("Task", "// This enum\nenum Task {}", id="enum"),
+        pytest.param("Task", "# trait\ntrait Task {}", id="trait"),
+        pytest.param("Task", "// class\nfinal class Task {}", id="final"),
+        pytest.param("Task", "// class\n// enum\nclass Task {}", id="two-comments"),
+        pytest.param("Task", f"class /* {'word ' * 400}*/ Task {{}}", id="split"),
+        pytest.param("Enum", "class Enum extends Foo {}", id="keyword-name"),
+        pytest.param(
+            "Task",
+            "final class /* note */ Task {\n"
+            "    public function run(): int { return 7; }\n}",
+            id="method",
+        ),
+    ],
+)
+async def test_lookup_uses_the_php_parsers_real_indexed_declaration(
+    index, resolver, name, declaration, duplicate
+):
+    _write(index, "main.php", f"<?php use Lib\\{name};")
+    target = _write(index, "A.php", f"<?php\nnamespace Lib;\n{declaration}\n")
+    await _index_php(index, target)
+    if duplicate:
+        other = _write(index, "Z.php", f"<?php namespace Lib; class {name} {{}}")
+        await _index_php(index, other)
+
+    today, new = await _imports(index, resolver, "main.php")
+
+    assert today == []
+    assert set(new) == (set() if duplicate else {"A.php"})
+    _assert_one_candidate_query(index, name.lower())
+    assert index.candidate_paths == (["A.php", "Z.php"] if duplicate else ["A.php"])
+
+
+@pytest.mark.parametrize("name", ["TaskList", "Taské"])
+async def test_declaration_with_longer_name_is_not_a_candidate(index, resolver, name):
+    _write(index, "main.php", "<?php use Lib\\Task;")
+    target = _write(index, "A.php", f"<?php namespace Lib; class {name} {{}}")
+    await _index_php(index, target)
+
+    assert await _imports(index, resolver, "main.php") == ([], [])
+    assert index.candidate_paths == []
+
+
+async def test_unicode_case_is_verified_on_disk_not_in_sql(index, resolver):
+    _write(index, "main.php", "<?php use Lib\\ÉTAGE;")
+    _seed(index, "Right.php", "<?php namespace Lib; class Étage {}")
+    _seed(index, "Other.php", "<?php namespace Lib; class étage {}")
+
+    result = await _imports(index, resolver, "main.php")
+
+    assert result == ([], ["Right.php"])
+    assert index.candidate_paths == ["Other.php", "Right.php"]
+
+
+@pytest.mark.parametrize("filter_arg", [None, "src/"])
+async def test_duplicate_declaration_even_outside_filter_blocks_resolution(
+    index, resolver, filter_arg
+):
+    _write(index, "main.php", "<?php use Lib\\Task;")
+    _seed(index, "src/One.php", "<?php namespace Lib; class Task {}")
+    _seed(index, "other/Two.php", "<?php namespace lib; class /* comment */ TASK {}")
+
+    result = await _imports(index, resolver, "main.php", path_filter=filter_arg)
+
+    assert result == ([], [])
+
+
+@pytest.mark.parametrize("stale", ["renamed", "deleted", "outside", "unreadable"])
+async def test_stale_candidate_cannot_block_live_match(
+    index, resolver, tmp_path, stale
+):
+    _write(index, "main.php", "<?php use Lib\\Task;")
+    code = "<?php namespace Lib; class Task {}"
+    _seed(index, "src/Valid.php", code)
+    _seed(index, "other/Stale.php", code)
+    suspect = index.get_base_directory() / "other/Stale.php"
+    suspect.unlink()
+    if stale == "renamed":
+        suspect.write_text("<?php namespace Lib; class Other {}", encoding="utf-8")
+    elif stale == "outside":
+        outside = tmp_path / "Outside.php"
+        outside.write_text(code, encoding="utf-8")
+        suspect.symlink_to(outside)
+    elif stale == "unreadable":
+        suspect.mkdir()
+
+    result = await _imports(index, resolver, "main.php")
+
+    assert result == ([], ["src/Valid.php"])
+
+
+async def test_two_index_rows_for_one_real_file_are_not_ambiguous(index, resolver):
+    _write(index, "main.php", "<?php use Lib\\Task;")
+    code = "<?php namespace Lib; class Task {}"
+    _seed(index, "src/Actual.php", code)
+    _seed(index, "alias/Task.php", code)
+    alias = index.get_base_directory() / "alias/Task.php"
+    alias.unlink()
+    alias.symlink_to(index.get_base_directory() / "src/Actual.php")
+
+    result = await _imports(index, resolver, "main.php", path_filter="alias/")
+
+    assert result == ([], ["alias/Task.php"])
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_today_wins_across_files_in_cold_and_warm_cache(index, resolver, reverse):
+    _composer(index)
+    _write(index, "class.php", "<?php use Psr\\{Task};\nuse Lib\\Other;")
+    _write(index, "include.php", "<?php require __DIR__ . '/legacy.php';")
+    _seed(index, "psr/Task.php", "<?php namespace Psr; class Task {}")
+    _seed(index, "Other.php", "<?php namespace Lib; class Other {}")
+    _seed(index, "legacy.php", "<?php class Legacy {}")
+    sources = ("include.php", "class.php") if reverse else ("class.php", "include.php")
+
+    cold = await _imports(index, resolver, *sources, limit=1)
+    warm = await _imports(index, resolver, *sources, limit=1)
+
+    assert cold == warm == (["legacy.php"], [])
+    assert index.candidate_queries == []
+
+
+async def test_composer_new_precedes_index_miss_with_or_without_warm_cache(
+    index, resolver
+):
+    _composer(index)
+    _write(index, "main.php", "<?php use Lib\\Other;\nuse Psr\\{Task};")
+    _seed(index, "psr/Task.php", "<?php namespace Psr; class Task {}")
+    _seed(index, "Other.php", "<?php namespace Lib; class Other {}")
+
+    cold = await _imports(index, resolver, "main.php", limit=1)
+    warm = await _imports(index, resolver, "main.php", limit=1)
+
+    assert cold == warm == ([], ["psr/Task.php"])
+    assert index.candidate_queries == []
+
+
+@pytest.mark.parametrize("stored", ["indexed", "chunkless", "unindexed"])
+async def test_composer_hit_spends_last_slot_even_without_chunks(
+    index, resolver, stored
+):
+    _composer(index)
+    _write(index, "main.php", "<?php use Psr\\Task;\nuse Lib\\Other;")
+    _seed(index, "Other.php", "<?php namespace Lib; class Other {}")
+    if stored == "indexed":
+        _seed(index, "psr/Task.php", "<?php namespace Psr; class Task {}")
+    else:
+        _write(index, "psr/Task.php", "<?php namespace Psr; class Task {}")
+        if stored == "chunkless":
+            index.insert_file(File(FilePath("psr/Task.php"), 1.0, Language.PHP, 34))
+
+    result = await _imports(index, resolver, "main.php", limit=1)
+
+    assert result == (["psr/Task.php"] if stored == "indexed" else [], [])
+    assert index.candidate_queries == []
+
+
+async def test_filtered_composer_hit_is_not_a_miss_and_costs_no_slot(index, resolver):
+    _composer(index)
+    _write(index, "main.php", "<?php use Psr\\Task;\nuse Lib\\Other;")
+    _write(index, "psr/Task.php", "<?php namespace Psr; class Task {}")
+    _seed(index, "src/Unchosen.php", "<?php namespace Psr; class Task {}")
+    _seed(index, "src/Other.php", "<?php namespace Lib; class Other {}")
+
+    result = await _imports(index, resolver, "main.php", limit=1, path_filter="src")
+
+    assert result == ([], ["src/Other.php"])
+    _assert_one_candidate_query(index, "other")
+
+
+async def test_composer_names_are_not_queried_when_missed_in_another_package(
+    index, resolver
+):
+    _composer(index)
+    _write(index, "root.php", "<?php use Psr\\Task;")
+    _write(index, "isolated/composer.json", "{}")
+    _write(index, "isolated/entry.php", "<?php use psr\\task;\nuse Lib\\Other;")
+    _write(index, "psr/Task.php", "<?php namespace Psr; class Task {}")
+    _seed(index, "src/Task.php", "<?php namespace Psr; class Task {}")
+    _seed(index, "src/Other.php", "<?php namespace Lib; class Other {}")
+
+    result = await _imports(
+        index, resolver, "isolated/entry.php", "root.php", path_filter="src"
+    )
+
+    assert result == ([], ["src/Other.php"])
+    _assert_one_candidate_query(index, "other")
+
+
+async def test_two_sources_share_one_batched_query_and_distinct_path_limit(
+    index, resolver
+):
+    _write(index, "first.php", "<?php use Lib\\First;\nuse Lib\\AlsoFirst;")
+    _write(index, "second.php", "<?php use Lib\\Second;\nuse Lib\\Third;")
+    _seed(index, "z.php", "<?php namespace Lib; class First {} class AlsoFirst {}")
+    _seed(index, "b.php", "<?php namespace Lib; class Second {}")
+    _seed(index, "a.php", "<?php namespace Lib; class Third {}")
+
+    result = await _imports(index, resolver, "first.php", "second.php", limit=2)
+
+    assert result == ([], ["z.php", "b.php"])
+    _assert_one_candidate_query(index, "first|alsofirst|second|third")
+
+
+async def test_candidate_query_failure_preserves_today_hits(index, resolver):
+    _write(index, "main.php", "<?php require './old.php';\nuse Lib\\Task;")
+    _seed(index, "old.php", "<?php class Old {}")
+    _seed(index, "new.php", "<?php namespace Lib; class Task {}")
+    index.fail_query = True
+    messages = io.StringIO()
+    sink = logger.add(messages, level="WARNING")
+    try:
+        result = await _imports(index, resolver, "main.php")
+    finally:
+        logger.remove(sink)
+
+    assert result == (["old.php"], [])
+    assert messages.getvalue().count("Indexed PHP import lookup failed:") == 1
+    assert len(index.candidate_queries) == 1
+
+
+async def test_incomplete_use_statement_cannot_supply_a_missed_name(index, resolver):
+    _write(index, "main.php", "<?php use Lib\\Task")
+    _seed(index, "new.php", "<?php namespace Lib; class Task {}")
+
+    result = await _imports(index, resolver, "main.php")
+
+    assert result == ([], [])
+    assert index.candidate_queries == []
+
+
+async def test_no_carrier_means_no_index_lookup(index, resolver):
+    _write(index, "main.php", "<?php use Lib\\Task;")
+    _seed(index, "new.php", "<?php namespace Lib; class Task {}")
+
+    result = await resolve_and_fetch_imports(
+        [{"file_path": "main.php"}], resolver, _services(index), ResearchConfig()
+    )
+
+    assert result == []
+    assert index.candidate_queries == []
+
+
+async def test_provider_without_query_support_leaves_misses_unresolved(
+    index, resolver, monkeypatch
+):
+    _write(index, "main.php", "<?php use Lib\\Task;")
+    monkeypatch.chdir(index.get_base_directory())
+    extra = []
+
+    result = await resolve_and_fetch_imports(
+        [{"file_path": "main.php"}],
+        resolver,
+        _services(_TransientProvider()),
+        ResearchConfig(),
+        new_import_chunks=extra,
+    )
+
+    assert result == extra == []
+
+
+async def test_invalid_filter_raises_without_any_sources(index, resolver):
+    with pytest.raises(ValueError, match="Path filter contains forbidden pattern"):
+        await _imports(index, resolver, path_filter="../outside")
+
+
+def test_path_order_is_independent_of_python_hash_seed(tmp_path):
+    root = tmp_path / "source"
+    root.mkdir()
+    db_path = tmp_path / "index.db"
+    db = DuckDBProvider(db_path, base_directory=root)
+    db.connect()
+    try:
+        _write(db, "first.php", "<?php require './z.php';\nrequire './a.php';")
+        _write(db, "second.php", "<?php require './m.php';\nrequire './b.php';")
+        for path in ("a.php", "b.php", "m.php", "z.php"):
+            _seed(db, path, "<?php class Target {}")
+    finally:
+        db.disconnect()
+    script = """
+import asyncio, json, sys
+from pathlib import Path
+from types import SimpleNamespace
+from chunkhound.core.config.research_config import ResearchConfig
+from chunkhound.parsers.parser_factory import ParserFactory
+from chunkhound.providers.database.duckdb_provider import DuckDBProvider
+from chunkhound.services.research.shared.import_resolver import ImportResolverService
+from chunkhound.services.research.shared.import_resolution_helper import (
+    resolve_and_fetch_imports,
+)
+
+db = DuckDBProvider(Path(sys.argv[1]), base_directory=Path(sys.argv[2]))
+db.connect()
+try:
+    result = asyncio.run(resolve_and_fetch_imports(
+        [{"file_path": "first.php"}, {"file_path": "second.php"}],
+        ImportResolverService(ParserFactory()), SimpleNamespace(provider=db),
+        ResearchConfig(import_resolution_max_files=3), new_import_chunks=[],
+    ))
+    print(json.dumps([row["file_path"] for row in result]))
+finally:
+    db.disconnect()
+"""
+
+    outputs = [
+        subprocess.run(
+            [sys.executable, "-c", script, str(db_path), str(root)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=True,
+            env={**os.environ, "PYTHONHASHSEED": seed},
+        ).stdout
+        for seed in ("1", "12")
+    ]
+
+    assert [json.loads(output) for output in outputs] == [
+        ["z.php", "a.php", "m.php"]
+    ] * 2
+
+
+_GAP_QUERY = "locate the gap implementation"
+
+
+class ResearchModels:
+    """Provide deterministic model responses and keep the prompts for comparison."""
+
+    name = "test"
+    model = "test"
+    synthesis_output_limit_policy = OutputLimitPolicy(True, 1000, OutputLimitMetadata())
+
+    def __init__(self) -> None:
+        self.with_gap = False
+        self.fail_gap = False
+        self.cancel_bfs_model = False
+        self.gap_barrier: asyncio.Barrier | None = None
+        self.concurrency_calls = 0
+        self.gap_prompts: list[str] = []
+        self.prompts: list[str] = []
+        self.token_sizes: dict[str, int] = {}
+
+    def get_provider(self) -> ResearchModels:
+        return self
+
+    def get_utility_provider(self) -> ResearchModels:
+        return self
+
+    def get_synthesis_provider(self) -> ResearchModels:
+        return self
+
+    def estimate_tokens(self, text: str) -> int:
+        return self.token_sizes.get(text, max(1, len(text) // 4))
+
+    def get_synthesis_concurrency(self) -> int:
+        self.concurrency_calls += 1
+        if self.fail_gap and self.concurrency_calls == 2:
+            raise RuntimeError("utility model unavailable for gaps")
+        return 2
+
+    def supports_reranking(self) -> bool:
+        return True
+
+    async def embed_query(self, queries: list[str]) -> list[list[float]]:
+        if queries == [_GAP_QUERY]:
+            return [[1.0, 0.0, 0.0]]
+        return []
+
+    async def rerank(
+        self, query: str, documents: list[str], top_k: int | None = None
+    ) -> list[RerankResult]:
+        return [
+            RerankResult(i, 0.6 if "class Gap" in document else 0.1)
+            for i, document in enumerate(documents)
+        ][:top_k]
+
+    async def embed_batch(self, texts: list[str]) -> list[list[float]]:
+        """Provide distinct deterministic vectors for the supplied texts."""
+        return [[1.0, float(i), 0.0] for i in range(len(texts))]
+
+    async def complete_structured(
+        self, *, prompt: str, json_schema: dict, **kwargs: Any
+    ) -> dict:
+        fields = json_schema["properties"]
+        if "questions" in fields and self.cancel_bfs_model:
+            raise asyncio.CancelledError
+        if "queries" in fields:
+            return {"queries": ["depth query with no matching embeddings"]}
+        if "gaps" in fields:
+            self.gap_prompts.append(prompt)
+            if self.gap_barrier is not None:
+                await self.gap_barrier.wait()
+            return {
+                "gaps": (
+                    [{"query": _GAP_QUERY, "rationale": "missing", "confidence": 0.9}]
+                    if self.with_gap
+                    else []
+                )
+            }
+        return {}
+
+    async def complete(self, prompt: str, **kwargs: Any) -> LLMResponse:
+        if "Complete Source Context:" in prompt:
+            self.prompts.append(prompt)
+            return LLMResponse(
+                "The implementation is described in the sources. " * 4, 30, "test"
+            )
+        return LLMResponse("[]", 1, "test")
+
+
+def _strategy(
+    services: DatabaseServices,
+    models: Any,
+    resolver: ImportResolverService,
+    mode: str,
+    *,
+    depth: bool = True,
+) -> WideCoverageStrategy | ParallelExplorationStrategy:
+    """Build the real exploration strategy with a deterministic model boundary."""
+    config = ResearchConfig(
+        depth_exploration_enabled=depth, window_expansion_enabled=False
+    )
+    wide = WideCoverageStrategy(models, models, services, config, resolver)
+    if mode == "wide":
+        return wide
+    bfs = BFSExplorationStrategy(models, models, services, config)
+    return ParallelExplorationStrategy(bfs, wide, FileReader(services), models)
+
+
+def _seed_gap_search(index: ObservedIndex, models: ResearchModels) -> None:
+    """Give semantic search a gap source and a lower-scored control result."""
+    gap = _seed(index, "Gap.php", "<?php require './today.php';\nclass Gap {}")
+    decoy = _seed(index, "Decoy.php", "<?php class Decoy {}")
+    _seed(index, "today.php", "<?php class Today {}")
+    index.insert_embeddings_batch(
+        [
+            {
+                "chunk_id": chunk["id"],
+                "provider": models.name,
+                "model": models.model,
+                "dims": 3,
+                "embedding": vector,
+            }
+            for chunk, vector in [(gap, [1.0, 0.0, 0.0]), (decoy, [0.8, 0.6, 0.0])]
+        ]
+    )
+    models.with_gap = True
+
+
+def _constants(chunks: list[dict]) -> str:
+    """Format the same constants context that synthesis receives."""
+    return EvidenceLedger.from_chunks(chunks).get_constants_prompt_context()
+
+
+async def _synthesize(
+    services: DatabaseServices,
+    models: Any,
+    strategy: WideCoverageStrategy | ParallelExplorationStrategy,
+    chunks: list[dict],
+    files: dict[str, str],
+) -> str:
+    """Send the actual single-pass prompt to the recording model."""
+    research = PluggableResearchService(services, models, models, strategy)
+    return await research._synthesis_engine._single_pass_synthesis(
+        chunks,
+        files,
+        ResearchContext(root_query="Where is the implementation?"),
+        {"output_tokens": 1000},
+        constants_context=_constants(chunks),
+    )
+
+
+def _source_sections(prompt: str) -> str:
+    """Select source sections without comparing sorted citation numbers."""
+    return prompt.split("Complete Source Context:\n", 1)[1].split(
+        "\n\nProvide comprehensive analysis", 1
+    )[0]
+
+
+@pytest.mark.parametrize("mode", ["wide", "parallel"])
+async def test_explore_and_prompt_preserve_today_selection(index, resolver, mode):
+    models = ResearchModels()
+    services = _services(index, models)
+    strategy = _strategy(services, models, resolver, mode)
+    main = _seed(index, "Main.php", "<?php use Lib\\Task;", constant="TODAY_CONSTANT")
+    _seed_gap_search(index, models)
+    original = deepcopy(main)
+
+    baseline, old_stats, old_files = await strategy.explore("question", [main], 0.5)
+    await _synthesize(services, models, strategy, baseline, old_files)
+    _seed(
+        index,
+        "A/Task.php",
+        "<?php namespace Lib; class Task {}",
+        constant="EXTRA_CONSTANT",
+    )
+
+    selected, stats, files = await strategy.explore("question", [main], 0.5)
+    evidence = stats["import_evidence"]
+    groups = [_single_group(files)]
+    _, placed_chunks, placed_files = place_import_evidence(
+        groups, selected, files, evidence, models.estimate_tokens
+    )
+    await _synthesize(services, models, strategy, placed_chunks, placed_files)
+
+    assert _paths(baseline) == ["Main.php", "Gap.php", "today.php"]
+    assert [chunk["rerank_score"] for chunk in baseline] == [0.9, 0.6, 0.3]
+    assert selected == baseline
+    assert main == original
+    assert list(files.items()) == list(old_files.items())
+    assert "import_evidence" not in old_stats
+    assert list(evidence.contents) == ["A/Task.php"]
+    assert _paths(evidence.chunks_by_path["A/Task.php"]) == ["A/Task.php"]
+    assert _paths(placed_chunks) == [*_paths(baseline), "A/Task.php"]
+    assert list(placed_files) == [*old_files, "A/Task.php"]
+    assert stats["elbow_filter"] == old_stats["elbow_filter"]
+    assert stats["chunks_after"] == 3
+    assert stats["chunks_added"] == 2
+    assert stats["files_read"] == 3
+    phase_stats = stats if mode == "wide" else stats["wide"]
+    old_phases = old_stats if mode == "wide" else old_stats["wide"]
+    assert (
+        phase_stats["gap"]["gap_queries"]
+        == old_phases["gap"]["gap_queries"]
+        == [_GAP_QUERY]
+    )
+    assert phase_stats["gap"]["gaps_filled"] == old_phases["gap"]["gaps_filled"] == 1
+    assert phase_stats["depth"]["import_chunks_added"] == 1
+    assert phase_stats["gap"]["import_chunks_added"] == 2
+    assert models.gap_prompts[1] == models.gap_prompts[0]
+    assert "TODAY_CONSTANT" in _constants(baseline)
+    assert _constants(selected) == _constants(baseline)
+    assert "constants" not in evidence.chunks_by_path["A/Task.php"][0]["metadata"]
+    assert _source_sections(models.prompts[1]).split("\n\n### A/Task.php\n")[
+        0
+    ] == _source_sections(models.prompts[0])
+    assert "### A/Task.php\n" in _source_sections(models.prompts[1])
+    assert "class Task" in _source_sections(models.prompts[1])
+
+
+async def test_cut_can_drop_a_chunk_that_returns_as_optional_evidence(index, resolver):
+    models = ResearchModels()
+    strategy = _strategy(_services(index, models), models, resolver, "wide")
+    main = _seed(index, "Main.php", "<?php use Lib\\Task;")
+    middle = _seed(index, "Middle.php", "<?php class Middle {}", score=0.6)
+    today = _seed(index, "Today.php", "<?php class Today {}", score=0.3)
+    task = _seed(index, "Task.php", "<?php namespace Lib; class Task {}", score=0.3)
+    initial = [main, middle, today, task]
+
+    chunks, stats, files = await strategy.explore("question", initial, 0.5)
+
+    assert stats["elbow_filter"]["filtered_count"] == 3
+    assert chunks == [main, middle, today]
+    assert _paths(chunks) == list(files) == ["Main.php", "Middle.php", "Today.php"]
+    evidence = stats["import_evidence"]
+    assert list(evidence.contents) == ["Task.php"]
+    assert evidence.chunks_by_path["Task.php"][0]["id"] == task["id"]
+
+
+async def test_gap_can_add_an_index_hit_when_depth_is_disabled(index, resolver):
+    models = ResearchModels()
+    services = _services(index, models)
+    strategy = _strategy(services, models, resolver, "wide", depth=False)
+    main = _seed(index, "Main.php", "<?php use Lib\\Task;")
+    _seed_gap_search(index, models)
+    _seed(index, "Task.php", "<?php namespace Lib; class Task {}")
+
+    chunks, stats, files = await strategy.explore("question", [main], 0.5)
+
+    assert "depth" not in stats
+    assert stats["gap"]["import_chunks_added"] == 2
+    assert _paths(chunks) == list(files) == ["Main.php", "Gap.php", "today.php"]
+    assert list(stats["import_evidence"].contents) == ["Task.php"]
+
+
+async def test_overlapping_calls_keep_depth_imports_when_gap_returns_early(
+    index, resolver
+):
+    models = ResearchModels()
+    models.gap_barrier = asyncio.Barrier(2)
+    strategy = _strategy(_services(index, models), models, resolver, "parallel")
+    first = _seed(index, "MainOne.php", "<?php use Lib\\One;")
+    second = _seed(index, "MainTwo.php", "<?php use Lib\\Two;")
+    _seed(index, "One.php", "<?php namespace Lib; class One {}")
+    _seed(index, "Two.php", "<?php namespace Lib; class Two {}")
+
+    left, right = await asyncio.wait_for(
+        asyncio.gather(
+            strategy.explore("first", [first], 0.5),
+            strategy.explore("second", [second], 0.5),
+        ),
+        timeout=20,
+    )
+
+    assert _paths(left[0]) == list(left[2]) == ["MainOne.php"]
+    assert list(left[1]["import_evidence"].contents) == ["One.php"]
+    assert _paths(right[0]) == list(right[2]) == ["MainTwo.php"]
+    assert list(right[1]["import_evidence"].contents) == ["Two.php"]
+    assert left[1]["wide"]["gap"]["gaps_found"] == 0
+    assert right[1]["wide"]["gap"]["gaps_found"] == 0
+
+
+async def test_failed_wide_does_not_publish_its_depth_imports(index, resolver):
+    models = ResearchModels()
+    models.fail_gap = True
+    strategy = _strategy(_services(index, models), models, resolver, "parallel")
+    main = _seed(index, "Main.php", "<?php use Lib\\Task;")
+    _seed(index, "Task.php", "<?php namespace Lib; class Task {}")
+
+    chunks, stats, files = await strategy.explore("question", [main], 0.5)
+
+    _assert_one_candidate_query(index, "task")
+    assert stats["wide"]["error"] == "utility model unavailable for gaps"
+    assert "import_evidence" not in stats
+    assert chunks == [main]
+    assert list(files) == ["Main.php"]
+
+
+async def test_failed_bfs_keeps_wide_depth_imports(index, resolver):
+    models = ResearchModels()
+    models.cancel_bfs_model = True
+    strategy = _strategy(_services(index, models), models, resolver, "parallel")
+    main = _seed(index, "Main.php", "<?php use Lib\\Task;")
+    _seed(index, "Task.php", "<?php namespace Lib; class Task {}")
+
+    chunks, stats, files = await strategy.explore("question", [main], 0.5)
+
+    assert "error" in stats["bfs"]
+    assert _paths(chunks) == list(files) == ["Main.php"]
+    assert list(stats["import_evidence"].contents) == ["Task.php"]
+
+
+async def test_historical_diff_tail_is_unchanged_and_second_read_has_remaining_bytes(
+    index, resolver
+):
+    models = ResearchModels()
+    provider = _DiffResearchProvider(index)
+    provider.transient_source_budget_bytes = 240
+    strategy = _strategy(_services(provider, models), models, resolver, "wide")
+    source = "<?php namespace Lib; use Lib\\Task; use Lib\\Extra; class Task {}"
+    diff_text = "+" + "🎧" * 50 + " tail"
+    diff = {
+        "chunk_id": "diff-task",
+        "file_path": "Task.php",
+        "source_provenance": "transient",
+        "content": diff_text,
+        "start_line": 1,
+        "end_line": 1,
+        "rerank_score": 0.9,
+    }
+    _write(index, "Task.php", source)
+    before = deepcopy(diff)
+
+    baseline = await strategy.explore("question", [diff], 0.5)
+    _seed(index, "Task.php", source)
+    _seed(index, "Extra.php", "<?php\nnamespace Lib;\nclass Extra {}\n")
+    chunks, stats, files = await strategy.explore("question", [diff], 0.5)
+
+    assert _paths(chunks) == list(files) == ["Task.php"]
+    assert diff == before
+    assert files["Task.php"] == baseline[2]["Task.php"] == diff_text
+    assert files["Task.php"].endswith(" tail")
+    assert sum(len(text.encode()) for text in files.values()) <= 240
+    assert "import_evidence" not in stats
+    assert stats["files_read"] == 1
+
+
+async def test_failed_second_read_leaves_first_selection_unchanged(index, resolver):
+    models = ResearchModels()
+    provider = _DiffResearchProvider(index)
+    provider.transient_source_budget_bytes = 83
+    strategy = _strategy(_services(provider, models), models, resolver, "wide")
+    _write(index, "Main.php", "<?php use Lib\\Task;")
+    main = {
+        "id": "diff-main",
+        "file_path": "Main.php",
+        "source_provenance": "transient",
+        "content": "🎧" * 20,
+        "rerank_score": 0.9,
+    }
+    baseline = await strategy.explore("question", [main], 0.5)
+    _seed(index, "Task.php", "<?php namespace Lib; class Task {}")
+    messages = io.StringIO()
+    sink = logger.add(messages, level="WARNING")
+    try:
+        chunks, stats, files = await strategy.explore("question", [main], 0.5)
+    finally:
+        logger.remove(sink)
+
+    assert chunks == baseline[0]
+    assert files == baseline[2] == {"Main.php": "🎧" * 20}
+    assert "import_evidence" not in stats
+    assert stats["files_read"] == 1
+    assert "Could not read additional import evidence" in messages.getvalue()
+
+
+def _single_group(files: dict[str, str]) -> ClusterGroup:
+    """Make a single synthesis group for tests that do not exercise clustering."""
+    return ClusterGroup(0, list(files), files, 100)
+
+
+def _sized_hits(
+    index: ObservedIndex, models: ResearchModels, prefix: str, sizes: list[int]
+) -> list[dict]:
+    """Assign exact token costs to synthesis text without long fixture files."""
+    hits = []
+    for i, size in enumerate(sizes):
+        code = f"<?php class {prefix}{i} {{}}"
+        hits.append(_seed(index, f"{prefix}{i}.php", code))
+        models.token_sizes[f"# Lines 1-1\n{code}"] = size
+    return hits
+
+
+@pytest.mark.parametrize(
+    ("selection", "candidate_sizes", "expected_groups"),
+    [
+        pytest.param([], [1], [], id="no-groups"),
+        pytest.param([51_000], [1], [None], id="one-oversized-file"),
+        pytest.param([14_999], [15_000], [0], id="just-under-30000"),
+        pytest.param([15_000], [15_000], [None], id="30000-two-possible-groups"),
+        pytest.param([36_000], [14_000], [0], id="50000-one-dominant-file"),
+        pytest.param([36_000], [14_001], [None], id="above-50000-from-small-selection"),
+        pytest.param(
+            [30_000, 30_000], [2_000, 4_000, 1], [0, 1, None], id="ten-percent"
+        ),
+        pytest.param([30_000, 30_000], [6_001, 6_000], [None, 0], id="skip-over-limit"),
+        pytest.param([50_000] * 10, [50_000], [None], id="all-groups-full"),
+        pytest.param(
+            [46_000] * 3, [3_000, 4_500, 4_000], [0, None, 1], id="smallest-and-ties"
+        ),
+        pytest.param(
+            [48_000] * 2, [9_000, 1_000], [None, 0], id="skip-within-ten-percent"
+        ),
+        pytest.param([48_000] * 2, [2_001, 2_000], [None, 0], id="exact-group-ceiling"),
+    ],
+)
+async def test_addition_respects_group_limit(
+    index, selection, candidate_sizes, expected_groups
+):
+    models = ResearchModels()
+    reader = FileReader(_services(index, models))
+    chosen = _sized_hits(index, models, "Selected", selection)
+    candidates = _sized_hits(index, models, "Candidate", candidate_sizes)
+    baseline = await reader.read_files_with_budget(chosen, models)
+    groups = [
+        ClusterGroup(i, [path], {path: content}, 100 + i)
+        for i, (path, content) in enumerate(baseline.items())
+    ]
+    evidence = await read_import_evidence(chosen, baseline, candidates, reader, models)
+    assert evidence is not None
+    originals = deepcopy((groups, chosen, baseline, evidence))
+
+    result, chunks, files = place_import_evidence(
+        groups, chosen, baseline, evidence, models.estimate_tokens
+    )
+
+    assert (groups, chosen, baseline, evidence) == originals
+    assert chunks[: len(chosen)] == chosen
+    assert list(files.items())[: len(baseline)] == list(baseline.items())
+    expected = [
+        hit["file_path"]
+        for hit, group_id in zip(candidates, expected_groups)
+        if group_id is not None
+    ]
+    assert _paths(chunks) == list(files) == [*_paths(chosen), *expected]
+    for i, group in enumerate(result):
+        assert group.file_paths == [
+            *groups[i].file_paths,
+            *(
+                hit["file_path"]
+                for hit, group_id in zip(candidates, expected_groups)
+                if group_id == i
+            ),
+        ]
+        assert list(group.files_content) == group.file_paths
+        assert group.total_tokens == groups[i].total_tokens
+    if not expected:
+        assert result is groups
+        assert chunks is chosen
+        assert files is baseline
+
+
+async def test_addition_copies_and_deduplicates_without_rereading_selected_files(
+    index,
+):
+    models = ResearchModels()
+    reader = FileReader(_services(index, models))
+    main = _seed(index, "Main.php", "<?php class Main {}", constant="FIRST")
+    candidate = _seed(index, "Task.php", "<?php class Task {}", constant="NEW")
+    original_candidate = deepcopy(candidate)
+    first_read = await reader.read_files_with_budget([main], models)
+    _write(index, "Main.php", "<?php class Changed {}")
+    duplicate_file = {**main, "id": "different-chunk", "content_hash": "different"}
+    token = current_changed_sources.set({})
+    try:
+        evidence = await read_import_evidence(
+            [main], first_read, [duplicate_file, candidate, candidate], reader, models
+        )
+        changes = current_changed_sources.get()
+    finally:
+        current_changed_sources.reset(token)
+
+    assert evidence is not None
+    assert list(evidence.contents) == ["Task.php"]
+    (imported,) = evidence.chunks_by_path["Task.php"]
+    _, chunks, files = place_import_evidence(
+        [_single_group(first_read)],
+        [main],
+        first_read,
+        evidence,
+        models.estimate_tokens,
+    )
+    assert chunks[0] is main
+    assert _paths(chunks) == list(files) == ["Main.php", "Task.php"]
+    assert files["Main.php"] == first_read["Main.php"] == "<?php class Main {}"
+    assert candidate == original_candidate
+    assert imported is not candidate
+    assert chunks[1] is not imported
+    assert "constants" not in chunks[1]["metadata"]
+    assert changes == {}
+
+
+async def _explore_with_notes(
+    services: DatabaseServices,
+    models: ResearchModels,
+    strategy: WideCoverageStrategy | ParallelExplorationStrategy,
+    initial: list[dict],
+) -> tuple[list[dict], dict[str, str], dict, dict]:
+    """Capture the placed selection and the answer's normal drift notes."""
+    token = current_changed_sources.set({})
+    try:
+        chunks, stats, files = await strategy.explore("question", initial, 0.5)
+        if evidence := stats.get("import_evidence"):
+            _, chunks, files = place_import_evidence(
+                [_single_group(files)], chunks, files, evidence, models.estimate_tokens
+            )
+        answer = await _synthesize(services, models, strategy, chunks, files)
+        return chunks, files, apply_changed_sources_note({"answer": answer}), stats
+    finally:
+        current_changed_sources.reset(token)
+
+
+@pytest.mark.parametrize(
+    "revision",
+    [
+        "deleted-after-lookup",
+        "edited-after-lookup",
+        "method-removed",
+        "comment-added",
+        "null-hash",
+        "null-hash-shifted",
+    ],
+)
+async def test_unverified_import_does_not_reach_synthesis(
+    index, resolver, monkeypatch, revision
+):
+    models = ResearchModels()
+    services = _services(index, models)
+    strategy = _strategy(services, models, resolver, "wide")
+    main = _seed(index, "Main.php", "<?php use Lib\\Task;")
+    baseline = await _explore_with_notes(services, models, strategy, [main])
+    code = "<?php namespace Lib; class Task { function run() { return 7; } }"
+    imported = _seed(index, "A.php", code)
+    target = index.get_base_directory() / "A.php"
+    fetch = index.get_chunks_by_file_id
+
+    def fetch_after_lookup(file_id: int, as_model: bool = False) -> list[dict | Chunk]:
+        """Change the candidate after its live declaration has been verified."""
+        rows = fetch(file_id, as_model)
+        if file_id == imported["file_id"]:
+            if revision == "deleted-after-lookup":
+                target.unlink(missing_ok=True)
+            else:
+                _write(index, "A.php", code + " // edited")
+        return rows
+
+    if revision.endswith("-after-lookup"):
+        monkeypatch.setattr(index, "get_chunks_by_file_id", fetch_after_lookup)
+    elif revision == "method-removed":
+        _write(index, "A.php", "<?php namespace Lib; class Task {}")
+    elif revision == "comment-added":
+        _write(index, "A.php", code + " // edited")
+    else:
+        index.execute_query(
+            "UPDATE files SET content_hash = NULL WHERE path = ?", ["A.php"]
+        )
+        if revision == "null-hash-shifted":
+            _write(index, "A.php", code.replace("<?php ", "<?php\n" + "\n" * 10))
+
+    chunks, files, answer, stats = await _explore_with_notes(
+        services, models, strategy, [main]
+    )
+
+    assert (chunks, files, answer) == baseline[:3]
+    assert index.candidate_paths == ["A.php"]
+    assert stats["depth"]["import_chunks_added"] == 1
+    assert "import_evidence" not in stats
+    assert "### A.php" not in models.prompts[-1]
+
+
+async def test_changed_import_is_kept_only_when_already_selected(index, resolver):
+    models = ResearchModels()
+    services = _services(index, models)
+    strategy = _strategy(services, models, resolver, "wide")
+    main_code = "<?php use Lib\\Task;"
+    task_code = "<?php namespace Lib; class Task { function retired() {} }"
+    main = _seed(index, "Main.php", main_code)
+    _write(index, "Main.php", main_code + " // edited")
+    baseline = await _explore_with_notes(services, models, strategy, [main])
+    task = _seed(index, "A.php", task_code)
+    target = _write(index, "A.php", "<?php namespace Lib; class Task {}")
+
+    refused = await _explore_with_notes(services, models, strategy, [main])
+    selected = await _explore_with_notes(services, models, strategy, [main, task])
+    selected_prompt = models.prompts[-1]
+    await _index_php(index, target)
+    reindexed = await _explore_with_notes(services, models, strategy, [main])
+
+    assert refused[:3] == baseline[:3]
+    assert "Files changed since indexing: `Main.php`." in baseline[2]["answer"]
+    assert "A.php" not in refused[2]["answer"]
+    assert selected[1]["A.php"] == task_code
+    assert "function retired()" in selected_prompt
+    assert "Files changed since indexing: `A.php`, `Main.php`." in selected[2]["answer"]
+    assert list(reindexed[1]) == ["Main.php", "A.php"]
+    assert "function retired()" not in models.prompts[-1]
+    assert reindexed[2]["metadata"]["warnings"] == baseline[2]["metadata"]["warnings"]
+
+
+async def test_changed_import_does_not_displace_twenty_today_notes(index, resolver):
+    models = ResearchModels()
+    services = _services(index, models)
+    strategy = _strategy(services, models, resolver, "wide")
+    initial = []
+    for i in range(20):
+        path = f"Z{i:02}.php"
+        code = f"<?php use Lib\\Task; class Today{i} {{}}"
+        initial.append(_seed(index, path, code))
+        _write(index, path, code + " // changed")
+    baseline = await _explore_with_notes(services, models, strategy, initial)
+    code = "<?php namespace Lib; class Task {}"
+    _seed(index, "A.php", code)
+    _write(index, "A.php", code + " // changed")
+
+    actual = await _explore_with_notes(services, models, strategy, initial)
+
+    assert actual[:3] == baseline[:3]
+    (warning,) = actual[2]["metadata"]["warnings"]
+    assert all(f"`Z{i:02}.php`" in warning for i in range(20))
+    assert "A.php" not in actual[2]["answer"]
+    assert "import_evidence" not in actual[3]
+
+
+@pytest.mark.parametrize("mode", ["wide", "parallel"])
+async def test_explore_without_extra_imports_returns_the_first_read_objects(
+    index, resolver, monkeypatch, mode
+):
+    models = ResearchModels()
+    strategy = _strategy(_services(index, models), models, resolver, mode)
+    main = _seed(index, "Main.php", "<?php use Lib\\Task;")
+    reads: list[tuple[list[dict], dict[str, str]]] = []
+    original_read = FileReader.read_files_with_budget
+
+    async def observe_read(reader, chunks, *args, **kwargs):
+        """Record the objects at the real reader boundary."""
+        files = await original_read(reader, chunks, *args, **kwargs)
+        reads.append((chunks, files))
+        return files
+
+    monkeypatch.setattr(FileReader, "read_files_with_budget", observe_read)
+
+    selected, stats, files = await strategy.explore("question", [main], 0.5)
+
+    ((first_selection, first_files),) = reads
+    assert selected is first_selection
+    assert files is first_files
+    assert selected[0] is main
+    assert "import_evidence" not in stats
+
+
+@pytest.mark.parametrize("role", ["imported", "selected"])
+async def test_placement_sizes_real_php_as_rendered_in_the_prompt(
+    index, resolver, role
+):
+    models = ResearchModels()
+    services = _services(index, models)
+    strategy = _strategy(services, models, resolver, "wide")
+    reader = FileReader(services)
+    main = _seed(index, "Main.php", "<?php use Lib\\Task;")
+    code = (
+        "<?php\nnamespace Lib;\nclass Task {\n"
+        "    public function first() { return 'one'; }\n"
+        "    public function second() { return 'two'; }\n}\n"
+    )
+    await _index_php(index, _write(index, "A.php", code))
+    imported: list[dict] = []
+    await resolve_and_fetch_imports(
+        [main], resolver, services, ResearchConfig(), new_import_chunks=imported
+    )
+    small = _seed(index, "Small.php", "<?php class Small {}")
+    if role == "selected":
+        selected, pending = imported, [small]
+    else:
+        selected, pending = [small], imported
+    files = await reader.read_files_with_budget(selected, models)
+    evidence = await read_import_evidence(selected, files, pending, reader, models)
+    assert evidence is not None
+    measurements = []
+
+    def estimate(text: str) -> int:
+        """Capture the sections presented to the token estimator."""
+        size = models.estimate_tokens(text)
+        measurements.append((text, size))
+        return size
+
+    _, chunks, synthesis_files = place_import_evidence(
+        [_single_group(files)], selected, files, evidence, estimate
+    )
+    await _synthesize(services, models, strategy, chunks, synthesis_files)
+
+    source = _source_sections(models.prompts[-1]).split("### A.php\n", 1)[1]
+    section = source.split("=" * 80 + "\n", 1)[1].split("\n" + "=" * 80, 1)[0]
+    assert section.count("return 'one';") == 2
+    assert section.count("return 'two';") == 2
+    assert (section, models.estimate_tokens(section)) in measurements
+    assert models.estimate_tokens(section) > models.estimate_tokens(code)
+
+
+_RESEARCH_QUERY = "Where is the implementation?"
+_IMPORT_CODE = "<?php namespace Lib; class Task { function optionalEvidence() {} }"
+_IMPORT_TEXT = "optionalEvidence"
+
+
+@dataclass(frozen=True)
+class SynthesisCall:
+    """Record one provider request, including its legacy output allowance."""
+
+    stage: str
+    prompt: str
+    system: str
+    allowance: int
+
+
+class PipelineModels(ResearchModels):
+    """Record real research requests and inject failures at the model boundary."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.batches: list[list[str]] = []
+        self.query_batches: list[list[str]] = []
+        self.fact_calls: list[tuple[str, str, int]] = []
+        self.synthesis_calls: list[SynthesisCall] = []
+        self.structured_calls = 0
+        self.refuse: str | None = None
+        self.refuse_clustering = False
+        self.sibling_started = asyncio.Event()
+        self.sibling_cancelled = False
+        self.map_refused = False
+        self.reduce_refused = False
+
+    def is_configured(self) -> bool:
+        """Advertise a configured language model to research preflight."""
+        return True
+
+    def list_providers(self) -> list[str]:
+        """Advertise the embedding model used by the search index."""
+        return [self.name]
+
+    async def embed_query(self, queries: list[str]) -> list[list[float]]:
+        """Look up only initial search hits, not expansion queries."""
+        self.query_batches.append(list(queries))
+        if queries == [_RESEARCH_QUERY]:
+            return [[1.0, 0.0, 0.0]]
+        return await super().embed_query(queries)
+
+    async def embed_batch(self, texts: list[str]) -> list[list[float]]:
+        """Reject optional code or a requested failure of existing embeddings."""
+        self.batches.append(list(texts))
+        if self.refuse_clustering or any(_IMPORT_TEXT in text for text in texts):
+            raise RuntimeError("file embeddings unavailable")
+        return await super().embed_batch(texts)
+
+    async def complete_structured(
+        self, *, prompt: str, json_schema: dict, **kwargs: Any
+    ) -> dict:
+        """Count exploration calls alongside unstructured model requests."""
+        self.structured_calls += 1
+        return await super().complete_structured(
+            prompt=prompt, json_schema=json_schema, **kwargs
+        )
+
+    async def complete(self, prompt: str, **kwargs: Any) -> LLMResponse:
+        """Return real facts and stable synthesis text unless a request is refused."""
+        system = kwargs["system"]
+        allowance = kwargs["max_completion_tokens"]
+        if "Extract atomic facts from this source material:" in prompt:
+            self.fact_calls.append((prompt, system, allowance))
+            source = prompt.split("### ", 1)[1].splitlines()[0]
+            return LLMResponse(
+                json.dumps(
+                    [
+                        {
+                            "statement": f"Preserves implementation of {source}",
+                            "source": source,
+                            "location": "lines 1-1",
+                            "confidence": "definite",
+                        }
+                    ]
+                ),
+                30,
+                "test",
+            )
+
+        if "Analyze the following sources" in prompt:
+            stage = "map"
+        elif "You have been provided with analyses" in prompt:
+            stage = "reduce"
+        else:
+            stage = "single"
+        self.synthesis_calls.append(SynthesisCall(stage, prompt, system, allowance))
+        await self._check_synthesis_request(stage, prompt)
+        if stage == "map":
+            return LLMResponse("The loop uses `$items[1]` and `$items[2]`.", 30, "test")
+        return LLMResponse(
+            "The implementation is described in the sources. " * 4, 30, "test"
+        )
+
+    async def _check_synthesis_request(self, stage: str, prompt: str) -> None:
+        """Exercise refusal and cancellation at chosen synthesis boundaries."""
+        if self.refuse == "cancel":
+            raise asyncio.CancelledError
+        if self.refuse == "all" or (self.refuse == "single" and _IMPORT_TEXT in prompt):
+            raise RuntimeError("synthesis refused")
+        if self.refuse == "reduce" and stage == "reduce" and not self.reduce_refused:
+            self.reduce_refused = True
+            raise RuntimeError("synthesis refused")
+        if self.refuse != "map" or stage != "map":
+            return
+        if _IMPORT_TEXT in prompt:
+            await self.sibling_started.wait()
+            self.map_refused = True
+            raise RuntimeError("synthesis refused")
+        if self.map_refused:
+            return
+        self.sibling_started.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            self.sibling_cancelled = True
+            raise
+
+
+def _seed_pipeline(
+    index: ObservedIndex,
+    models: PipelineModels,
+    sizes: list[int],
+    *,
+    changed: bool = False,
+) -> None:
+    """Provide only today's files as semantic hits, with controlled cluster sizes."""
+    embeddings = []
+    for i, size in enumerate(sizes):
+        path = "Z.php" if i == 0 else f"ZZ{i}.php"
+        code = f"<?php use Lib\\Task; class Today{i} {{}}"
+        hit = _seed(index, path, code, constant=f"TODAY_{i}")
+        models.token_sizes[code] = size
+        models.token_sizes[f"# Lines 1-1\n{code}"] = size
+        embeddings.append(
+            {
+                "chunk_id": hit["id"],
+                "provider": models.name,
+                "model": models.model,
+                "dims": 3,
+                "embedding": [1.0, i / 10, 0.0],
+            }
+        )
+        if changed and i == 0:
+            _write(index, path, code + " // edited")
+    index.insert_embeddings_batch(embeddings)
+
+
+def _add_pipeline_import(index: ObservedIndex, models: PipelineModels) -> None:
+    """Add indexed evidence whose rendered size exceeds its stored text estimate."""
+    _seed(index, "A.php", _IMPORT_CODE, constant="OPTIONAL_CONSTANT")
+    models.token_sizes[f"# Lines 1-1\n{_IMPORT_CODE}"] = 8_000
+
+
+async def _code_research(
+    provider: Any, models: Any, *, algorithm: Literal["v2", "v3"] = "v2"
+) -> dict:
+    """Invoke the real MCP entry through its factory, strategy and synthesis."""
+    config = Config(
+        target_dir=provider.get_base_directory(),
+        skip_layers={"env", "global", "local_config", "config_file", "cli"},
+        research=ResearchConfig(
+            algorithm=algorithm,
+            query_expansion_enabled=False,
+            depth_exploration_enabled=True,
+            import_resolution_enabled=True,
+            window_expansion_enabled=False,
+        ),
+    )
+    return await deep_research_impl(
+        _services(provider, models), models, models, _RESEARCH_QUERY, config=config
+    )
+
+
+def _without_import_section(prompt: str, reference: int) -> str:
+    """Remove only the appended file section and its reference table row."""
+    prefix, added = prompt.split("\n\n### A.php\n", 1)
+    border = "=" * 80 + "\n"
+    opening, _, suffix = added.split(border, 2)
+    assert opening == ""
+    assert f"[{reference}] A.php\n\n" in prefix
+    return prefix.replace(f"\n[{reference}] A.php", "", 1) + "\n" + suffix
+
+
+@pytest.mark.parametrize("cluster_sizes", [[20_000], [20_000, 49_000, 49_000]])
+async def test_code_research_adds_only_synthesis_evidence(index, cluster_sizes):
+    baseline_models = PipelineModels()
+    _seed_pipeline(index, baseline_models, cluster_sizes)
+    baseline = await _code_research(index, baseline_models)
+    models = PipelineModels()
+    models.token_sizes.update(baseline_models.token_sizes)
+    _add_pipeline_import(index, models)
+
+    answer = await _code_research(index, models)
+
+    assert models.batches == baseline_models.batches
+    assert models.query_batches == baseline_models.query_batches
+    assert models.fact_calls == baseline_models.fact_calls
+    assert len(models.fact_calls) == len(cluster_sizes)
+    assert models.structured_calls == baseline_models.structured_calls
+    assert len(models.synthesis_calls) == len(baseline_models.synthesis_calls)
+    assert len(models.synthesis_calls) == (1 if len(cluster_sizes) == 1 else 4)
+    reference = len(cluster_sizes) + 1
+    updated_calls = 0
+    for before, after in zip(baseline_models.synthesis_calls, models.synthesis_calls):
+        assert (after.stage, after.system, after.allowance) == (
+            before.stage,
+            before.system,
+            before.allowance,
+        )
+        assert "OPTIONAL_CONSTANT" not in after.prompt
+        assert "TODAY_0" in after.prompt
+        assert "## Verified Facts" in after.prompt
+        if _IMPORT_TEXT in after.prompt:
+            assert _without_import_section(after.prompt, reference) == before.prompt
+            assert f"[1] Z.php\n[{reference}] A.php" in after.prompt
+            assert "Preserves implementation of Z.php" in after.prompt
+            updated_calls += 1
+        elif after.stage == "reduce":
+            assert f"[{reference}] A.php\n\n" in after.prompt
+            assert "**Files**: Z.php, A.php" in after.prompt
+            loop = "The loop uses `$items[1]` and `$items[2]`."
+            assert f"**Files**: Z.php\n\n{loop}" in before.prompt
+            assert f"**Files**: Z.php, A.php\n\n{loop}" in after.prompt
+            assert (
+                after.prompt.replace(f"\n[{reference}] A.php", "").replace(
+                    "**Files**: Z.php, A.php", "**Files**: Z.php"
+                )
+                == before.prompt
+            )
+        else:
+            assert after.prompt == before.prompt
+    assert updated_calls == 1
+    assert f"[{reference}] A.php" in answer["answer"]
+    assert answer["metadata"].pop("sources")["files"] == [
+        "A.php",
+        *baseline["metadata"].pop("sources")["files"],
+    ]
+    assert answer["metadata"] == baseline["metadata"]
+
+
+async def test_code_research_still_raises_for_existing_embedding_failure(index):
+    baseline = PipelineModels()
+    baseline.refuse_clustering = True
+    _seed_pipeline(index, baseline, [2_000, 2_000])
+    models = PipelineModels()
+    models.refuse_clustering = True
+    models.token_sizes.update(baseline.token_sizes)
+
+    with pytest.raises(RuntimeError, match="file embeddings unavailable"):
+        await _code_research(index, baseline)
+    _add_pipeline_import(index, models)
+    with pytest.raises(RuntimeError, match="file embeddings unavailable"):
+        await _code_research(index, models)
+
+    assert models.batches == baseline.batches
+    assert not models.synthesis_calls and not baseline.synthesis_calls
+
+
+@pytest.mark.parametrize("changed", [False, True], ids=["fresh", "changed"])
+async def test_full_groups_leave_no_import_in_the_answer(index, changed):
+    baseline_models = PipelineModels()
+    _seed_pipeline(index, baseline_models, [50_000] * 10)
+    baseline = await _code_research(index, baseline_models)
+    models = PipelineModels()
+    models.token_sizes.update(baseline_models.token_sizes)
+    _add_pipeline_import(index, models)
+    models.token_sizes[f"# Lines 1-1\n{_IMPORT_CODE}"] = 50_000
+    if changed:
+        _write(index, "A.php", _IMPORT_CODE + " // edited")
+
+    answer = await _code_research(index, models)
+
+    assert answer == baseline
+    assert models.synthesis_calls == baseline_models.synthesis_calls
+    assert [call.stage for call in models.synthesis_calls] == ["map"] * 10 + ["reduce"]
+    assert "A.php" not in answer["answer"]
+    assert "warnings" not in answer["metadata"]
+
+
+@pytest.mark.parametrize(
+    ("code", "last_line"),
+    [
+        pytest.param(
+            f"<?php /*\n{'p' * 8_500}\n{'q' * 8_500}\n"
+            "*/ namespace Lib; class Task {}",
+            3,
+            id="long-prefix",
+        ),
+        pytest.param(
+            f"<?php namespace Lib; class Task {{ const VALUE = '{'x' * 17_000}'; }}",
+            1,
+            id="long-class-line",
+        ),
+    ],
+)
+async def test_diff_read_omits_import_with_a_shortened_chunk(index, code, last_line):
+    models = PipelineModels()
+    provider = _DiffResearchProvider(index)
+    _seed_pipeline(index, models, [1_000])
+    baseline = await _code_research(provider, models)
+    hit = _seed(index, "A.php", code)
+    excerpts = await FileReader(_services(provider, models)).read_files_with_budget(
+        [hit], models
+    )
+
+    answer = await _code_research(provider, models)
+
+    assert isinstance(excerpts["A.php"], BudgetedSourceExcerpt)
+    assert excerpts["A.php"].line_spans == {None: [(1, last_line)]}
+    assert excerpts["A.php"] == code[:16_000]
+    assert answer == baseline
+    assert models.synthesis_calls[0] == models.synthesis_calls[1]
+    assert answer["metadata"]["sources"]["files"] == ["Z.php"]
+
+
+async def test_diff_read_accepts_an_unchanged_crlf_import(index):
+    models = PipelineModels()
+    provider = _DiffResearchProvider(index)
+    _seed_pipeline(index, models, [1_000])
+    code = "<?php\r\nnamespace Lib;\r\nclass Task {\r\n    const VALUE = 7;\r\n}\r\n"
+    await _index_php(index, _write(index, "A.php", code))
+
+    answer = await _code_research(provider, models, algorithm="v3")
+
+    assert answer["metadata"]["sources"]["files"] == ["A.php", "Z.php"]
+    assert "[2] A.php" in answer["answer"]
+    (call,) = models.synthesis_calls
+    assert code.replace("\r\n", "\n") in call.prompt
+    assert "warnings" not in answer["metadata"]
+
+
+@pytest.mark.parametrize("stage", ["single", "map", "reduce"])
+async def test_failed_synthesis_retries_the_entire_original_attempt(index, stage):
+    baseline_models = PipelineModels()
+    sizes = [20_000] if stage == "single" else [36_000] * 3
+    _seed_pipeline(index, baseline_models, sizes, changed=True)
+    baseline = await _code_research(index, baseline_models)
+    models = PipelineModels()
+    models.token_sizes.update(baseline_models.token_sizes)
+    _add_pipeline_import(index, models)
+    models.refuse = stage
+    messages = io.StringIO()
+    sink = logger.add(messages, level="WARNING")
+    try:
+        answer = await asyncio.wait_for(_code_research(index, models), timeout=30)
+    finally:
+        logger.remove(sink)
+
+    assert answer == baseline
+    assert "Files changed since indexing: `Z.php`." in answer["answer"]
+    assert models.batches == baseline_models.batches
+    assert models.fact_calls == baseline_models.fact_calls
+    assert models.structured_calls == baseline_models.structured_calls
+    retry_calls = len(baseline_models.synthesis_calls)
+    assert models.synthesis_calls[-retry_calls:] == baseline_models.synthesis_calls
+    first_attempt = models.synthesis_calls[:-retry_calls]
+    assert any(_IMPORT_TEXT in call.prompt for call in first_attempt)
+    assert [call.stage for call in first_attempt] == {
+        "single": ["single"],
+        "map": ["map", "map"],
+        "reduce": ["map", "map", "map", "reduce"],
+    }[stage]
+    if stage == "map":
+        assert models.sibling_cancelled
+    assert messages.getvalue().count("retrying without them") == 1
+    assert _IMPORT_TEXT not in messages.getvalue()
+    assert not any(
+        task.get_name().startswith("synthesis-map-") for task in asyncio.all_tasks()
+    )
+
+
+@pytest.mark.parametrize("fits", [False, True], ids=["unplaced", "placed"])
+async def test_synthesis_refusal_is_raised_after_at_most_one_retry(index, fits):
+    models = PipelineModels()
+    _seed_pipeline(index, models, [20_000 if fits else 50_000])
+    _add_pipeline_import(index, models)
+    models.refuse = "all"
+
+    with pytest.raises(RuntimeError, match="synthesis refused"):
+        await _code_research(index, models)
+
+    assert len(models.synthesis_calls) == (2 if fits else 1)
+    assert (_IMPORT_TEXT in models.synthesis_calls[0].prompt) is fits
+    assert _IMPORT_TEXT not in models.synthesis_calls[-1].prompt
+
+
+async def test_cancelled_synthesis_is_not_retried(index):
+    models = PipelineModels()
+    _seed_pipeline(index, models, [20_000])
+    _add_pipeline_import(index, models)
+    models.refuse = "cancel"
+
+    with pytest.raises(asyncio.CancelledError):
+        await _code_research(index, models)
+
+    (attempt,) = models.synthesis_calls
+    assert _IMPORT_TEXT in attempt.prompt

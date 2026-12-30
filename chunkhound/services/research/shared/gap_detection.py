@@ -115,6 +115,7 @@ class GapDetectionService(ProgressEmitterMixin):
         phase1_threshold: float,
         path_filter: str | None = None,
         constants_context: str = "",
+        new_import_chunks: list[dict] | None = None,
     ) -> tuple[list[dict], dict]:
         """Detect and fill semantic gaps in coverage (Phase 2 main entry point).
 
@@ -124,6 +125,7 @@ class GapDetectionService(ProgressEmitterMixin):
             phase1_threshold: Quality threshold from Phase 1 (floor for gap results)
             path_filter: Path filter to pass through to gap filling
             constants_context: Constants ledger context for LLM prompts
+            new_import_chunks: Receives extra imports kept out of coverage
 
         Returns:
             Tuple of (all_chunks, gap_stats) where:
@@ -304,8 +306,10 @@ class GapDetectionService(ProgressEmitterMixin):
 
         # Step 2.10: Import resolution (if enabled)
         import_chunks_added = 0
+        extra_import_count = 0
         if self._config.import_resolution_enabled and self._import_resolver:
             t = perf_counter()
+            previous_extra_count = len(new_import_chunks or ())
             import_chunks = await resolve_and_fetch_imports(
                 chunks=all_chunks,
                 import_resolver=self._import_resolver,
@@ -313,14 +317,18 @@ class GapDetectionService(ProgressEmitterMixin):
                 config=self._config,
                 path_filter=path_filter,
                 default_score=IMPORT_DEFAULT_SCORE,
+                new_import_chunks=new_import_chunks,
             )
             if import_chunks:
                 all_chunks = self._merge_coverage(all_chunks, import_chunks)
-                import_chunks_added = len(import_chunks)
-                import_files = len({c.get("file_path") for c in import_chunks})
+            extra = (new_import_chunks or [])[previous_extra_count:]
+            extra_import_count = len(extra)
+            import_chunks_added = len(import_chunks) + extra_import_count
+            if import_chunks_added:
+                import_files = {c.get("file_path") for c in import_chunks + extra}
                 logger.info(
                     f"Step 2.10: Import resolution: added {import_chunks_added} chunks "
-                    f"from {import_files} import files"
+                    f"from {len(import_files)} import files"
                 )
             # Always emit — shows time even when import resolution returns nothing
             await self._emit_event(
@@ -333,15 +341,16 @@ class GapDetectionService(ProgressEmitterMixin):
         gap_queries = [gap.query for gap in selected_gaps]
 
         chunks_added = len(unified_gap_chunks) + import_chunks_added
+        total_chunks = len(all_chunks) + extra_import_count
         elapsed_total = perf_counter() - t_total
         logger.info(
             f"Phase 2: Gap detection complete in {elapsed_total:.2f}s — "
-            f"+{chunks_added} chunks added ({len(all_chunks)} total)"
+            f"+{chunks_added} chunks added ({total_chunks} total)"
         )
         await self._emit_event(
             "gap_step",
             f"Gap detection complete: +{chunks_added} chunks added"
-            f" ({len(all_chunks)} total)",
+            f" ({total_chunks} total)",
             duration=elapsed_total,
         )
 
@@ -352,7 +361,7 @@ class GapDetectionService(ProgressEmitterMixin):
             "gaps_filled": gaps_filled,  # reuse variable from step 2.7
             "chunks_added": chunks_added,  # gap chunks + import resolution chunks
             "import_chunks_added": import_chunks_added,
-            "total_chunks": len(all_chunks),
+            "total_chunks": total_chunks,
             "gap_queries": gap_queries,  # For compound context in Phase 3
         }
 

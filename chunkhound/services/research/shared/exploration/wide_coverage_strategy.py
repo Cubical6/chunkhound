@@ -13,6 +13,9 @@ from chunkhound.database_factory import DatabaseServices
 from chunkhound.embeddings import EmbeddingManager
 from chunkhound.llm_manager import LLMManager
 from chunkhound.services.research.shared.decision_records import record_elbow_filter
+from chunkhound.services.research.shared.exploration.additional_imports import (
+    read_import_evidence,
+)
 from chunkhound.services.research.shared.exploration.elbow_filter import (
     filter_chunks_by_elbow,
 )
@@ -116,11 +119,12 @@ class WideCoverageStrategy:
         Returns:
             Tuple of (expanded_chunks, exploration_stats, file_contents):
                 - expanded_chunks: All chunks including initial + explored
-                - exploration_stats: Combined stats from both phases
-                - file_contents: Pre-read file contents (path -> content)
+                - exploration_stats: Combined phase stats and any optional imports
+                - file_contents: Pre-read contents for the selected chunks
         """
         stats: dict[str, Any] = {}
         current_chunks = initial_chunks
+        extra_imports: list[dict] = []
 
         # Phase 1.5: Depth exploration (if enabled)
         if self._config.depth_exploration_enabled:
@@ -137,6 +141,7 @@ class WideCoverageStrategy:
                 phase1_threshold=phase1_threshold,
                 path_filter=path_filter,
                 constants_context=constants_context,
+                new_import_chunks=extra_imports,
             )
             stats["depth"] = depth_stats
             logger.info(
@@ -155,6 +160,7 @@ class WideCoverageStrategy:
             phase1_threshold=phase1_threshold,
             path_filter=path_filter,
             constants_context=constants_context,
+            new_import_chunks=extra_imports,
         )
         stats["gap"] = gap_stats
         logger.info(
@@ -186,6 +192,14 @@ class WideCoverageStrategy:
             llm_manager=self._llm_manager,
             max_tokens=None,  # Unlimited - elbow already filtered
         )
+        if evidence := await read_import_evidence(
+            filtered_chunks,
+            file_contents,
+            extra_imports,
+            self._file_reader,
+            self._llm_manager,
+        ):
+            stats["import_evidence"] = evidence
         logger.info(f"WideCoverageStrategy: Read {len(file_contents)} files")
 
         # Aggregate top-level stats
@@ -203,6 +217,7 @@ class WideCoverageStrategy:
         phase1_threshold: float,
         path_filter: str | None = None,
         constants_context: str = "",
+        new_import_chunks: list[dict] | None = None,
     ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         """Execute wide coverage exploration without elbow filtering (for parallel mode).
 
@@ -217,6 +232,7 @@ class WideCoverageStrategy:
             phase1_threshold: Quality threshold floor from Phase 1
             path_filter: Optional path filter for searches
             constants_context: Evidence ledger constants for LLM prompts
+            new_import_chunks: Receives extra imports only after both phases succeed
 
         Returns:
             Tuple of (raw_chunks, exploration_stats):
@@ -225,6 +241,7 @@ class WideCoverageStrategy:
         """
         stats: dict[str, Any] = {}
         current_chunks = initial_chunks
+        extra_imports: list[dict] | None = [] if new_import_chunks is not None else None
 
         # Phase 1.5: Depth exploration (if enabled)
         if self._config.depth_exploration_enabled:
@@ -241,6 +258,7 @@ class WideCoverageStrategy:
                 phase1_threshold=phase1_threshold,
                 path_filter=path_filter,
                 constants_context=constants_context,
+                new_import_chunks=extra_imports,
             )
             stats["depth"] = depth_stats
             logger.info(
@@ -259,6 +277,7 @@ class WideCoverageStrategy:
             phase1_threshold=phase1_threshold,
             path_filter=path_filter,
             constants_context=constants_context,
+            new_import_chunks=extra_imports,
         )
         stats["gap"] = gap_stats
         logger.info(
@@ -274,4 +293,6 @@ class WideCoverageStrategy:
         stats["chunks_after"] = len(all_chunks)
         stats["chunks_added"] = len(all_chunks) - len(initial_chunks)
 
+        if new_import_chunks is not None and extra_imports:
+            new_import_chunks.extend(extra_imports)
         return all_chunks, stats

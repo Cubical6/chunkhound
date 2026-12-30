@@ -26,13 +26,27 @@ Usage:
     service.clear_cache()
 """
 
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from loguru import logger
 
+from chunkhound.parsers.mappings.php import PHPMapping
+from chunkhound.parsers.mappings.php_psr4 import (
+    ClassUseResolution,
+    resolve_class_use_details,
+)
 from chunkhound.parsers.parser_factory import ParserFactory
 from chunkhound.services.research.shared.import_context import ImportContextService
+
+
+@dataclass(frozen=True)
+class ImportResolution:
+    """Keep a statement’s paths and names together for research prioritization."""
+
+    resolution: ClassUseResolution
+    composer_names: tuple[str, ...] = ()
 
 
 class ImportResolverService:
@@ -46,8 +60,7 @@ class ImportResolverService:
         """
         self._parser_factory = parser_factory
         self._import_context_service = ImportContextService(parser_factory)
-        # Cache: (file_path, import_text) -> resolved_paths
-        self._resolution_cache: dict[tuple[str, str], list[Path]] = {}
+        self._resolution_cache: dict[tuple[str, str], ImportResolution] = {}
 
     async def resolve_imports(
         self,
@@ -78,6 +91,18 @@ class ImportResolverService:
             >>> paths
             [Path('/project/src/utils.py')]  # pathlib is external, skipped
         """
+        statements = await self.resolve_import_details(file_path, content, base_dir)
+        paths: list[Path] = []
+        for statement in statements:
+            result = statement.resolution
+            paths.extend(result.found_today)
+            paths.extend(dict.fromkeys(result.found_new))
+        return paths
+
+    async def resolve_import_details(
+        self, file_path: str, content: str, base_dir: Path
+    ) -> list[ImportResolution]:
+        """Keep priority and unresolved names in statement order."""
         # Extract imports using ImportContextService
         import_statements = self._import_context_service.get_file_imports(
             file_path, content
@@ -103,48 +128,38 @@ class ImportResolverService:
             source_file = base_dir / source_file
 
         # Resolve each import
-        resolved_paths: list[Path] = []
+        results: list[ImportResolution] = []
         for import_text in import_statements:
-            try:
-                # Check cache first
-                cache_key = (file_path, import_text)
-                if cache_key in self._resolution_cache:
-                    cached_paths = self._resolution_cache[cache_key]
-                    if cached_paths:
-                        resolved_paths.extend(cached_paths)
-                    continue
-
-                # Call language-specific resolver (supports multi-import)
-                paths_for_import = mapping.resolve_import_paths(
-                    import_text, base_dir, source_file
-                )
-
-                # Cache result (including empty list for external imports)
-                self._resolution_cache[cache_key] = paths_for_import
-
-                # Add to results if resolved (skip empty)
-                if paths_for_import:
-                    resolved_paths.extend(paths_for_import)
-                    logger.debug(
-                        f"Resolved import '{import_text}' -> {paths_for_import}"
+            cache_key = (file_path, import_text)
+            cached = self._resolution_cache.get(cache_key)
+            if cached is None:
+                try:
+                    cached = self._resolve_statement(
+                        mapping, import_text, base_dir, source_file
                     )
-                else:
-                    logger.debug(
-                        f"Skipped external/unresolvable import: '{import_text}'"
+                except Exception as e:
+                    logger.warning(
+                        f"Failed to resolve import '{import_text}' in {file_path}: {e}"
                     )
+                    cached = ImportResolution(ClassUseResolution())
+                self._resolution_cache[cache_key] = cached
+            results.append(cached)
 
-            except Exception as e:
-                logger.warning(
-                    f"Failed to resolve import '{import_text}' in {file_path}: {e}"
-                )
-                # Cache empty list to avoid retrying failed resolutions
-                self._resolution_cache[(file_path, import_text)] = []
+        return results
 
-        logger.debug(
-            f"Resolved {len(resolved_paths)}/{len(import_statements)} imports "
-            f"in {file_path}"
-        )
-        return resolved_paths
+    @staticmethod
+    def _resolve_statement(
+        mapping: Any, text: str, base_dir: Path, source_file: Path
+    ) -> ImportResolution:
+        """Distinguish PHP class hits from existing path-based imports."""
+        if isinstance(mapping, PHPMapping) and text.lstrip()[:3].lower() == "use":
+            names: list[str] = []
+            result = resolve_class_use_details(
+                text, base_dir, source_file, resolved_names=names
+            )
+            return ImportResolution(result, tuple(names))
+        paths = mapping.resolve_import_paths(text, base_dir, source_file)
+        return ImportResolution(ClassUseResolution(found_today=tuple(paths)))
 
     def clear_cache(self) -> None:
         """Clear all caches (import extraction and resolution).
