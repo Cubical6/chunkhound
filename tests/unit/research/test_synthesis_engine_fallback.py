@@ -80,6 +80,7 @@ async def test_map_synthesis_uses_output_budget_for_cluster_allocation(
         context=ResearchContext(root_query="synthesis test"),
         synthesis_budgets={"output_tokens": 30_000},
         total_input_tokens=100_000,
+        file_reference_map={"a.py": 1},
     )
 
     assert len(fake_provider.calls) == 1

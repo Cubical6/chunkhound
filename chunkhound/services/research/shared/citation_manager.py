@@ -1,19 +1,19 @@
 """Citation management for deep research synthesis.
 
 This module handles all citation-related operations for the deep research service,
-including reference mapping, citation remapping, validation, and source footer generation.
+including reference mapping, validation, and source footer generation.
 
 Citation System Architecture:
 - File Reference Map: Maps file paths to reference numbers; imports keep global IDs
-- Cluster Citations: Local [N] citations within individual cluster summaries
-- Global Citations: Remapped [N] citations in the final combined synthesis
+- Cluster Citations: Global [N] citations for files in individual cluster summaries
+- Global Citations: The same [N] citations in the final combined synthesis
 - Source Footer: Tree-structured display of analyzed files with chunk line ranges
 
 Citation Flow:
 1. Filter chunks to only include files present in synthesis
 2. Build file reference map (alphabetically sorted, 1-indexed, then imports)
 3. Generate reference table for LLM prompt (tells LLM which [N] to use)
-4. Remap cluster-local citations to global numbers (for map-reduce synthesis)
+4. Use each cluster's subset of the global map in its prompt
 5. Validate all citations reference valid files
 6. Build sources footer with file tree and chunk ranges
 
@@ -26,9 +26,6 @@ Usage:
     # Generate reference table for LLM
     table = manager.format_reference_table(ref_map)
 
-    # Remap cluster citations to global numbers
-    remapped = manager.remap_cluster_citations(cluster_text, cluster_map, global_map)
-
     # Validate citations
     invalid = manager.validate_citation_references(text, ref_map)
 
@@ -39,8 +36,6 @@ Usage:
 import re
 from typing import Any
 from urllib.parse import urlparse
-
-from loguru import logger
 
 from chunkhound.services.research.shared.file_reader import BudgetedSourceExcerpt
 
@@ -113,8 +108,8 @@ class CitationManager:
     ) -> dict[str, int]:
         """Number ordinary paths alphabetically and keep global IDs for imports.
 
-        A group can have gaps because an imported file keeps the same number
-        it has in the final answer.
+        Imported files keep their global numbers. Each group uses its part of
+        the final map, so reference numbers in a group can have gaps.
         """
         imports = {
             chunk["file_path"]: chunk[IMPORT_REFERENCE_KEY]
@@ -153,6 +148,8 @@ class CitationManager:
     ) -> str:
         """Format file reference mapping as markdown table for LLM prompt.
 
+        For multiple sources, append a sentence asking for ascending citations.
+
         Args:
             file_reference_map: Dictionary mapping file_path -> reference number
 
@@ -162,13 +159,15 @@ class CitationManager:
         Examples:
             >>> ref_map = {"src/main.py": 1, "tests/test.py": 2}
             >>> table = manager.format_reference_table(ref_map)
-            >>> print(table)
+            >>> print(table)  # doctest: +ELLIPSIS
             ## Source References
-
+            <BLANKLINE>
             Use these reference numbers for citations:
-
+            <BLANKLINE>
             [1] src/main.py
             [2] tests/test.py
+            <BLANKLINE>
+            When several citations follow each other, write them in ascending ...
         """
         if not file_reference_map:
             return ""
@@ -188,76 +187,20 @@ class CitationManager:
             annotation = self._source_annotation(file_path, chunks or [])
             lines.append(f"[{ref_num}] {file_path}{annotation}")
 
+        numbers = [number for _, number in sorted_refs]
+        if len(numbers) > 1:
+            sample = (numbers[0], numbers[len(numbers) // 2], numbers[-1])
+            example = "".join(f"[{number}]" for number in dict.fromkeys(sample))
+            lines.extend(
+                [
+                    "",
+                    "When several citations follow each other, write them in ascending "
+                    f"order, for example {example}. Never reorder or change numbers "
+                    "inside code.",
+                ]
+            )
+
         return "\n".join(lines)
-
-    def remap_cluster_citations(
-        self,
-        cluster_summary: str,
-        cluster_file_map: dict[str, int],
-        global_file_map: dict[str, int],
-    ) -> str:
-        """Remap cluster-local [N] citations to global reference numbers.
-
-        Programmatically rewrites all [N] citations in the cluster summary to use
-        global reference numbers instead of cluster-local numbers. This ensures
-        consistent citations when combining multiple cluster summaries.
-
-        Algorithm:
-        1. Build reverse lookup: cluster_ref_num -> file_path
-        2. For each file, get its global reference number
-        3. Replace all [cluster_N] with [global_N] in the summary text
-
-        Args:
-            cluster_summary: Text with cluster-local [N] citations
-            cluster_file_map: Mapping from file_path -> cluster-local reference number
-            global_file_map: Mapping from file_path -> global reference number
-
-        Returns:
-            Summary text with remapped citations using global numbers
-
-        Examples:
-            >>> # Cluster 1 has: src/main.py=[1], tests/test.py=[2]
-            >>> # Global has: src/main.py=[5], tests/test.py=[8]
-            >>> cluster_summary = "Algorithm [1] calls helper [2]"
-            >>> remapped = manager.remap_cluster_citations(
-            ...     cluster_summary,
-            ...     {"src/main.py": 1, "tests/test.py": 2},
-            ...     {"src/main.py": 5, "tests/test.py": 8}
-            ... )
-            >>> remapped
-            "Algorithm [5] calls helper [8]"
-        """
-        # Build reverse lookup: cluster number -> file path
-        cluster_num_to_file = {num: path for path, num in cluster_file_map.items()}
-
-        # Build remapping table: cluster number -> global number
-        remapping = {}
-        for cluster_num, file_path in cluster_num_to_file.items():
-            if file_path in global_file_map:
-                global_num = global_file_map[file_path]
-                remapping[cluster_num] = global_num
-            else:
-                logger.warning(
-                    f"File {file_path} in cluster map but not in global map - "
-                    f"citation [{cluster_num}] will not be remapped"
-                )
-
-        # Replace citations in order from highest to lowest number
-        # This prevents issues like replacing [1] before [11] (which would break [11])
-        remapped_summary = cluster_summary
-        for cluster_num in sorted(remapping.keys(), reverse=True):
-            global_num = remapping[cluster_num]
-            # Replace [cluster_num] with [global_num]
-            # Use word boundaries to avoid replacing [1] in [11]
-            old_citation = f"[{cluster_num}]"
-            new_citation = f"[{global_num}]"
-            remapped_summary = remapped_summary.replace(old_citation, new_citation)
-
-        logger.debug(
-            f"Remapped {len(remapping)} citation references in cluster summary"
-        )
-
-        return remapped_summary
 
     def validate_citation_references(
         self, text: str, file_reference_map: dict[str, int]
@@ -265,8 +208,8 @@ class CitationManager:
         """Validate that all [N] citations exist in the file reference map.
 
         Checks that every citation [N] in the text corresponds to a valid
-        file reference number. Invalid citations indicate bugs in remapping
-        or LLM-generated citations.
+        file reference number. Unrecognized numbers may be incorrect citations
+        or bracketed numbers in code. Literals too long to convert are ignored.
 
         Args:
             text: Text containing [N] citations
@@ -292,7 +235,11 @@ class CitationManager:
         invalid_refs = []
         for citation in citations:
             # Extract number from [N]
-            num = int(citation[1:-1])  # Remove [ and ]
+            try:
+                num = int(citation[1:-1])  # Remove [ and ]
+            except ValueError:
+                # A literal beyond Python's conversion limit is not a citation.
+                continue
             if num not in valid_refs:
                 invalid_refs.append(num)
 

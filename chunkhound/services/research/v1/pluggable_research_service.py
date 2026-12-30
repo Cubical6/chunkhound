@@ -621,10 +621,14 @@ class PluggableResearchService(ProgressEmitterMixin):
             f"Synthesizing {num_clusters} clusters in parallel "
             f"(concurrency={max_concurrency})",
         )
+        file_reference_map = self._citation_manager.build_file_reference_map(
+            chunks, files
+        )
         cluster_results = await self._run_synthesis_maps(
             cluster_groups=cluster_groups,
             context=context,
             prioritized_chunks=chunks,
+            file_reference_map=file_reference_map,
             synthesis_budgets=synthesis_budgets,
             constants_context=constants_context,
             evidence_ledger=evidence_ledger,
@@ -653,6 +657,7 @@ class PluggableResearchService(ProgressEmitterMixin):
         cluster_groups: list[ClusterGroup],
         context: ResearchContext,
         prioritized_chunks: list[dict[str, Any]],
+        file_reference_map: dict[str, int],
         synthesis_budgets: dict[str, int],
         constants_context: str,
         evidence_ledger: EvidenceLedger,
@@ -693,6 +698,7 @@ class PluggableResearchService(ProgressEmitterMixin):
                         total_input_tokens=total_input_tokens,
                         constants_context=constants_context,
                         facts_context=cluster_facts_context,
+                        file_reference_map=file_reference_map,
                     )
                 except asyncio.CancelledError as error:
                     if trigger is None:

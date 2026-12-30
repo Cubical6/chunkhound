@@ -1483,11 +1483,13 @@ class PipelineModels(ResearchModels):
             stage = "single"
         self.synthesis_calls.append(SynthesisCall(stage, prompt, system, allowance))
         await self._check_synthesis_request(stage, prompt)
+        return LLMResponse(self._synthesis_text(stage, prompt), 30, "test")
+
+    def _synthesis_text(self, stage: str, prompt: str) -> str:
+        """Return the baseline text used to compare synthesis attempts."""
         if stage == "map":
-            return LLMResponse("The loop uses `$items[1]` and `$items[2]`.", 30, "test")
-        return LLMResponse(
-            "The implementation is described in the sources. " * 4, 30, "test"
-        )
+            return "The loop uses `$items[1]` and `$items[2]`."
+        return "The implementation is described in the sources. " * 4
 
     async def _check_synthesis_request(self, stage: str, prompt: str) -> None:
         """Exercise refusal and cancellation at chosen synthesis boundaries."""
@@ -1514,17 +1516,62 @@ class PipelineModels(ResearchModels):
             raise
 
 
+_BRACKETED_CODE = """In prose: $items[1], $items[2][1], $items [2][1], $items[010].
+Inline: `$items[1]`, `$items[2][1]`, `$items [2][1]`, `$items[010]`.
+
+```php
+$items[1];
+$items[2][1];
+$items [2][1];
+$items[010];
+```
+
+A claim with unsorted references [11][2][1]."""
+
+
+def _reference_rows(rows: list[str]) -> dict[str, int]:
+    """Read file-to-number pairs, including paths that contain brackets."""
+    references = {}
+    for row in rows:
+        number, path = row.removeprefix("[").split("] ", 1)
+        references[path] = int(number)
+    return references
+
+
+def _prompt_references(prompt: str) -> dict[str, int]:
+    """Read only the source rows, stopping before any ordering guidance."""
+    table = prompt.split("Use these reference numbers for citations:\n\n", 1)[1]
+    return _reference_rows(table.split("\n\n", 1)[0].splitlines())
+
+
+class CitingPipelineModels(PipelineModels):
+    """Cite the exact numbers supplied to the model and echo map summaries."""
+
+    def _synthesis_text(self, stage: str, prompt: str) -> str:
+        """Expose both model output and cluster text to end-to-end checks."""
+        if stage == "reduce":
+            _, summaries = prompt.split("\n\n" + "=" * 80 + "\n\n", 1)
+            return summaries.split("\n\nProvide a complete, integrated analysis", 1)[0]
+
+        claims = [
+            f"Implementation in {path} [{number}]."
+            for path, number in _prompt_references(prompt).items()
+        ]
+        return "\n".join([*claims, "", _BRACKETED_CODE])
+
+
 def _seed_pipeline(
     index: ObservedIndex,
     models: PipelineModels,
     sizes: list[int],
     *,
     changed: bool = False,
+    first_path: str = "Z.php",
 ) -> None:
     """Provide only today's files as semantic hits, with controlled cluster sizes."""
     embeddings = []
     for i, size in enumerate(sizes):
-        path = "Z.php" if i == 0 else f"ZZ{i}.php"
+        path = first_path if i == 0 else f"ZZ{i}.php"
         code = f"<?php use Lib\\Task; class Today{i} {{}}"
         hit = _seed(index, path, code, constant=f"TODAY_{i}")
         models.token_sizes[code] = size
@@ -1569,14 +1616,32 @@ async def _code_research(
     )
 
 
-def _without_import_section(prompt: str, reference: int) -> str:
-    """Remove only the appended file section and its reference table row."""
+_CITATION_ORDER = (
+    "When several citations follow each other, write them in ascending order, "
+    "for example {example}. Never reorder or change numbers inside code."
+)
+
+
+def _without_import_section(prompt: str) -> str:
+    """Remove only the appended file's source section."""
     prefix, added = prompt.split("\n\n### A.php\n", 1)
     border = "=" * 80 + "\n"
     opening, _, suffix = added.split(border, 2)
     assert opening == ""
-    assert f"[{reference}] A.php\n\n" in prefix
-    return prefix.replace(f"\n[{reference}] A.php", "", 1) + "\n" + suffix
+    return prefix + "\n" + suffix
+
+
+def _without_import_reference(
+    prompt: str, reference: int, example_after: str, example_before: str = ""
+) -> str:
+    """Undo exactly the added table row and its expected ordering sentence."""
+    order_after = _CITATION_ORDER.format(example=example_after)
+    added = f"\n[{reference}] A.php\n\n{order_after}\n\n"
+    assert prompt.count(added) == 1
+    baseline = "\n\n"
+    if example_before:
+        baseline += f"{_CITATION_ORDER.format(example=example_before)}\n\n"
+    return prompt.replace(added, baseline, 1)
 
 
 @pytest.mark.parametrize("cluster_sizes", [[20_000], [20_000, 49_000, 49_000]])
@@ -1600,16 +1665,24 @@ async def test_code_research_adds_only_synthesis_evidence(index, cluster_sizes):
     reference = len(cluster_sizes) + 1
     updated_calls = 0
     for before, after in zip(baseline_models.synthesis_calls, models.synthesis_calls):
-        assert (after.stage, after.system, after.allowance) == (
-            before.stage,
-            before.system,
-            before.allowance,
-        )
+        assert (after.stage, after.allowance) == (before.stage, before.allowance)
+        expected_system = before.system
+        if after.stage == "map" and _IMPORT_TEXT in after.prompt:
+            example = '     * "Result dataclass [{}] stores similarity scores"'
+            assert example.format(1) in expected_system
+            expected_system = expected_system.replace(
+                example.format(1), example.format(reference), 1
+            )
+        assert after.system == expected_system
         assert "OPTIONAL_CONSTANT" not in after.prompt
         assert "TODAY_0" in after.prompt
         assert "## Verified Facts" in after.prompt
         if _IMPORT_TEXT in after.prompt:
-            assert _without_import_section(after.prompt, reference) == before.prompt
+            without_import = _without_import_section(after.prompt)
+            assert (
+                _without_import_reference(without_import, reference, f"[1][{reference}]")
+                == before.prompt
+            )
             assert f"[1] Z.php\n[{reference}] A.php" in after.prompt
             assert "Preserves implementation of Z.php" in after.prompt
             updated_calls += 1
@@ -1620,9 +1693,9 @@ async def test_code_research_adds_only_synthesis_evidence(index, cluster_sizes):
             assert f"**Files**: Z.php\n\n{loop}" in before.prompt
             assert f"**Files**: Z.php, A.php\n\n{loop}" in after.prompt
             assert (
-                after.prompt.replace(f"\n[{reference}] A.php", "").replace(
-                    "**Files**: Z.php, A.php", "**Files**: Z.php"
-                )
+                _without_import_reference(
+                    after.prompt, reference, "[1][3][4]", "[1][2][3]"
+                ).replace("**Files**: Z.php, A.php", "**Files**: Z.php", 1)
                 == before.prompt
             )
         else:
@@ -1634,6 +1707,49 @@ async def test_code_research_adds_only_synthesis_evidence(index, cluster_sizes):
         *baseline["metadata"].pop("sources")["files"],
     ]
     assert answer["metadata"] == baseline["metadata"]
+
+
+@pytest.mark.parametrize(
+    "cluster_sizes", [[20_000], [20_000, 49_000, 49_000]], ids=["single", "map-reduce"]
+)
+async def test_code_research_preserves_cited_sources_and_code(index, cluster_sizes):
+    models = CitingPipelineModels()
+    bracketed_path = "Example [2][1].php"
+    _seed_pipeline(index, models, cluster_sizes, first_path=bracketed_path)
+    _add_pipeline_import(index, models)
+    expected_refs = {bracketed_path: 1, "A.php": 2}
+    if len(cluster_sizes) > 1:
+        expected_refs = {bracketed_path: 1, "ZZ1.php": 2, "ZZ2.php": 3, "A.php": 4}
+
+    result = await _code_research(index, models)
+
+    body, footer = result["answer"].split("\n\n---\n\n## Sources\n\n", 1)
+    footer_refs = _reference_rows(
+        [
+            line.split(" ", 1)[1].split(" (", 1)[0]
+            for line in footer.splitlines()
+            if line.startswith(("├── [", "└── ["))
+        ]
+    )
+    assert footer_refs == expected_refs
+    assert sorted(footer_refs) == result["metadata"]["sources"]["files"]
+    assert sorted(
+        line for line in body.splitlines() if line.startswith("Implementation in ")
+    ) == sorted(f"Implementation in {path} [{num}]." for path, num in footer_refs.items())
+    assert body.count(_BRACKETED_CODE) == len(cluster_sizes)
+    calls = models.synthesis_calls
+    if len(cluster_sizes) == 1:
+        assert [call.stage for call in calls] == ["single"]
+        assert _prompt_references(calls[0].prompt) == footer_refs
+    else:
+        assert [call.stage for call in calls] == ["map", "map", "map", "reduce"]
+        tables = [_prompt_references(call.prompt) for call in calls[:-1]]
+        assert {frozenset(table.items()) for table in tables} == {
+            frozenset({bracketed_path: 1, "A.php": 4}.items()),
+            frozenset({"ZZ1.php": 2}.items()),
+            frozenset({"ZZ2.php": 3}.items()),
+        }
+        assert _prompt_references(calls[-1].prompt) == footer_refs
 
 
 async def test_code_research_still_raises_for_existing_embedding_failure(index):

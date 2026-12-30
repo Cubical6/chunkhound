@@ -34,7 +34,12 @@ async def _synthesize(stage, manager, chunks, files):
         total_tokens=100,
     )
     result = await engine._map_synthesis_on_cluster(
-        cluster, chunks, context, budgets, total_input_tokens=100
+        cluster,
+        chunks,
+        context,
+        budgets,
+        total_input_tokens=100,
+        file_reference_map=CitationManager().build_file_reference_map(chunks, files),
     )
     if stage == "map_reduce":
         return await engine._reduce_synthesis([result], chunks, files, context, budgets)

@@ -116,6 +116,7 @@ async def test_synthesis_stages_route_allowance_without_changing_prompt_guidance
             context=ResearchContext(root_query="Explain output-limit routing"),
             synthesis_budgets=budgets,
             total_input_tokens=100_000,
+            file_reference_map={"large.py": 1, "small.py": 2},
         )
         for cluster in clusters
     ]
@@ -125,6 +126,7 @@ async def test_synthesis_stages_route_allowance_without_changing_prompt_guidance
         context=ResearchContext(root_query="Explain zero-total fallback routing"),
         synthesis_budgets=budgets,
         total_input_tokens=0,
+        file_reference_map={"large.py": 1, "small.py": 2},
     )
     await engine._reduce_synthesis(
         cluster_results=map_results,

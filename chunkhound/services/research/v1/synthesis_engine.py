@@ -355,8 +355,10 @@ class SynthesisEngine:
         total_input_tokens: int,
         constants_context: str = "",
         facts_context: str = "",
+        *,
+        file_reference_map: dict[str, int],
     ) -> dict[str, Any]:
-        """Synthesize partial answer for one cluster of files.
+        """Synthesize a partial answer with final citation numbers.
 
         Args:
             cluster: Cluster group with files to synthesize
@@ -366,6 +368,7 @@ class SynthesisEngine:
             total_input_tokens: Sum of all cluster tokens (for proportional budget allocation)
             constants_context: Constants ledger context for LLM prompts
             facts_context: Facts ledger context for LLM prompts
+            file_reference_map: Final citation numbers for all synthesis sources
 
         Returns:
             Dictionary with:
@@ -424,14 +427,15 @@ class SynthesisEngine:
 
         source_context = "\n\n".join(source_sections)
 
-        # Build file reference map for numbered citations (cluster-specific)
-        cluster_files = cluster.files_content
-        file_reference_map = self._parent._citation_manager.build_file_reference_map(
-            cluster_chunks, cluster_files
-        )
+        cluster_reference_map = {
+            path: file_reference_map[path] for path in cluster.files_content
+        }
         reference_table = self._parent._citation_manager.format_reference_table(
-            file_reference_map, cluster_chunks
+            cluster_reference_map, cluster_chunks
         )
+        first, *remaining = sorted(cluster_reference_map.values())
+        second = remaining[0] if remaining else first
+        citation_requirements = prompts.build_citation_requirements(first, second)
 
         # Build cluster-specific synthesis prompt
         # Proportional output budget: each cluster gets output proportional to its input share
@@ -465,7 +469,7 @@ Focus on:
 2. Important details and relationships
 3. How these sources contribute to answering the query
 
-{prompts.CITATION_REQUIREMENTS}
+{citation_requirements}
 
 Be thorough but concise - your analysis will be combined with other clusters.
 {build_output_guidance(cluster_target)}"""
@@ -499,6 +503,15 @@ Provide a comprehensive analysis focusing on the query."""
             timeout=SINGLE_PASS_TIMEOUT_SECONDS,
         )
 
+        invalid_citations = self._parent._citation_manager.validate_citation_references(
+            response.content, cluster_reference_map
+        )
+        if invalid_citations:
+            logger.warning(
+                f"Cluster {cluster.cluster_id} has possible wrong citation numbers: "
+                f"{invalid_citations[:10]}"
+            )
+
         # Build sources list for this cluster
         sources = []
         for chunk in cluster_chunks:
@@ -520,7 +533,6 @@ Provide a comprehensive analysis focusing on the query."""
             "summary": response.content,
             "sources": sources,
             "file_paths": cluster.file_paths,
-            "file_reference_map": file_reference_map,
         }
 
     async def _reduce_synthesis(
@@ -587,17 +599,7 @@ Provide a comprehensive analysis focusing on the query."""
             file_reference_map, budgeted_chunks
         )
 
-        # Remap cluster-local citations to global reference numbers
-        logger.info("Remapping cluster-local citations to global references")
-        for result in cluster_results:
-            cluster_file_map = result["file_reference_map"]
-            original_summary = result["summary"]
-            remapped_summary = self._parent._citation_manager.remap_cluster_citations(
-                original_summary, cluster_file_map, file_reference_map
-            )
-            result["summary"] = remapped_summary
-
-        # Combine all cluster summaries (now with global references)
+        # Combine summaries without changing their text or reference numbers.
         cluster_summaries = []
         for i, result in enumerate(cluster_results, 1):
             summary = result["summary"]
@@ -639,7 +641,7 @@ Your task:
 3. Organize information coherently
 4. Maintain focus on the original query
 5. PRESERVE ALL reference number citations [N] from cluster analyses
-   - Citation numbers have already been remapped to global references
+   - Citation numbers already match the global Source References table
    - Do NOT generate new citations (you don't have access to code)
    - DO preserve existing [N] citations when combining insights
    - Maintain citation density throughout the integrated answer
@@ -647,6 +649,11 @@ Your task:
 {build_output_guidance(TARGET_OUTPUT_TOKENS)}"""
 
         follow_up_section = prompts.build_follow_up_section(context.previous_query)
+        citation_note = (
+            "NOTE: All citation numbers [N] in the cluster analyses already match the "
+            "global Source References table above. Simply preserve these citations as "
+            "you integrate the analyses."
+        )
 
         prompt = f"""Query: {context.root_query}{follow_up_section}
 {constants_section}{facts_section}
@@ -655,7 +662,7 @@ Your task:
 You have been provided with analyses of different code clusters.
 Synthesize these into a comprehensive, well-organized answer to the query.
 
-NOTE: All citation numbers [N] in the cluster analyses have been remapped to match the global Source References table above. Simply preserve these citations as you integrate the analyses.
+{citation_note}
 
 {combined_summaries}
 
