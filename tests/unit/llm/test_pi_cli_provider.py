@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from chunkhound.core.exceptions.core import ConfigurationError
+from chunkhound.providers.llm.base_cli_provider import terminate_cli_process
 from chunkhound.providers.llm.pi_cli_provider import PiCLIProvider
 
 
@@ -81,7 +82,7 @@ def fake_pi(monkeypatch, tmp_path):
 @pytest.mark.parametrize("noisy", [False, True])
 async def test_pi_cli_returns_final_assistant_text(fake_pi, noisy):
     stream = (
-        assistant("Earlier answer")
+        assistant("Earlier answer", "length")
         + assistant("", "error", "429 rate limit (Pi will retry internally)")
         + b'{"type":"message_update","message":{"role":"assistant"}}\n'
         + (NOISY_SUCCESS if noisy else SUCCESS)
@@ -91,6 +92,7 @@ async def test_pi_cli_returns_final_assistant_text(fake_pi, noisy):
     provider = PiCLIProvider(model="openai-codex/test")
     response = await provider.complete("Question")
     assert response.content == "BANANA"
+    assert response.finish_reason == "stop"
     assert response.model == "openai-codex/test"
     assert provider.name == "pi-cli"
     assert provider.get_usage_stats()["requests_made"] == 1
@@ -230,18 +232,61 @@ async def test_pi_cli_transient_error_obeys_total_attempt_budget(fake_pi):
 
 
 @pytest.mark.asyncio
-async def test_pi_cli_length_stop_returns_text_and_warns(fake_pi):
+@pytest.mark.parametrize("batched", [False, True], ids=["complete", "batch"])
+async def test_pi_cli_length_stop_returns_text_and_warns(fake_pi, batched):
     from loguru import logger
 
     fake_pi.responses = [{"stdout": LENGTH}]
     warnings = []
+    provider = PiCLIProvider(model="p/m")
     sink = logger.add(lambda message: warnings.append(str(message)), level="WARNING")
     try:
-        response = await PiCLIProvider(model="p/m").complete("Question")
+        if batched:
+            (response,) = await provider.batch_complete(["Question"])
+        else:
+            response = await provider.complete("Question")
     finally:
         logger.remove(sink)
     assert response.content == "Partial answer"
+    assert response.finish_reason == "length"
     assert any("length limit" in warning for warning in warnings)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first_to_finish", [0, 1], ids=["cutoff-first", "stop-first"])
+async def test_pi_cli_concurrent_completions_keep_their_own_reasons(
+    fake_pi, monkeypatch, first_to_finish
+):
+    fake_pi.responses = [{"stdout": LENGTH}, {"stdout": SUCCESS}]
+    provider = PiCLIProvider(model="p/m")
+    cleanup_started = [asyncio.Event(), asyncio.Event()]
+    release_cleanup = [asyncio.Event(), asyncio.Event()]
+
+    async def pause_cleanup(process: asyncio.subprocess.Process) -> None:
+        """Allow both replies to be parsed before either is returned."""
+        await terminate_cli_process(process)
+        index = fake_pi.processes.index(process)
+        cleanup_started[index].set()
+        await release_cleanup[index].wait()
+
+    monkeypatch.setattr(
+        "chunkhound.providers.llm.pi_cli_provider.terminate_cli_process", pause_cleanup
+    )
+    async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+        cutoff = group.create_task(provider.complete("Cut-off request"))
+        await cleanup_started[0].wait()
+        normal = group.create_task(provider.complete("Complete request"))
+        await cleanup_started[1].wait()
+        tasks = [cutoff, normal]
+        release_cleanup[first_to_finish].set()
+        await tasks[first_to_finish]
+        release_cleanup[1 - first_to_finish].set()
+
+    cutoff_reply, normal_reply = cutoff.result(), normal.result()
+    assert cutoff_reply.content == "Partial answer"
+    assert cutoff_reply.finish_reason == "length"
+    assert normal_reply.content == "BANANA"
+    assert normal_reply.finish_reason == "stop"
 
 
 @pytest.mark.asyncio
@@ -253,8 +298,16 @@ async def test_pi_cli_missing_assistant_raises(fake_pi):
 
 
 @pytest.mark.asyncio
-async def test_pi_cli_empty_assistant_raises(fake_pi):
-    fake_pi.responses = [{"stdout": assistant("")}]
+@pytest.mark.parametrize(
+    ("text", "stop"),
+    [
+        pytest.param("", "stop", id="stop"),
+        pytest.param("", "length", id="empty-cutoff"),
+        pytest.param(" \n", "length", id="blank-cutoff"),
+    ],
+)
+async def test_pi_cli_empty_assistant_raises(fake_pi, text, stop):
+    fake_pi.responses = [{"stdout": assistant(text, stop)}]
     with pytest.raises(RuntimeError, match="empty response"):
         await PiCLIProvider(model="p/m").complete("Question")
 

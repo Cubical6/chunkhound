@@ -525,6 +525,7 @@ class PluggableResearchService(ProgressEmitterMixin):
                 synthesis_budgets,
                 constants_context,
                 evidence_ledger,
+                reject_cutoff=synthesis_files is not budgeted_files,
             )
         except Exception:
             if synthesis_files is budgeted_files:
@@ -595,6 +596,8 @@ class PluggableResearchService(ProgressEmitterMixin):
         synthesis_budgets: dict[str, int],
         constants_context: str,
         evidence_ledger: EvidenceLedger,
+        *,
+        reject_cutoff: bool = False,
     ) -> str:
         """Produce one answer from the supplied synthesis evidence."""
         num_clusters = len(cluster_groups)
@@ -607,6 +610,7 @@ class PluggableResearchService(ProgressEmitterMixin):
                 synthesis_budgets=synthesis_budgets,
                 constants_context=constants_context,
                 facts_context=evidence_ledger.get_facts_reduce_prompt_context(),
+                reject_cutoff=reject_cutoff,
             )
 
         logger.info(
@@ -633,6 +637,7 @@ class PluggableResearchService(ProgressEmitterMixin):
             constants_context=constants_context,
             evidence_ledger=evidence_ledger,
             max_concurrency=max_concurrency,
+            reject_cutoff=reject_cutoff,
         )
         logger.info(
             f"Map step complete: {len(cluster_results)} cluster summaries generated"
@@ -649,6 +654,7 @@ class PluggableResearchService(ProgressEmitterMixin):
             synthesis_budgets,
             constants_context=constants_context,
             facts_context=evidence_ledger.get_facts_reduce_prompt_context(),
+            reject_cutoff=reject_cutoff,
         )
 
     async def _run_synthesis_maps(
@@ -662,6 +668,7 @@ class PluggableResearchService(ProgressEmitterMixin):
         constants_context: str,
         evidence_ledger: EvidenceLedger,
         max_concurrency: int,
+        reject_cutoff: bool = False,
     ) -> list[dict[str, Any]]:
         """Run bounded map synthesis and settle every child before returning."""
         semaphore = asyncio.Semaphore(max_concurrency)
@@ -699,6 +706,7 @@ class PluggableResearchService(ProgressEmitterMixin):
                         constants_context=constants_context,
                         facts_context=cluster_facts_context,
                         file_reference_map=file_reference_map,
+                        reject_cutoff=reject_cutoff,
                     )
                 except asyncio.CancelledError as error:
                     if trigger is None:

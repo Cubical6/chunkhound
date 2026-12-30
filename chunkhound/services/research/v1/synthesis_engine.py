@@ -47,6 +47,16 @@ from chunkhound.services.research.shared.models import (
 # Minimum characters for a valid synthesis answer (not tokens)
 MIN_SYNTHESIS_LENGTH = 100
 
+_CUTOFF_FINISH_REASONS = {"length", "max_tokens", "model_context_window_exceeded"}
+
+
+def _raise_on_cutoff(stage: str, finish_reason: str | None) -> None:
+    """Reject replies that the provider explicitly reports as incomplete."""
+    if finish_reason in _CUTOFF_FINISH_REASONS:
+        raise RuntimeError(
+            f"{stage} synthesis was cut off (finish_reason={finish_reason})"
+        )
+
 
 def _synthesis_output_allowance(
     llm: LLMProvider, legacy_allowance: int
@@ -148,6 +158,8 @@ class SynthesisEngine:
         synthesis_budgets: dict[str, int],
         constants_context: str = "",
         facts_context: str = "",
+        *,
+        reject_cutoff: bool = False,
     ) -> str:
         """Perform single-pass synthesis with all aggregated data.
 
@@ -167,6 +179,7 @@ class SynthesisEngine:
             synthesis_budgets: Dynamic budgets based on repository size
             constants_context: Constants ledger context for LLM prompts
             facts_context: Facts ledger context for LLM prompts
+            reject_cutoff: Raise if the provider reports a cut-off reply
 
         Returns:
             Synthesized answer from single LLM call with appended sources footer
@@ -305,6 +318,9 @@ class SynthesisEngine:
             timeout=SINGLE_PASS_TIMEOUT_SECONDS,
         )
 
+        if reject_cutoff:
+            _raise_on_cutoff("Single-pass", response.finish_reason)
+
         answer = response.content
 
         # Validate synthesis response
@@ -357,6 +373,7 @@ class SynthesisEngine:
         facts_context: str = "",
         *,
         file_reference_map: dict[str, int],
+        reject_cutoff: bool = False,
     ) -> dict[str, Any]:
         """Synthesize a partial answer with final citation numbers.
 
@@ -369,6 +386,7 @@ class SynthesisEngine:
             constants_context: Constants ledger context for LLM prompts
             facts_context: Facts ledger context for LLM prompts
             file_reference_map: Final citation numbers for all synthesis sources
+            reject_cutoff: Raise if the provider reports a cut-off reply
 
         Returns:
             Dictionary with:
@@ -503,6 +521,9 @@ Provide a comprehensive analysis focusing on the query."""
             timeout=SINGLE_PASS_TIMEOUT_SECONDS,
         )
 
+        if reject_cutoff:
+            _raise_on_cutoff("Map", response.finish_reason)
+
         invalid_citations = self._parent._citation_manager.validate_citation_references(
             response.content, cluster_reference_map
         )
@@ -544,6 +565,8 @@ Provide a comprehensive analysis focusing on the query."""
         synthesis_budgets: dict[str, int],
         constants_context: str = "",
         facts_context: str = "",
+        *,
+        reject_cutoff: bool = False,
     ) -> str:
         """Combine cluster summaries into final answer.
 
@@ -565,6 +588,7 @@ Provide a comprehensive analysis focusing on the query."""
             synthesis_budgets: Dynamic budgets based on repository size
             constants_context: Constants ledger context for LLM prompts
             facts_context: Facts ledger context for LLM prompts
+            reject_cutoff: Raise if the provider reports a cut-off reply
 
         Returns:
             Final synthesized answer with sources footer
@@ -681,6 +705,9 @@ Provide a complete, integrated analysis that addresses the original query."""
             max_completion_tokens=request_output_allowance,
             timeout=SINGLE_PASS_TIMEOUT_SECONDS,
         )
+
+        if reject_cutoff:
+            _raise_on_cutoff("Reduce", response.finish_reason)
 
         answer = response.content
 

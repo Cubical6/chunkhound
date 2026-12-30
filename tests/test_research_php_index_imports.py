@@ -1393,6 +1393,7 @@ async def test_placement_sizes_real_php_as_rendered_in_the_prompt(
 _RESEARCH_QUERY = "Where is the implementation?"
 _IMPORT_CODE = "<?php namespace Lib; class Task { function optionalEvidence() {} }"
 _IMPORT_TEXT = "optionalEvidence"
+_PARTIAL_SYNTHESIS_TEXT = "This partial answer includes only the opening analysis. " * 4
 
 
 @dataclass(frozen=True)
@@ -1416,11 +1417,13 @@ class PipelineModels(ResearchModels):
         self.synthesis_calls: list[SynthesisCall] = []
         self.structured_calls = 0
         self.refuse: str | None = None
+        self.failure_finish_reason: str | None = None
+        self.synthesis_replies: dict[str, LLMResponse] = {}
         self.refuse_clustering = False
         self.sibling_started = asyncio.Event()
         self.sibling_cancelled = False
-        self.map_refused = False
-        self.reduce_refused = False
+        self.map_failed = False
+        self.reduce_failed = False
 
     def is_configured(self) -> bool:
         """Advertise a configured language model to research preflight."""
@@ -1454,7 +1457,7 @@ class PipelineModels(ResearchModels):
         )
 
     async def complete(self, prompt: str, **kwargs: Any) -> LLMResponse:
-        """Return real facts and stable synthesis text unless a request is refused."""
+        """Return stable facts and synthesis replies with injectable failures."""
         system = kwargs["system"]
         allowance = kwargs["max_completion_tokens"]
         if "Extract atomic facts from this source material:" in prompt:
@@ -1482,7 +1485,14 @@ class PipelineModels(ResearchModels):
         else:
             stage = "single"
         self.synthesis_calls.append(SynthesisCall(stage, prompt, system, allowance))
-        await self._check_synthesis_request(stage, prompt)
+        if await self._should_fail_synthesis(stage, prompt):
+            if self.failure_finish_reason is None:
+                raise RuntimeError("synthesis refused")
+            return LLMResponse(
+                _PARTIAL_SYNTHESIS_TEXT, 30, "test", self.failure_finish_reason
+            )
+        if stage in self.synthesis_replies:
+            return self.synthesis_replies[stage]
         return LLMResponse(self._synthesis_text(stage, prompt), 30, "test")
 
     def _synthesis_text(self, stage: str, prompt: str) -> str:
@@ -1491,26 +1501,26 @@ class PipelineModels(ResearchModels):
             return "The loop uses `$items[1]` and `$items[2]`."
         return "The implementation is described in the sources. " * 4
 
-    async def _check_synthesis_request(self, stage: str, prompt: str) -> None:
-        """Exercise refusal and cancellation at chosen synthesis boundaries."""
+    async def _should_fail_synthesis(self, stage: str, prompt: str) -> bool:
+        """Trigger a selected failure while holding a sibling open for map cleanup."""
         if self.refuse == "cancel":
             raise asyncio.CancelledError
         if self.refuse == "all" or (self.refuse == "single" and _IMPORT_TEXT in prompt):
-            raise RuntimeError("synthesis refused")
-        if self.refuse == "reduce" and stage == "reduce" and not self.reduce_refused:
-            self.reduce_refused = True
-            raise RuntimeError("synthesis refused")
+            return True
+        if self.refuse == "reduce" and stage == "reduce" and not self.reduce_failed:
+            self.reduce_failed = True
+            return True
         if self.refuse != "map" or stage != "map":
-            return
+            return False
         if _IMPORT_TEXT in prompt:
             await self.sibling_started.wait()
-            self.map_refused = True
-            raise RuntimeError("synthesis refused")
-        if self.map_refused:
-            return
+            self.map_failed = True
+            return True
+        if self.map_failed:
+            return False
         self.sibling_started.set()
         try:
-            await asyncio.Future()
+            return await asyncio.Future[bool]()
         except asyncio.CancelledError:
             self.sibling_cancelled = True
             raise
@@ -1843,8 +1853,24 @@ async def test_diff_read_accepts_an_unchanged_crlf_import(index):
     assert "warnings" not in answer["metadata"]
 
 
-@pytest.mark.parametrize("stage", ["single", "map", "reduce"])
-async def test_failed_synthesis_retries_the_entire_original_attempt(index, stage):
+@pytest.mark.parametrize(
+    ("stage", "finish_reason"),
+    [
+        pytest.param("single", None, id="single-exception"),
+        pytest.param("map", None, id="map-exception"),
+        pytest.param("reduce", None, id="reduce-exception"),
+        pytest.param("single", "length", id="single-length"),
+        pytest.param("map", "length", id="map-length"),
+        pytest.param("reduce", "length", id="reduce-length"),
+        pytest.param("single", "max_tokens", id="single-max_tokens"),
+        pytest.param(
+            "single", "model_context_window_exceeded", id="single-context-window"
+        ),
+    ],
+)
+async def test_failed_synthesis_retries_the_entire_original_attempt(
+    index, stage, finish_reason
+):
     baseline_models = PipelineModels()
     sizes = [20_000] if stage == "single" else [36_000] * 3
     _seed_pipeline(index, baseline_models, sizes, changed=True)
@@ -1853,6 +1879,7 @@ async def test_failed_synthesis_retries_the_entire_original_attempt(index, stage
     models.token_sizes.update(baseline_models.token_sizes)
     _add_pipeline_import(index, models)
     models.refuse = stage
+    models.failure_finish_reason = finish_reason
     messages = io.StringIO()
     sink = logger.add(messages, level="WARNING")
     try:
@@ -1881,6 +1908,62 @@ async def test_failed_synthesis_retries_the_entire_original_attempt(index, stage
     assert not any(
         task.get_name().startswith("synthesis-map-") for task in asyncio.all_tasks()
     )
+
+
+@pytest.mark.parametrize("stage", ["single", "map", "reduce"])
+async def test_synthesis_without_extra_imports_returns_cutoff_reply(index, stage):
+    models = CitingPipelineModels()
+    sizes = [20_000] if stage == "single" else [36_000] * 3
+    _seed_pipeline(index, models, sizes)
+    models.synthesis_replies[stage] = LLMResponse(
+        _PARTIAL_SYNTHESIS_TEXT, 30, "test", "length"
+    )
+
+    result = await _code_research(index, models)
+
+    assert _PARTIAL_SYNTHESIS_TEXT.strip() in result["answer"]
+    assert [call.stage for call in models.synthesis_calls] == (
+        ["single"] if stage == "single" else ["map", "map", "map", "reduce"]
+    )
+    assert result["metadata"]["sources"]["files"] == (
+        ["Z.php"] if stage == "single" else ["Z.php", "ZZ1.php", "ZZ2.php"]
+    )
+
+
+async def test_second_synthesis_attempt_returns_cutoff_reply(index):
+    models = PipelineModels()
+    _seed_pipeline(index, models, [20_000])
+    _add_pipeline_import(index, models)
+    models.refuse = "single"
+    models.failure_finish_reason = "length"
+    retry_text = "The original files support this still incomplete analysis. " * 4
+    models.synthesis_replies["single"] = LLMResponse(retry_text, 30, "test", "length")
+
+    result = await _code_research(index, models)
+
+    first, second = models.synthesis_calls
+    assert _IMPORT_TEXT in first.prompt
+    assert _IMPORT_TEXT not in second.prompt
+    assert result["answer"].startswith(retry_text.strip())
+    assert result["metadata"]["sources"]["files"] == ["Z.php"]
+
+
+@pytest.mark.parametrize("finish_reason", [None, "end_turn"], ids=["missing", "unknown"])
+async def test_synthesis_with_extra_imports_accepts_non_cutoff_reason(
+    index, finish_reason
+):
+    models = PipelineModels()
+    _seed_pipeline(index, models, [20_000])
+    _add_pipeline_import(index, models)
+    text = "This answer draws on both the original and the imported source. " * 4
+    models.synthesis_replies["single"] = LLMResponse(text, 30, "test", finish_reason)
+
+    result = await _code_research(index, models)
+
+    (call,) = models.synthesis_calls
+    assert _IMPORT_TEXT in call.prompt
+    assert result["answer"].startswith(text.strip())
+    assert result["metadata"]["sources"]["files"] == ["A.php", "Z.php"]
 
 
 @pytest.mark.parametrize("fits", [False, True], ids=["unplaced", "placed"])
