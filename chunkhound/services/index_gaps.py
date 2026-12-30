@@ -19,6 +19,7 @@ from chunkhound.utils.path_filter import normalize_path_filter, path_matches_fil
 
 if TYPE_CHECKING:
     from chunkhound.database_factory import DatabaseServices
+    from chunkhound.embeddings import EmbeddingManager
     from chunkhound.interfaces.database_provider import DatabaseProvider
 
 
@@ -97,6 +98,8 @@ class IndexGapSnapshot:
     live_failures: set[str] = field(default_factory=set)
     check_failed: bool = False
     database_busy: bool = False
+    missing_embeddings: dict[str, int] = field(default_factory=dict)
+    embedding_count_busy: bool = False
 
 
 def _live_path(path: Path, root: Path) -> str | None:
@@ -116,10 +119,40 @@ def _live_path(path: Path, root: Path) -> str | None:
     return path.as_posix()
 
 
+def _missing_embeddings(
+    services: DatabaseServices,
+    embedding_manager: EmbeddingManager,
+    path_filter: str | None,
+) -> dict[str, int]:
+    """Check the embedding space selected for this query."""
+    if not embedding_manager.list_providers():
+        return {}
+    try:
+        provider = embedding_manager.get_provider()
+    except ValueError:
+        return {}
+
+    from chunkhound.registry import configured_embedding_dims
+
+    config = services.indexing_coordinator.config
+    excludes = config.indexing.get_effective_config_excludes() if config else None
+    return services.embedding_service.count_chunks_without_usable_embeddings_by_path(
+        provider.name,
+        provider.model,
+        configured_embedding_dims(provider),
+        path_filter,
+        excludes,
+    )
+
+
 def _collect(
-    provider: DatabaseProvider, state: IndexGapState, path_filter: str | None
+    services: DatabaseServices,
+    state: IndexGapState,
+    path_filter: str | None,
+    embedding_manager: EmbeddingManager | None,
 ) -> IndexGapSnapshot:
     """Check each database cause independently and inspect failed live paths."""
+    provider = services.provider
     snapshot = IndexGapSnapshot(state)
     root = provider.get_base_directory()
     snapshot.live_failures = {
@@ -151,17 +184,30 @@ def _collect(
             path = row["path"]
             if path_filter is None or path_matches_filter(path, path_filter):
                 paths.add(path)
+    if embedding_manager is not None:
+        try:
+            snapshot.missing_embeddings = _missing_embeddings(
+                services, embedding_manager, path_filter
+            )
+        except _BUSY_ERRORS:
+            snapshot.embedding_count_busy = True
+        except Exception:
+            snapshot.check_failed = True
     return snapshot
 
 
 async def collect_index_gaps(
-    services: DatabaseServices, path: str | None
+    services: DatabaseServices,
+    path: str | None,
+    embedding_manager: EmbeddingManager | None = None,
 ) -> IndexGapSnapshot:
     """Read query-time gap evidence without blocking or sharing live state."""
     path_filter = normalize_path_filter(path)
     state = services.indexing_coordinator.index_gaps
     snapshot = replace(state, live_failures=state.live_failures.copy())
-    return await asyncio.to_thread(_collect, services.provider, snapshot, path_filter)
+    return await asyncio.to_thread(
+        _collect, services, snapshot, path_filter, embedding_manager
+    )
 
 
 def _sample(paths: set[str]) -> str:
@@ -258,14 +304,33 @@ def index_gap_warnings(
         )
     if any(item.state.discovery_incomplete for item in observations):
         warnings.append("File discovery was incomplete.")
+    missing: dict[str, int] = {}
+    for item in observations:
+        for path, count in item.missing_embeddings.items():
+            missing[path] = max(missing.get(path, 0), count)
+    if missing:
+        paths = set(missing)
+        total = sum(missing.values())
+        if total == 1:
+            chunks, verb, pronoun = "chunk", "has", "it"
+        else:
+            chunks, verb, pronoun = "chunks", "have", "them"
+        warnings.append(
+            f"{total} {chunks} in {_file_count(paths)} {verb} no embedding that "
+            f"semantic search can use, so it cannot find {pronoun}; "
+            f"regex search can: {_sample(paths)}."
+        )
     # Either edge can supply the SQL evidence when the other is busy.
-    busy_without_other_check = before.database_busy and (
-        after is None or after.database_busy
-    )
-    if busy_without_other_check or any(
-        item.check_failed
-        or (item.state.started_empty is None and not item.state.scan_succeeded)
-        for item in observations
+    database_checks_busy = all(item.database_busy for item in observations)
+    embedding_checks_busy = all(item.embedding_count_busy for item in observations)
+    if (
+        database_checks_busy
+        or embedding_checks_busy
+        or any(
+            item.check_failed
+            or (item.state.started_empty is None and not item.state.scan_succeeded)
+            for item in observations
+        )
     ):
         warnings.append("Could not check whether the index is complete.")
     return [_WARNING + warning for warning in warnings]
@@ -275,8 +340,10 @@ async def finish_index_gap_check(
     services: DatabaseServices,
     path: str | None,
     before: IndexGapSnapshot | None,
+    embedding_manager: EmbeddingManager | None = None,
 ) -> list[str]:
     """Combine the gap evidence from before and after the query, if enabled."""
     if before is None:
         return []
-    return index_gap_warnings(before, await collect_index_gaps(services, path))
+    after = await collect_index_gaps(services, path, embedding_manager)
+    return index_gap_warnings(before, after)

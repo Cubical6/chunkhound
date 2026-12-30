@@ -727,18 +727,21 @@ async def _check_index_scope(
     path: str | None,
     source: str,
     commit_range: str | None,
+    embedding_manager: EmbeddingManager | None,
 ) -> tuple[IndexGapSnapshot | None, str | None]:
     """Check indexed evidence and preserve gap warnings on an unmatched path."""
     before = None
     if commit_range is None or source != "diff":
-        before = await collect_index_gaps(services, path)
+        before = await collect_index_gaps(services, path, embedding_manager)
     try:
         warning = await asyncio.to_thread(
             validate_path_scope, services, path, source, commit_range
         )
     except ValueError as error:
         if str(error).startswith(f"path '{path}' matches no indexed file."):
-            warnings = await finish_index_gap_check(services, path, before)
+            warnings = await finish_index_gap_check(
+                services, path, before, embedding_manager
+            )
             if warnings:
                 notices = "\n".join(warnings)
                 raise ValueError(f"{error}\n\n{notices}") from error
@@ -836,8 +839,9 @@ async def search_impl(
     path = path if path and path.strip() else None
     indexed_services = services
     source = "db" if type == "regex" else vector_source
+    gap_embeddings = embedding_manager if type == "semantic" else None
     before, scope_warning = await _check_index_scope(
-        indexed_services, path, source, effective_commit_range
+        indexed_services, path, source, effective_commit_range, gap_embeddings
     )
 
     if type == "semantic":
@@ -902,7 +906,9 @@ async def search_impl(
         result.pop("content_hash", None)
 
     response: dict[str, Any] = {"results": native_results, "pagination": pagination}
-    warnings = await finish_index_gap_check(indexed_services, path, before)
+    warnings = await finish_index_gap_check(
+        indexed_services, path, before, gap_embeddings
+    )
     if scope_warning:
         warnings.append(scope_warning)
     if warnings:
@@ -980,7 +986,7 @@ async def deep_research_impl(
     path = path if path and path.strip() else None
     indexed_services = services
     before, scope_warning = await _check_index_scope(
-        indexed_services, path, vector_source, effective_commit_range
+        indexed_services, path, vector_source, effective_commit_range, embedding_manager
     )
 
     if effective_commit_range is not None and vector_source != "db":
@@ -1008,7 +1014,9 @@ async def deep_research_impl(
     )
 
     result = await research_service.deep_research(query, previous_query=previous_query)
-    warnings = await finish_index_gap_check(indexed_services, path, before)
+    warnings = await finish_index_gap_check(
+        indexed_services, path, before, embedding_manager
+    )
     if scope_warning:
         warnings.append(scope_warning)
     if warnings:

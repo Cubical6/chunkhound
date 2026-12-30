@@ -20,6 +20,7 @@ from chunkhound.api.cli.commands.search import search_command
 from chunkhound.core.config.config import Config
 from chunkhound.core.config.embedding_factory import EmbeddingProviderFactory
 from chunkhound.database_factory import DatabaseServices
+from chunkhound.embeddings import EmbeddingManager
 from chunkhound.interfaces.embedding_provider import RerankResult
 from chunkhound.interfaces.llm_provider import LLMResponse, OutputLimitIntent
 from chunkhound.llm_manager import LLMManager
@@ -27,6 +28,9 @@ from chunkhound.mcp_server.base import MCPServerBase
 from chunkhound.mcp_server.common import handle_tool_call
 from chunkhound.mcp_server.http_server import HttpMCPServer
 from chunkhound.mcp_server.tools import MAX_RESPONSE_TOKENS, estimate_tokens
+from chunkhound.providers.database.duckdb.schema_constants import (
+    _create_embedding_table_sql,
+)
 from chunkhound.providers.database.duckdb_provider import DuckDBProvider
 from chunkhound.providers.database.serial_executor import (
     DatabaseCompactionInProgressError,
@@ -66,6 +70,11 @@ NO_RESULTS = "No results found."
 MISSING_QUERY = "no_such_symbol"
 DISCOVERY = "File discovery was incomplete."
 CHECK = "Could not check whether the index is complete."
+EMBEDDING_GAP = "no embedding that semantic search can use"
+MISSING_BAD_VECTOR = (
+    f"{WARNING}1 chunk in 1 file has {EMBEDDING_GAP}, "
+    "so it cannot find it; regex search can: `bad.py`."
+)
 FIRST = "The first scan of this index has not finished"
 FIRST_NOTICE = f"{FIRST}, so results may be incomplete."
 SOURCE = "def alpha_marker():\n    return 'a searchable value'\n"
@@ -115,6 +124,11 @@ class _Embeddings(ConstantEmbeddingProvider):
     """Coordinate an update while the real semantic query awaits its embedding."""
 
     on_query: Callable[[], Awaitable[None]] | None = None
+
+    @property
+    def base_url(self) -> str:
+        """Identify the offline endpoint for token estimation."""
+        return "https://embeddings.invalid"
 
     async def embed(self, texts: list[str]) -> list[list[float]]:
         """Run the scheduled update once at the provider boundary."""
@@ -244,11 +258,15 @@ async def _scan(server: HttpMCPServer) -> None:
     await server._run_directory_scan(_root(server.config), "test", no_embeddings=True)
 
 
-async def _seed(server: HttpMCPServer, name: str = "good.py") -> Path:
-    """Store and embed a real searchable file."""
+async def _seed(
+    server: HttpMCPServer, name: str = "good.py", *, skip_embeddings: bool = False
+) -> Path:
+    """Store a real searchable file, with vectors unless generation is deferred."""
     content = JSON_SOURCE if name.endswith(".json") else SOURCE
     file = _source(server.config, name, content)
-    result = await _services(server).indexing_coordinator.process_file(file)
+    result = await _services(server).indexing_coordinator.process_file(
+        file, skip_embeddings=skip_embeddings
+    )
     assert result["status"] == "success", result
     assert not result.get("embedding_error"), result
     return file
@@ -264,6 +282,12 @@ def _source(config: Config, name: str, content: str = SOURCE) -> Path:
 
 async def _live(worker: RealtimeIndexingService, file: Path) -> None:
     await worker._process_change_mutation(worker._build_mutation("change", file))
+
+
+async def _generate_missing_vectors(server: HttpMCPServer) -> None:
+    """Finish embedding work deferred by ingestion."""
+    result = await _services(server).indexing_coordinator.generate_missing_embeddings()
+    assert result["status"] in {"success", "complete"}, result
 
 
 def _live_parse_failure(
@@ -834,6 +858,7 @@ async def test_05_scans_do_not_clear_live_failures(project, monkeypatch, error):
             assert LIVE in await _research(server)
             new.write_text(JSON_SOURCE, encoding="utf-8")
         await _live(worker, new)
+        await _generate_missing_vectors(server)
         assert WARNING not in await _search(server)
         assert WARNING not in await _research(server)
 
@@ -1144,6 +1169,7 @@ async def test_15_semantic_search_includes_gaps_from_both_edges(project, monkeyp
         async def change_index():
             if transition != "new failure":
                 await _live(worker, new)
+                await _generate_missing_vectors(server)
             if transition != "repair":
                 file = _source(project, "other.py") if transition == "replace failure" else new
                 with monkeypatch.context() as patch:
@@ -1347,20 +1373,31 @@ def test_index_gap_warnings_combines_observations(before, after, expected):
     assert index_gap_warnings(before, after) == [WARNING + text for text in expected]
 
 
-@pytest.mark.parametrize("tool", ["search", "code_research"])
-async def test_unmatched_live_path_keeps_value_error_and_notices(project, monkeypatch, tool):
+@pytest.mark.parametrize(
+    ("tool", "options"),
+    [
+        ("search", {"type": "regex"}),
+        ("search", {"type": "semantic"}),
+        ("code_research", {}),
+    ],
+    ids=["regex", "semantic", "research"],
+)
+async def test_unmatched_live_path_keeps_value_error_and_notices(
+    project, monkeypatch, tool, options
+):
     async with _server(project) as server:
         await _seed(server)
+        await _seed(server, "bad.py", skip_embeddings=True)
         file = _source(project, "hidden/new.py")
         with monkeypatch.context() as patch:
             _live_parse_failure(patch, file)
             await _live(_worker(server), file)
-        options = {"type": "regex"} if tool == "search" else {}
         text = await _call(server, tool, query="alpha_marker", path="hidden", **options)
         error = json.loads(text)["error"]
         assert error["type"] == "ValueError"
         assert error["message"].startswith("path 'hidden' matches no indexed file.")
         assert f"{WARNING}{LIVE} in the index: `hidden/new.py`" in error["message"]
+        assert EMBEDDING_GAP not in error["message"]
 
 
 async def test_blank_filters_treat_all_paths_as_in_scope(project):
@@ -1407,3 +1444,359 @@ async def test_missing_live_path_is_reported_only_after_file_reappears(project):
         assert WARNING not in await _search(server)
         _source(project, "new.py")
         assert LIVE in await _search(server)
+
+
+@pytest.mark.parametrize("repair_during_search", [False, True])
+async def test_semantic_notice_survives_search_then_clears_after_repair(
+    project, repair_during_search
+):
+    async with _server(project) as server:
+        await _seed(server)
+        await _seed(server, "bad.py", skip_embeddings=True)
+
+        async def repair() -> None:
+            """Complete pending vectors while the query embedding is in flight."""
+            await _generate_missing_vectors(server)
+
+        if repair_during_search:
+            server.embedding_manager.get_provider().on_query = repair
+
+        answer = await _search(server, "semantic", strategy="single_hop")
+
+        notice, hits = answer.split("\n\n", 1)
+        assert notice == MISSING_BAD_VECTOR and "good.py" in hits
+        if not repair_during_search:
+            assert "bad.py" not in hits
+            await repair()
+        repaired = await _search(server, "semantic", strategy="single_hop")
+        assert WARNING not in repaired and "bad.py" in repaired
+
+
+@pytest.mark.parametrize("read_only", [False, True], ids=["realtime-off", "read-only"])
+async def test_embedding_gap_notice_is_independent_of_live_indexing(project, read_only):
+    async with _server(project) as server:
+        await _seed(server)
+        await _seed(server, "bad.py", skip_embeddings=True)
+    project.database.read_only = read_only
+    project.mcp.realtime_indexing = read_only
+
+    async with _server(project) as server:
+        semantic = await _search(server, "semantic")
+        regex = await _search(server, "regex")
+        research = await _research(server)
+
+    assert semantic.startswith(MISSING_BAD_VECTOR + "\n\n")
+    assert "good.py" in semantic and "bad.py" not in semantic.split("\n\n", 1)[1]
+    assert WARNING not in regex and "bad.py" in regex
+    assert research.startswith(MISSING_BAD_VECTOR + "\n\n") and ANSWER in research
+
+
+@pytest.mark.parametrize("mode", ["semantic", "single-hop", "regex", "research"])
+async def test_cli_embedding_gap_notice_only_for_vector_queries(
+    project, monkeypatch, capsys, mode
+):
+    async with _server(project) as server:
+        await _seed(server)
+        await _seed(server, "bad.py", skip_embeddings=True)
+    capsys.readouterr()
+
+    if mode == "research":
+        monkeypatch.setenv("CHUNKHOUND_QUICKRESEARCH_QUIET", "1")
+        with _close_cli_databases():
+            await research_command(
+                argparse.Namespace(
+                    verbose=False,
+                    query="What does alpha do?",
+                    path_filter=None,
+                    previous_query=None,
+                ),
+                project,
+            )
+    else:
+        await _cli_search(project, regex=mode == "regex", single_hop=mode == "single-hop")
+
+    output = " ".join(capsys.readouterr().out.split())
+    if mode == "regex":
+        assert WARNING not in output and "bad.py" in output
+    else:
+        hit = ANSWER if mode == "research" else "good.py"
+        assert MISSING_BAD_VECTOR in output
+        assert output.index(MISSING_BAD_VECTOR) < output.index(hit)
+
+
+@pytest.mark.parametrize("tool", ["search", "code_research"])
+@pytest.mark.parametrize("source", ["diff", "both"])
+async def test_embedding_gap_notice_requires_indexed_vectors(project, tool, source):
+    _commit_empty_git_diff(project)
+    async with _server(project) as server:
+        await _seed(server)
+        await _seed(server, "bad.py", skip_embeddings=True)
+        opts = {"commit_range": "HEAD~1..HEAD", "vector_source": source}
+
+        if tool == "search":
+            answer = await _search(server, "semantic", **opts)
+        else:
+            answer = await _research(server, **opts)
+
+    if source == "both":
+        assert answer.startswith(MISSING_BAD_VECTOR + "\n\n")
+        assert ("good.py" if tool == "search" else ANSWER) in answer
+    else:
+        assert answer == (NO_RESULTS if tool == "search" else EMPTY_RESEARCH_ANSWER)
+
+
+@pytest.mark.parametrize("unusable", ["size", "model", "learned-size"])
+async def test_semantic_notice_checks_vectors_the_query_can_read(
+    project, monkeypatch, unusable
+):
+    async with _server(project) as server:
+        await _seed(server)
+        await _seed(server, "bad.py", skip_embeddings=True)
+        db = _db(server)
+        manager = server.embedding_manager
+        provider = manager.get_provider()
+        dims = 32 if unusable in {"size", "learned-size"} else 16
+        chunks = db.execute_query(
+            "SELECT c.id FROM chunks c JOIN files f ON c.file_id = f.id "
+            "WHERE f.path = 'bad.py'"
+        )
+        db.insert_embeddings_batch(
+            [
+                {
+                    "chunk_id": chunk["id"],
+                    "provider": provider.name,
+                    "model": provider.model,
+                    "embedding": [1.0] * dims,
+                    "dims": dims,
+                }
+                for chunk in chunks
+            ]
+        )
+        if unusable == "model":
+            manager.register_provider(_Embeddings(model="query-model", dims=16))
+            db.execute_query(
+                "UPDATE embeddings_16 SET model = ? WHERE chunk_id NOT IN "
+                "(SELECT c.id FROM chunks c JOIN files f ON c.file_id = f.id "
+                "WHERE f.path = 'bad.py')",
+                ["query-model"],
+            )
+        if unusable == "learned-size":
+            discovered = False
+
+            async def discover_dimensions() -> None:
+                """Reveal the output size at the first query embedding."""
+                nonlocal discovered
+                discovered = True
+
+            monkeypatch.setattr(
+                type(provider),
+                "supported_dimensions",
+                property(lambda _: [16] if discovered else []),
+            )
+            provider.on_query = discover_dimensions
+
+        answer = await _search(server, "semantic", strategy="single_hop")
+
+    notice, hits = answer.split("\n\n", 1)
+    assert notice == MISSING_BAD_VECTOR
+    assert "good.py" in hits and "bad.py" not in hits
+
+
+@pytest.mark.parametrize("ignored", ["outside-scope", "excluded", "whitespace"])
+async def test_semantic_notice_ignores_chunks_outside_coverage(project, ignored):
+    async with _server(project) as server:
+        await _seed(server, "src/good.py")
+        bad = "elsewhere/bad.py" if ignored == "outside-scope" else "src/bad.py"
+        await _seed(server, bad, skip_embeddings=True)
+        if ignored == "excluded":
+            project.indexing.exclude = ["**/bad.py"]
+        if ignored == "whitespace":
+            _db(server).execute_query(
+                "UPDATE chunks SET code = ? WHERE file_id = "
+                "(SELECT id FROM files WHERE path = ?)",
+                [" \n\t\u001c\u0085\u2003", bad],
+            )
+
+        answer = await _search(server, "semantic", path="src", strategy="single_hop")
+
+    assert WARNING not in answer and "good.py" in answer
+
+
+async def test_semantic_notice_without_coordinator_config(project, monkeypatch):
+    async with _server(project) as server:
+        await _seed(server)
+        await _seed(server, "bad.py", skip_embeddings=True)
+        monkeypatch.setattr(_services(server).indexing_coordinator, "config", None)
+
+        answer = await _search(server, "semantic")
+
+    assert answer.startswith(MISSING_BAD_VECTOR + "\n\n") and "good.py" in answer
+
+
+async def test_semantic_notice_counts_missing_files_without_an_embedding_table(project):
+    async with _server(project) as server:
+        for name in ("d.py", "c.py", "b.py", "a.py"):
+            await _seed(server, name, skip_embeddings=True)
+
+        answer = await _search(server, "semantic", strategy="single_hop")
+
+    assert answer == (
+        f"{WARNING}4 chunks in 4 files have {EMBEDDING_GAP}, "
+        f"so it cannot find them; regex search can: `a.py`, `b.py`, `c.py`.\n\n{NO_RESULTS}"
+    )
+
+
+@pytest.mark.parametrize("missing", ["manager", "provider", "default"])
+async def test_semantic_search_without_target_keeps_its_error(
+    project, monkeypatch, missing
+):
+    async with _server(project) as server:
+        await _seed(server, "bad.py", skip_embeddings=True)
+        if missing == "manager":
+            server.embedding_manager = None
+        elif missing == "provider":
+            server.embedding_manager = EmbeddingManager()
+        elif missing == "default":
+            def no_default() -> None:
+                """Simulate a manager that cannot resolve a default provider."""
+                raise ValueError("No default embedding provider set")
+
+            monkeypatch.setattr(server.embedding_manager, "get_provider", no_default)
+
+        error = json.loads(await _search(server, "semantic"))["error"]
+
+    assert error["type"] == "ValueError"
+    if missing == "default":
+        assert error["message"] == "No default embedding provider configured."
+    else:
+        assert error["message"] == (
+            "Semantic search requires embedding provider. "
+            "Configure via .chunkhound.json or CHUNKHOUND_EMBEDDING__API_KEY. "
+            "Use type='regex' for pattern-based search without embeddings."
+        )
+
+
+@pytest.mark.parametrize("busy", [False, True], ids=["failed-count", "second-check-busy"])
+async def test_semantic_embedding_count_failure_preserves_hits_and_other_causes(
+    project, monkeypatch, busy
+):
+    async with _server(project) as server:
+        await _seed(server)
+        await _seed(server, "bad.py", skip_embeddings=True)
+        db = _db(server)
+        db.execute_query(
+            "UPDATE files SET modified_time = NULL, content_hash = NULL "
+            "WHERE path = 'bad.py'"
+        )
+        read = db.execute_query
+        counts = 0
+
+        def fail_count(sql: str, params: list[Any] | None = None) -> list[dict[str, Any]]:
+            """Fail the coverage SQL without blocking the query for hits."""
+            nonlocal counts
+            if "regexp_matches(c.code" in sql:
+                counts += 1
+                if not busy:
+                    raise BinderException("cannot read embedding coverage")
+                if counts == 2:
+                    raise DatabaseRustPipelineInProgressError("rescan is writing")
+            return read(sql, params)
+
+        monkeypatch.setattr(db, "execute_query", fail_count)
+
+        answer = await _search(server, "semantic", strategy="single_hop")
+
+    assert f"{WARNING}{INCOMPLETE}" in answer and "good.py" in answer
+    assert counts == 2
+    assert (CHECK in answer) is not busy
+    assert (MISSING_BAD_VECTOR in answer) is busy
+
+
+async def test_semantic_notice_ignores_chunks_committed_with_first_vectors(
+    project, monkeypatch
+):
+    async with _server(project) as server:
+        db = _db(server)
+        provider = server.embedding_manager.get_provider()
+        read = db.execute_query
+        published = False
+
+        def publish_after_table_lookup(
+            sql: str, params: list[Any] | None = None
+        ) -> list[dict[str, Any]]:
+            """Publish the first table and its indexed content in one transaction."""
+            nonlocal published
+            rows = read(sql, params)
+            if published or "table_name SIMILAR TO" not in sql:
+                return rows
+            assert all(row["table_name"] != "embeddings_16" for row in rows)
+            db.begin_transaction()
+            read("CREATE SEQUENCE IF NOT EXISTS embeddings_id_seq")
+            read(_create_embedding_table_sql(16))
+            file_row = read(
+                "INSERT INTO files (path, name, modified_time, language) "
+                "VALUES ('good.py', 'good.py', CURRENT_TIMESTAMP, 'python') RETURNING id"
+            )
+            chunk_row = read(
+                "INSERT INTO chunks (file_id, chunk_type, symbol, code, "
+                "start_line, end_line, language) "
+                "VALUES (?, 'function', 'alpha_marker', ?, 1, 2, 'python') RETURNING id",
+                [file_row[0]["id"], SOURCE],
+            )
+            read(
+                "INSERT INTO embeddings_16 (chunk_id, provider, model, embedding) "
+                "VALUES (?, ?, ?, ?)",
+                [chunk_row[0]["id"], provider.name, provider.model, [1.0] * 16],
+            )
+            db.commit_transaction()
+            published = True
+            return rows
+
+        monkeypatch.setattr(db, "execute_query", publish_after_table_lookup)
+
+        answer = await _search(server, "semantic", strategy="single_hop")
+
+    assert published and "good.py" in answer
+    assert EMBEDDING_GAP not in answer and CHECK not in answer
+
+
+@pytest.mark.parametrize(
+    ("phase_one_busy", "embedding_busy", "notices"),
+    [
+        pytest.param({1}, {2}, 0, id="phase-one-busy-first"),
+        pytest.param({2}, {1}, 0, id="embedding-busy-first"),
+        pytest.param(set(), {1, 2}, 1, id="embedding-busy-at-both-edges"),
+    ],
+)
+async def test_semantic_busy_checks_need_evidence_for_each_cause(
+    project, monkeypatch, phase_one_busy, embedding_busy, notices
+):
+    async with _server(project) as server:
+        await _seed(server)
+        db = _db(server)
+        read = db.execute_query
+        edge = 0
+
+        def read_during_handover(
+            sql: str, params: list[Any] | None = None
+        ) -> list[dict[str, Any]]:
+            """Block selected gap queries while leaving hit retrieval available."""
+            nonlocal edge
+            if "AS has_chunks" in sql:
+                edge += 1
+            if edge in phase_one_busy and (
+                "AS has_chunks" in sql
+                or "starts_with" in sql
+                or "modified_time IS NULL" in sql
+            ):
+                raise DatabaseRustPipelineInProgressError("rescan is writing")
+            if edge in embedding_busy and "regexp_matches(c.code" in sql:
+                raise DatabaseRustPipelineInProgressError("rescan is writing")
+            return read(sql, params)
+
+        monkeypatch.setattr(db, "execute_query", read_during_handover)
+
+        answer = await _search(server, "semantic", strategy="single_hop")
+
+    assert "good.py" in answer
+    assert answer.count(CHECK) == notices

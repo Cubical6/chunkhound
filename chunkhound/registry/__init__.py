@@ -46,7 +46,7 @@ from chunkhound.parsers.parser_factory import get_parser_factory
 ModelDriftDecision = Callable[[ModelDrift], bool]
 
 
-def _configured_embedding_dims(provider: EmbeddingProvider) -> int | None:
+def configured_embedding_dims(provider: EmbeddingProvider) -> int | None:
     """Dimensions the provider will embed at, or None if it cannot know yet.
 
     An explicit ``output_dims`` wins. Otherwise a provider that knows its
@@ -287,7 +287,7 @@ class ProviderRegistry:
                 ActiveModel(indexed.provider, indexed.model, indexed.dims),
             )
 
-        configured_dims = _configured_embedding_dims(embedding_provider)
+        configured_dims = configured_embedding_dims(embedding_provider)
         drift = detect_model_drift(
             indexed,
             embedding_provider.name,
@@ -773,6 +773,7 @@ def create_embedding_service() -> EmbeddingService:
 __all__ = [
     "ProviderRegistry",
     "as_config",
+    "configured_embedding_dims",
     "get_registry",
     "configure_registry",
     "get_provider",

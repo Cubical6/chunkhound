@@ -38,6 +38,9 @@ async def test_semantic_search_uses_configured_provider():
     )
     mock_services.provider = mock_provider_db
     mock_services.indexing_coordinator = Mock(index_gaps=IndexGapState())
+    mock_services.embedding_service = Mock(
+        **{"count_chunks_without_usable_embeddings_by_path.return_value": {}}
+    )
 
     # Create mock search service with async search method
     mock_search_service = Mock()
@@ -77,6 +80,9 @@ def _strategy_fixture():
     manager.get_provider.return_value = provider
     services = Mock(spec=DatabaseServices)
     services.indexing_coordinator = Mock(index_gaps=IndexGapState())
+    services.embedding_service = Mock(
+        **{"count_chunks_without_usable_embeddings_by_path.return_value": {}}
+    )
     services.provider = Mock(execute_query=Mock(side_effect=lambda sql: (
         [{"has_chunks": True, "has_files": True}] if "AS has_chunks" in sql else []
     )))
@@ -256,6 +262,9 @@ async def test_non_reranking_provider_searches_without_a_warning():
     manager.get_provider.return_value = provider
     services = Mock(spec=DatabaseServices)
     services.indexing_coordinator = Mock(index_gaps=IndexGapState())
+    services.embedding_service = Mock(
+        **{"count_chunks_without_usable_embeddings_by_path.return_value": {}}
+    )
     services.provider = db
     db.execute_query.side_effect = lambda sql: (
         [{"has_chunks": True, "has_files": True}] if "AS has_chunks" in sql else []

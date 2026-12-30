@@ -144,7 +144,9 @@ async def search_command(args: argparse.Namespace, config: Config) -> None:
                     "Configure a default provider in config."
                 )
 
-            before = await collect_index_gaps(services, args.path_filter)
+            before = await collect_index_gaps(
+                services, args.path_filter, embedding_manager
+            )
             # Call service directly with force_strategy
             results, pagination = await services.search_service.search_semantic(
                 query=args.query,
@@ -160,7 +162,7 @@ async def search_command(args: argparse.Namespace, config: Config) -> None:
                 "results": results,
                 "pagination": pagination,
                 "warnings": await finish_index_gap_check(
-                    services, args.path_filter, before
+                    services, args.path_filter, before, embedding_manager
                 ),
             }
 
