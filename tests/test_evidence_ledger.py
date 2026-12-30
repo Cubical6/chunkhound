@@ -10,6 +10,7 @@ Comprehensive unit tests covering:
 
 from __future__ import annotations
 
+import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -3191,4 +3192,403 @@ class TestExtractorMixedFormatResponse:
         assert fact2.file_path == "api/handler.py"
         assert fact2.start_line == 42
         assert fact2.end_line == 45
+
+
+class TestExtractorPathProvenance:
+    """Tests for keeping extracted facts tied to the files supplied to each call."""
+
+    CLUSTER_ID = 7
+    SUPPLIED_PATH = "app-b/page.tsx"
+    FOREIGN_PATH = "app-a/page.tsx"
+    FOREIGN_STATEMENT = "The page fetches account data"
+
+    async def _extract_reply(
+        self,
+        mock_llm_provider: MagicMock,
+        items: list[dict[str, str | int]],
+        cluster_content: dict[str, str],
+    ) -> EvidenceLedger:
+        """Extract facts from a model reply using the given source material."""
+        mock_llm_provider.complete.return_value = MagicMock(content=json.dumps(items))
+        return await FactExtractor(mock_llm_provider).extract_from_cluster(
+            cluster_id=self.CLUSTER_ID,
+            cluster_content=cluster_content,
+            root_query="How does the page work?",
+        )
+
+    @pytest.fixture(
+        params=[
+            pytest.param(
+                {"source": "app-a/page.tsx", "location": "lines 1-5"},
+                id="new-style-source",
+            ),
+            pytest.param(
+                {"file_path": "app-a/page.tsx", "start_line": 1, "end_line": 5},
+                id="old-style-file-path",
+            ),
+            pytest.param(
+                {
+                    "source": "app-a/page.tsx",
+                    "url": "http://example.com/page",
+                    "location": "lines 1-5",
+                },
+                id="foreign-source-with-http-url",
+            ),
+            pytest.param(
+                {
+                    "source": "app-b/page.tsx",
+                    "url": "app-a/page.tsx",
+                    "location": "lines 1-5",
+                },
+                id="foreign-path-url-with-supplied-source",
+            ),
+            pytest.param(
+                {"url": "app-a/page.tsx", "location": "lines 1-5"},
+                id="foreign-path-url-only",
+            ),
+        ],
+    )
+    def foreign_item(self, request: pytest.FixtureRequest) -> dict[str, str | int]:
+        """Supply a reply item with one unsupplied path in its provenance."""
+        return {"statement": self.FOREIGN_STATEMENT, **request.param}
+
+    @pytest.mark.asyncio
+    async def test_unsupplied_path_leaves_no_fact_or_prompt_context(
+        self, mock_llm_provider, foreign_item
+    ):
+        ledger = await self._extract_reply(
+            mock_llm_provider, [foreign_item], {self.SUPPLIED_PATH: "page code"}
+        )
+
+        assert ledger.facts_count == 0
+        assert (
+            ledger.get_facts_map_prompt_context(
+                {self.SUPPLIED_PATH}, cluster_id=self.CLUSTER_ID
+            )
+            == ""
+        )
+        assert ledger.get_facts_reduce_prompt_context() == ""
+
+    @pytest.mark.asyncio
+    async def test_unsupplied_path_is_named_in_warning(
+        self, mock_llm_provider, foreign_item
+    ):
+        captured: list[str] = []
+        sink_id = _loguru_logger.add(
+            captured.append, level="WARNING", format="{message}"
+        )
+        try:
+            await self._extract_reply(
+                mock_llm_provider, [foreign_item], {self.SUPPLIED_PATH: "page code"}
+            )
+        finally:
+            _loguru_logger.remove(sink_id)
+
+        assert any(self.FOREIGN_PATH in msg for msg in captured), captured
+
+    @pytest.fixture(params=["map", "reduce"])
+    async def mixed_reply_context(
+        self, mock_llm_provider: MagicMock, request: pytest.FixtureRequest
+    ) -> str:
+        """Render prompt context for a reply with a bad fact between valid facts."""
+        ledger = await self._extract_reply(
+            mock_llm_provider,
+            [
+                {
+                    "statement": "The page renders a heading",
+                    "source": self.SUPPLIED_PATH,
+                    "location": "lines 1-5",
+                },
+                {
+                    "statement": self.FOREIGN_STATEMENT,
+                    "source": self.FOREIGN_PATH,
+                    "location": "lines 6-9",
+                },
+                {
+                    "statement": "The page renders a search form",
+                    "source": self.SUPPLIED_PATH,
+                    "location": "lines 10-15",
+                },
+            ],
+            {self.SUPPLIED_PATH: "page code"},
+        )
+
+        if request.param == "map":
+            return ledger.get_facts_map_prompt_context(
+                {self.SUPPLIED_PATH}, cluster_id=self.CLUSTER_ID
+            )
+        return ledger.get_facts_reduce_prompt_context()
+
+    @pytest.mark.asyncio
+    async def test_valid_facts_survive_on_both_sides_of_bad_item(
+        self, mixed_reply_context
+    ):
+        assert "The page renders a heading (app-b/page.tsx:1-5)" in mixed_reply_context
+        assert (
+            "The page renders a search form (app-b/page.tsx:10-15)"
+            in mixed_reply_context
+        )
+
+    @pytest.mark.asyncio
+    async def test_bad_item_is_absent_from_mixed_reply_context(
+        self, mixed_reply_context
+    ):
+        assert self.FOREIGN_PATH not in mixed_reply_context
+        assert self.FOREIGN_STATEMENT not in mixed_reply_context
+
+    @pytest.mark.asyncio
+    async def test_path_supplied_only_to_another_cluster_is_rejected(
+        self, mock_llm_provider
+    ):
+        legitimate_statement = "The page lists recent searches"
+        statements_by_content = {
+            "First page content": self.FOREIGN_STATEMENT,
+            "Second page content": legitimate_statement,
+        }
+        replied_statements: set[str] = set()
+
+        def reply_for_prompt(prompt: str, **_kwargs: object) -> MagicMock:
+            (statement,) = (
+                text
+                for content, text in statements_by_content.items()
+                if content in prompt
+            )
+            replied_statements.add(statement)
+            return MagicMock(
+                content=json.dumps(
+                    [
+                        {
+                            "statement": statement,
+                            "source": self.FOREIGN_PATH,
+                            "location": "lines 1-5",
+                        }
+                    ]
+                )
+            )
+
+        mock_llm_provider.complete.side_effect = reply_for_prompt
+        ledger = await FactExtractor(mock_llm_provider).extract_from_clusters(
+            clusters=[
+                (0, {self.SUPPLIED_PATH: "First page content"}, 30),
+                (1, {self.FOREIGN_PATH: "Second page content"}, 30),
+            ],
+            root_query="How do the pages work?",
+            max_concurrency=2,
+        )
+
+        assert replied_statements == {self.FOREIGN_STATEMENT, legitimate_statement}
+        statements = {fact.statement for fact in ledger.facts.values()}
+        assert legitimate_statement in statements
+        assert self.FOREIGN_STATEMENT not in statements
+
+    @pytest.mark.asyncio
+    async def test_supplied_url_source_keeps_its_key_in_multi_file_cluster(
+        self, mock_llm_provider
+    ):
+        url = "https://example.com/page"
+        statement = "The page describes search filters"
+        ledger = await self._extract_reply(
+            mock_llm_provider,
+            [{"statement": statement, "source": url, "location": "lines 1-5"}],
+            {url: "page content", self.SUPPLIED_PATH: "page code"},
+        )
+
+        (fact,) = ledger.facts.values()
+        assert fact.file_path == url
+        assert f"{statement} ({url})" in ledger.get_facts_reduce_prompt_context()
+
+    @pytest.mark.asyncio
+    async def test_unsupplied_source_url_attaches_to_the_only_supplied_file(
+        self, mock_llm_provider
+    ):
+        url = "https://example.com/page"
+        statement = "The page describes search filters"
+        ledger = await self._extract_reply(
+            mock_llm_provider,
+            [{"statement": statement, "source": url, "location": "Filters"}],
+            {self.SUPPLIED_PATH: "page code"},
+        )
+
+        (fact,) = ledger.facts.values()
+        assert fact.file_path == self.SUPPLIED_PATH
+        context = ledger.get_facts_reduce_prompt_context()
+        assert f"{statement} ({url} — Filters)" in context
+
+    @pytest.mark.asyncio
+    async def test_padded_source_url_is_normalized_and_keeps_supplied_key(
+        self, mock_llm_provider
+    ):
+        url = "https://example.com/docs"
+        supplied_key = f" {url}"
+        statement = "The page describes search filters"
+        item = {
+            "statement": statement,
+            "source": supplied_key,
+            "location": "lines 1-5",
+        }
+        ledger = await self._extract_reply(
+            mock_llm_provider, [item], {supplied_key: "page content"}
+        )
+
+        (fact,) = ledger.facts.values()
+        assert fact.file_path == supplied_key
+        assert fact.url == url
+        assert f"{statement} ({url})" in ledger.get_facts_reduce_prompt_context()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("scheme", ["http", "https", "HTTPS"])
+    async def test_unsupplied_web_url_with_supplied_source_is_shown(
+        self, mock_llm_provider, scheme
+    ):
+        url = f"{scheme}://example.com/page"
+        statement = "The page describes search filters"
+        ledger = await self._extract_reply(
+            mock_llm_provider,
+            [
+                {
+                    "statement": statement,
+                    "source": self.SUPPLIED_PATH,
+                    "url": url,
+                    "location": "lines 1-5",
+                }
+            ],
+            {self.SUPPLIED_PATH: "page code"},
+        )
+
+        (fact,) = ledger.facts.values()
+        assert fact.file_path == self.SUPPLIED_PATH
+        assert f"{statement} ({url})" in ledger.get_facts_reduce_prompt_context()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("field", ["source", "file_path", "url"])
+    @pytest.mark.parametrize(
+        ("supply_exact_key", "supply_trimmed_key"),
+        [
+            pytest.param(True, False, id="exact-only"),
+            pytest.param(True, True, id="exact-before-trimmed"),
+            pytest.param(False, True, id="trimmed-fallback"),
+        ],
+    )
+    async def test_path_provenance_keeps_the_matching_key(
+        self, mock_llm_provider, field, supply_exact_key, supply_trimmed_key
+    ):
+        exact_key = f"  {self.SUPPLIED_PATH}  "
+        cluster_content = {}
+        if supply_exact_key:
+            cluster_content[exact_key] = "code under the exact key"
+        if supply_trimmed_key:
+            cluster_content[self.SUPPLIED_PATH] = "code under the trimmed key"
+
+        item: dict[str, str | int] = {
+            "statement": "The page renders a heading",
+            field: exact_key,
+        }
+        if field == "file_path":
+            item.update(start_line=1, end_line=5)
+        else:
+            item["location"] = "lines 1-5"
+        if field == "url":
+            cluster_content["search.py"] = "search code"
+            item["source"] = "search.py"
+
+        ledger = await self._extract_reply(mock_llm_provider, [item], cluster_content)
+
+        (fact,) = ledger.facts.values()
+        matched_key = fact.url if field == "url" else fact.file_path
+        assert matched_key == (exact_key if supply_exact_key else self.SUPPLIED_PATH)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("url", ["N/A", "null", "n/a", "NULL", " N/A "])
+    @pytest.mark.parametrize("source_field", ["source", "file_path"])
+    async def test_placeholder_url_keeps_file_citation_and_fact_id(
+        self, mock_llm_provider, url, source_field
+    ):
+        statement = "The page renders a heading"
+        item: dict[str, str | int] = {
+            "statement": statement,
+            source_field: self.SUPPLIED_PATH,
+        }
+        if source_field == "source":
+            item["location"] = "lines 1-5"
+        else:
+            item.update(start_line=1, end_line=5)
+
+        cluster_content = {self.SUPPLIED_PATH: "page code"}
+        baseline = await self._extract_reply(
+            mock_llm_provider, [{**item, "url": ""}], cluster_content
+        )
+        ledger = await self._extract_reply(
+            mock_llm_provider, [{**item, "url": url}], cluster_content
+        )
+
+        (baseline_fact,) = baseline.facts.values()
+        (fact,) = ledger.facts.values()
+        assert fact.fact_id == baseline_fact.fact_id
+        citation = f"{statement} ({self.SUPPLIED_PATH}:1-5)"
+        assert citation in ledger.get_facts_map_prompt_context(
+            {self.SUPPLIED_PATH}, cluster_id=self.CLUSTER_ID
+        )
+        assert citation in ledger.get_facts_reduce_prompt_context()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("url", ["N/A", "null"])
+    @pytest.mark.parametrize(
+        ("source", "multiple_files"),
+        [
+            pytest.param("", False, id="no-source-one-file"),
+            pytest.param("", True, id="no-source-multiple-files"),
+            pytest.param(FOREIGN_PATH, False, id="unsupplied-source"),
+        ],
+    )
+    async def test_placeholder_url_does_not_supply_provenance(
+        self, mock_llm_provider, url, source, multiple_files
+    ):
+        item = {
+            "statement": self.FOREIGN_STATEMENT,
+            "url": url,
+            "location": "lines 1-5",
+        }
+        if source:
+            item["source"] = source
+        cluster_content = {self.SUPPLIED_PATH: "page code"}
+        if multiple_files:
+            cluster_content["search.py"] = "search code"
+
+        ledger = await self._extract_reply(mock_llm_provider, [item], cluster_content)
+
+        assert ledger.facts_count == 0
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("url", "supplied_keys", "expected_key"),
+        [
+            pytest.param("null", ("null",), "null", id="literal-null"),
+            pytest.param(" null ", (" null ",), " null ", id="exact-only"),
+            pytest.param(
+                " null ", (" null ", "null"), " null ", id="exact-before-trimmed"
+            ),
+            pytest.param(" null ", ("null",), "null", id="trimmed-fallback"),
+        ],
+    )
+    async def test_supplied_path_takes_precedence_over_placeholder_url(
+        self, mock_llm_provider, url, supplied_keys, expected_key
+    ):
+        cluster_content = {key: "file content" for key in supplied_keys}
+        cluster_content[self.SUPPLIED_PATH] = "page code"
+        statement = "The page renders a heading"
+        ledger = await self._extract_reply(
+            mock_llm_provider,
+            [
+                {
+                    "statement": statement,
+                    "source": self.SUPPLIED_PATH,
+                    "location": "lines 1-5",
+                    "url": url,
+                }
+            ],
+            cluster_content,
+        )
+
+        citation = f"{statement} ({expected_key})"
+        assert citation in ledger.get_facts_reduce_prompt_context()
 

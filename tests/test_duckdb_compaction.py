@@ -442,7 +442,7 @@ class TestCompactDatabase:
         _assert_db_integrity(cast(str, populated_db.db_path))
         names = _fetch_index_names(populated_db.db_path)
         assert "idx_files_path" in names
-        assert "idx_files_language" in names
+        assert "idx_files_language" not in names
         assert "idx_chunks_file_id" in names
         assert "idx_chunks_type" in names
         assert "idx_chunks_symbol" in names

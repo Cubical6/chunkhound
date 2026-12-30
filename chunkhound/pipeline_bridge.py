@@ -23,15 +23,18 @@ from typing import TYPE_CHECKING, Any, TypeVar
 from loguru import logger
 
 from chunkhound.core import analytics as ch_analytics
+from chunkhound.core.detection.language_detector import DRUPAL_PHP_EXTENSIONS
 from chunkhound.core.exceptions import DiskUsageLimitExceededError, RustPipelineError
 from chunkhound.core.types.common import FileId
 from chunkhound.core.utils.path_utils import get_relative_path_safe
 from chunkhound.parsers.parser_factory import create_parser_for_language
+from chunkhound.parsers.universal_parser import UniversalParser
 from chunkhound.utils.parent_watch import exit_when_parent_dies
 
 if TYPE_CHECKING:
     import asyncio
 
+    from chunkhound.core.models.chunk import Chunk
     from chunkhound.interfaces.embedding_provider import EmbeddingProvider
 
 # Prefix returned when a parse hits the per-file timeout. The DB skip-row
@@ -80,9 +83,8 @@ def _shutdown_embed_thread_resources(cache: _EmbedThreadCache) -> None:
     loop per rayon worker OS thread, in ``cache``. Those clients must be
     closed on the *same* loop they were bound to, via
     ``loop.run_until_complete`` -- which requires this thread to have no
-    running loop of its own. The sole caller, ``run_rust_pipeline()``,
-    guarantees that by invoking this via ``asyncio.to_thread()``, which
-    always runs on a fresh worker thread.
+    running loop of its own. The blocking pipeline core runs this cleanup on
+    the bulk executor or the realtime worker, not on the daemon's event loop.
 
     Each provider's shutdown is individually bounded by
     ``_EMBED_PROVIDER_SHUTDOWN_TIMEOUT_SECS`` -- a hung close (e.g. a
@@ -439,10 +441,21 @@ def _admit_file(
     return (lang.value, None)
 
 
+def _parse_preloaded_content(
+    parser: object, content: str, file_path: Path, file_id: FileId
+) -> list[Chunk]:
+    """Parse shared source without falling back to another disk read."""
+    if not isinstance(parser, UniversalParser):
+        raise TypeError("Parsing preloaded source requires a universal parser")
+    return parser.parse_content(content, file_path, file_id)
+
+
 def _parse_admitted_file(
     file_path: str,
     language_value: str,
     detect_embedded_sql: bool,
+    *,
+    content: str | None = None,
 ) -> list[dict]:
     """Parse a file already admitted by :func:`_admit_file`."""
     from chunkhound.core.types.common import Language
@@ -451,8 +464,13 @@ def _parse_admitted_file(
         Language(language_value), detect_embedded_sql=detect_embedded_sql
     )
     file_id = FileId(0)  # Rust assigns the real ID
+    path = Path(file_path)
+    if content is None:
+        parsed_chunks = parser.parse_file(path, file_id)
+    else:
+        parsed_chunks = _parse_preloaded_content(parser, content, path, file_id)
     chunks = []
-    for chunk in parser.parse_file(Path(file_path), file_id):
+    for chunk in parsed_chunks:
         data = chunk.to_dict()
         metadata = chunk.metadata or {}
         context = {
@@ -466,6 +484,41 @@ def _parse_admitted_file(
     return chunks
 
 
+def _parse_with_text_fallback(
+    file_path: str,
+    language_value: str,
+    detect_embedded_sql: bool,
+    *,
+    index_unknown_files: bool,
+) -> list[dict]:
+    """Keep old text chunks for newly recognized files unless PHP covers their text."""
+    from chunkhound.core.types.common import Language
+
+    if (
+        not index_unknown_files
+        or language_value != Language.PHP.value
+        or Path(file_path).suffix.lower() not in DRUPAL_PHP_EXTENSIONS
+    ):
+        return _parse_admitted_file(file_path, language_value, detect_embedded_sql)
+
+    content = UniversalParser.read_source(Path(file_path))
+    chunks = _parse_admitted_file(
+        file_path, language_value, detect_embedded_sql, content=content
+    )
+    text_chunks = _parse_admitted_file(
+        file_path, Language.TEXT.value, detect_embedded_sql, content=content
+    )
+    php_code = [
+        chunk["code"] for chunk in chunks if chunk["language"] == Language.PHP.value
+    ]
+    chunks.extend(
+        chunk
+        for chunk in text_chunks
+        if not any(chunk["code"] in code for code in php_code)
+    )
+    return chunks
+
+
 def parse_file_callback(
     file_path: str,
     detect_embedded_sql: bool = True,
@@ -474,18 +527,20 @@ def parse_file_callback(
 ) -> tuple[str, list[dict], str | None]:
     """Adapter: path → (language, chunks, skip_reason).
 
-    Called from the Rust parse thread for each file (directly for small/
-    typical files, or via _parse_with_timeout()'s child process for large
-    ones — see _parse_one_file()). Handles:
+    Uses the same admission and parsing as the batch and timeout routes.
+    Handles:
     - Language detection (40+ mappings in Python)
     - Tree-sitter parsing
     - Config file size threshold
     - Embedded SQL detection
+    - Optional text fallback for unknown files and recognized Drupal PHP files
 
     Args:
         config_file_size_threshold_kb: Structured config files (JSON, YAML,
             etc.) larger than this are skipped entirely. <= 0 disables the
             gate.
+        index_unknown_files: Parse unknown files as text and keep otherwise
+            missing text chunks from recognized Drupal PHP files.
 
     Returns:
         (language_value, chunks, skip_reason). skip_reason is None on a
@@ -501,7 +556,12 @@ def parse_file_callback(
     )
     if skip is not None:
         return (language_value, [], skip)
-    chunks = _parse_admitted_file(file_path, language_value, detect_embedded_sql)
+    chunks = _parse_with_text_fallback(
+        file_path,
+        language_value,
+        detect_embedded_sql,
+        index_unknown_files=index_unknown_files,
+    )
     return (language_value, chunks, None)
 
 
@@ -660,6 +720,7 @@ def _parse_file_worker_for_timeout(
     file_path: str,
     detect_embedded_sql: bool,
     language_value: str,
+    index_unknown_files: bool,
     conn: Any,
 ) -> None:
     """Child-process entry point for _parse_with_timeout().
@@ -673,7 +734,12 @@ def _parse_file_worker_for_timeout(
     """
     exit_when_parent_dies()
     try:
-        chunks = _parse_admitted_file(file_path, language_value, detect_embedded_sql)
+        chunks = _parse_with_text_fallback(
+            file_path,
+            language_value,
+            detect_embedded_sql,
+            index_unknown_files=index_unknown_files,
+        )
         conn.send(("ok", (language_value, chunks, None)))
     except Exception as e:
         try:
@@ -711,6 +777,7 @@ def _parse_with_timeout(
             file_path,
             cfg.detect_embedded_sql,
             language_value,
+            cfg.index_unknown_files,
             child_conn,
         ),
         daemon=True,
@@ -783,8 +850,11 @@ def _parse_one_file(
             if size_kb >= cfg.per_file_timeout_min_size_kb:
                 return _parse_with_timeout(file_path, cfg, language_value)
 
-        chunks = _parse_admitted_file(
-            file_path, language_value, cfg.detect_embedded_sql
+        chunks = _parse_with_text_fallback(
+            file_path,
+            language_value,
+            cfg.detect_embedded_sql,
+            index_unknown_files=cfg.index_unknown_files,
         )
         return (language_value, chunks, None, None)
     except Exception as e:
@@ -993,6 +1063,11 @@ async def _run_native_until_stopped[T](
     raise cancelled
 
 
+def _path_for_report(path: Path) -> str:
+    """Preserve readable path text while escaping undecodable filename bytes."""
+    return str(path).encode("utf-8", errors="backslashreplace").decode("utf-8")
+
+
 async def run_rust_pipeline(
     files_to_process: list[tuple[Path, str | None]],
     *,
@@ -1004,13 +1079,56 @@ async def run_rust_pipeline(
     do_cleanup: bool = True,
     config: Any = None,
     progress_callback: Any = None,
+    cancellation_token: Any = None,
 ) -> dict[str, Any]:
     """Run the Rust indexing pipeline and return coordinator-compatible stats.
 
-    Called from IndexingCoordinator.process_directory() Phase 3. This is the
-    only bulk-index path. Offloads the native call to the event loop's executor.
-    Cancellation signals the native pipeline to stop and waits for it to
-    return before releasing resources and propagating the cancellation.
+    The only bulk-index path offloads the blocking work to keep the event loop
+    responsive. On cancellation it signals the native run and waits for both
+    native exit and cleanup before propagating cancellation. The opt-in realtime
+    consumer calls the same blocking core directly from its worker thread.
+    """
+    from chunkhound_native import PipelineCancellationToken
+
+    # The executor receives a copy of the caller's context, but Rust's callback
+    # threads do not. Resolve it here for both the native embed path and the
+    # Python callback fallback.
+    analytics_current = ch_analytics.get_current()
+    token = cancellation_token
+    if token is None:
+        token = PipelineCancellationToken()
+    run = functools.partial(
+        run_rust_pipeline_sync,
+        files_to_process,
+        db_path=db_path,
+        project_root=project_root,
+        cleanup_scope=cleanup_scope,
+        force_reindex=force_reindex,
+        skip_embeddings=skip_embeddings,
+        do_cleanup=do_cleanup,
+        config=config,
+        progress_callback=progress_callback,
+        cancellation_token=token,
+        analytics_current=analytics_current,
+    )
+    return await _run_native_until_stopped(run, token.cancel)
+
+
+def run_rust_pipeline_sync(
+    files_to_process: list[tuple[Path, str | None]],
+    *,
+    db_path: Path,
+    project_root: Path,
+    cleanup_scope: str | None,
+    force_reindex: bool = False,
+    skip_embeddings: bool = False,
+    do_cleanup: bool = True,
+    config: Any = None,
+    progress_callback: Any = None,
+    cancellation_token: Any = None,
+    analytics_current: Any = None,
+) -> dict[str, Any]:
+    """Run the blocking Rust pipeline and close its resources on the caller's thread.
 
     Args:
         files_to_process: List of (path, content_hash) tuples from change detection.
@@ -1026,8 +1144,12 @@ async def run_rust_pipeline(
         force_reindex: Skip incremental diff — re-index every file.
         skip_embeddings: Skip embedding generation (e.g. --no-embeddings).
         config: Coordinator config object (for extracting indexing/embedding settings).
-        progress_callback: Optional callable(phase: str, current: int, total: int)
-            for streaming progress updates to the coordinator's Rich bars.
+        progress_callback: Optional callable accepting phase, current, total,
+            and an optional chunk count for live progress updates.
+        cancellation_token: Optional native token that aborts the run with
+            ``PipelineCancelledError`` when cancelled mid-flight.
+        analytics_current: The analytics contextvar resolved on the caller's
+            thread (see :func:`run_rust_pipeline`).
 
     Returns:
         Coordinator-compatible stats dict:
@@ -1035,14 +1157,7 @@ async def run_rust_pipeline(
            "elapsed_secs": float, "files_removed": int, "cleanup_secs": float,
            "errors": list[dict]}``
     """
-    import asyncio
-
-    from chunkhound_native import IndexingPipeline, PipelineCancellationToken
-
-    # Resolve on the calling task: the executor receives a copy of the
-    # caller's context, but Rust's callback threads do not. Pass analytics
-    # explicitly to the native embed path and the Python callback fallback.
-    analytics_current = ch_analytics.get_current()
+    from chunkhound_native import IndexingPipeline
 
     # ── Config mapping ──────────────────────────────────────
     indexing_cfg = getattr(config, "indexing", None) if config else None
@@ -1156,15 +1271,31 @@ async def run_rust_pipeline(
             # Genuinely outside project_root even by its own logical path —
             # should be rare (files reach here via a walk rooted at
             # project_root). Skip rather than crash the whole batch.
-            skipped_entries.append({"file": str(p), "error": "not under project root"})
+            skipped_entries.append(
+                {"file": _path_for_report(p), "error": "not under project root"}
+            )
             continue
         # Symlinks: read through the logical path — opening it already
         # follows the link transparently, and resolving here would defeat
         # get_relative_path_safe's whole purpose. Regular files: resolve for
         # I/O, matching prior behavior (Windows 8.3 short names, macOS
         # /var -> /private/var).
-        io_path = p if p.is_symlink() else p.resolve()
-        file_entries.append((str(io_path), rel_key))
+        io_path = str(p if p.is_symlink() else p.resolve())
+        relative_key_is_utf8 = False
+        try:
+            rel_key.encode("utf-8")
+            relative_key_is_utf8 = True
+            io_path.encode("utf-8")
+        except UnicodeEncodeError:
+            # A skipped I/O path can still have a valid key in the DB. Rust
+            # would treat that unseen key as an orphan, so defer cleanup.
+            if relative_key_is_utf8:
+                config_dict["do_cleanup"] = False
+            skipped_entries.append(
+                {"file": _path_for_report(p), "error": "path is not valid UTF-8"}
+            )
+            continue
+        file_entries.append((io_path, rel_key))
 
     # Own cache for this run's embed provider/loop-per-thread state — never
     # shared with any other concurrent or past run_rust_pipeline() call. See
@@ -1175,6 +1306,13 @@ async def run_rust_pipeline(
     # concurrent run's broken pool does not mark this one.
     pool_breaks: list[BrokenProcessPool] = []
 
+    # Bulk awaits with its own token; the realtime consumer hands in a single-use
+    # token so daemon stop can abort the batch. With no token from a blocking
+    # caller, leave the native default in place.
+    run_kwargs: dict[str, Any] = {}
+    if cancellation_token is not None:
+        run_kwargs["cancellation_token"] = cancellation_token
+
     # Both the pipeline construction and pipeline.run() raise a plain PyO3
     # PyRuntimeError on failure (see src/pipeline/pipeline.rs), indistinguishable
     # from any other exception IndexingCoordinator.process_directory() can hit.
@@ -1182,11 +1320,9 @@ async def run_rust_pipeline(
     # itself failed" apart from surrounding Python glue-code errors.
     try:
         pipeline = IndexingPipeline(config_dict)
-        token = PipelineCancellationToken()
-
-        # Run pipeline in thread pool — pipeline releases the GIL internally
-        run = functools.partial(
-            pipeline.run,
+        # The caller is already off the event loop; the Rust run releases the GIL.
+        report = pipeline.run(
+            **run_kwargs,
             files=file_entries,
             parse_batch_callback=functools.partial(
                 parse_batch_callback,
@@ -1216,19 +1352,21 @@ async def run_rust_pipeline(
             analytics_handle=(
                 analytics_current[1] if analytics_current is not None else 0
             ),
-            cancellation_token=token,
         )
-        report = await _run_native_until_stopped(run, token.cancel)
     except Exception as e:
+        # A cancelled run is a clean shutdown signal, not a pipeline failure:
+        # re-raise it verbatim so the realtime consumer can map it to its
+        # "cancelled" outcome instead of recording the batch as failed. Matched
+        # by name so this module never needs the native exception object imported
+        # (tests substitute a fake `chunkhound_native` without it).
+        if type(e).__name__ == "PipelineCancelledError":
+            raise
         raise RustPipelineError(reason=str(e), transient=bool(pool_breaks)) from e
     finally:
-        # Close this run's own per-thread httpx clients before the process
-        # event loop is torn down. Must not call loop.run_until_complete on
-        # this thread (the CLI loop is still running). See
-        # _shutdown_embed_thread_resources. Passing embed_cache (rather than
-        # a shared/global cache) ensures this can never close a
-        # concurrently-running sibling run's providers/loops.
-        await asyncio.to_thread(_shutdown_embed_thread_resources, embed_cache)
+        # Close this run's own per-thread HTTP clients before the event loop is
+        # torn down. The blocking caller has no running loop, and the local cache
+        # keeps this cleanup from closing a sibling run's providers or loops.
+        _shutdown_embed_thread_resources(embed_cache)
 
     # Map PipelineReport → coordinator stats dict.
     # `report.errors` entries are Rust-formatted as "{path}: {message}"
@@ -1236,6 +1374,7 @@ async def run_rust_pipeline(
     # into (file, error) so callers like IndexingCoordinator can log the
     # actual failing path instead of "Failed to process None: ...".
     def _split_rust_error(err: str) -> dict[str, str | None]:
+        """Keep the failing path attached to the diagnostic when available."""
         file, sep, message = err.partition(": ")
         if not sep:
             return {"file": None, "error": err}

@@ -93,8 +93,6 @@ chunkhound/parsers/mappings/bash.py: W293 Blank line contains whitespace |
 chunkhound/parsers/mappings/bash.py: W293 Blank line contains whitespace | 
 chunkhound/parsers/mappings/bash.py: W293 Blank line contains whitespace | 
 chunkhound/parsers/mappings/bash.py: W293 Blank line contains whitespace | 
-chunkhound/parsers/mappings/cpp.py: E501 | # Get the identifier (variable name) - may be nested in pointer_declarator
-chunkhound/parsers/mappings/cpp.py: E501 | # Look for type_parameter_declaration and template_template_parameter_declaration
 chunkhound/parsers/mappings/css.py: E501 | # :root/:* var blocks are STRUCTURE (namespace); plain rule sets are blocks.
 chunkhound/parsers/mappings/css.py: E501 | # DEFINITION↔STRUCTURE is a valid pair for OOP languages (class+method);
 chunkhound/parsers/mappings/css.py: E501 | # Prevent :root/:* var blocks from merging with adjacent rule-set chunks.
@@ -309,8 +307,6 @@ chunkhound/providers/database/duckdb_provider.py: W291 Trailing whitespace | SEL
 chunkhound/providers/database/duckdb_provider.py: W291 Trailing whitespace | SELECT column_name
 chunkhound/providers/database/duckdb_provider.py: W291 Trailing whitespace | WHERE table_name = 'chunks'
 chunkhound/providers/database/serial_database_provider.py: E501 | """Async: batch cosine similarity between query embedding and stored chunk embeddings."""
-chunkhound/providers/database/serial_database_provider.py: E501 | # Don't raise the exception, just log it - allows test initialization to continue
-chunkhound/providers/database/serial_database_provider.py: E501 | # NOTE: ProviderRegistry.register_provider expects an instance, not a factory.
 chunkhound/providers/database/serial_database_provider.py: E501 | f"Directory processing complete: {files_processed}/{len(unique_files)} files, "
 chunkhound/providers/database/serial_executor.py: E501 | """Fast-fail new work while compaction or the Rust pipeline owns the database."""
 chunkhound/providers/database/serial_executor.py: E501 | """Publish Rust-pipeline-owns-the-file state to callers before they enqueue work."""
@@ -456,7 +452,6 @@ chunkhound/services/prompts/synthesis.py: E501 | Provide comprehensive analysis 
 chunkhound/services/prompts/synthesis.py: E501 | Then produce full analysis with complete details, reference citations [N], step-by-step breakdown.
 chunkhound/services/prompts/synthesis.py: E501 | return f"""Expert researcher synthesizing complete analysis. All relevant source material from BFS exploration provided.
 chunkhound/services/realtime/__init__.py: I001 Import block is un-sorted or un-formatted | from .adapters import (
-chunkhound/services/realtime/pipeline.py: I001 Import block is un-sorted or un-formatted | from __future__ import annotations
 chunkhound/services/research/shared/budget_calculator.py: E501 | f"Adaptive budgets for depth {depth}/{max_depth} ({'leaf' if is_leaf else 'internal'}): "
 chunkhound/services/research/shared/budget_calculator.py: E501 | f"file={file_content_tokens:,}, input={llm_input_tokens:,}, output={answer_tokens:,}, "
 chunkhound/services/research/shared/budget_calculator.py: E501 | f"input={input_tokens:,}, output={OUTPUT_TOKENS_WITH_REASONING:,}, total={total_tokens:,}"

@@ -556,7 +556,7 @@ class UnifiedSearch:
             # Primary: Extract symbol name (function/class/method name)
             # This field is populated by UniversalParser for all languages
             symbol = chunk.get("symbol")
-            if isinstance(symbol, str):
+            if chunk.get("chunk_type") != "comment" and isinstance(symbol, str):
                 add_symbol(symbol)
 
             # Tertiary: Extract from chunk_type-specific metadata
@@ -568,7 +568,11 @@ class UnifiedSearch:
             chunk_type = metadata.get("kind")
             if isinstance(chunk_type, str) and chunk_type:
                 # Skip generic types, focus on specific symbols
-                if chunk_type not in ("block", "comment", "unknown"):
+                if chunk.get("chunk_type") != "comment" and chunk_type not in (
+                    "block",
+                    "comment",
+                    "unknown",
+                ):
                     name = chunk.get("name")
                     if isinstance(name, str):
                         add_symbol(name)
