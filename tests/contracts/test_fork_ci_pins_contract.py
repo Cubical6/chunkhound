@@ -1,21 +1,22 @@
 """Keep workflow actions and runner images pinned across upstream syncs."""
 
-import json
 import re
 from pathlib import Path
 
 import pytest
 import yaml  # type: ignore[import-untyped]
 
+from tests.contracts.test_fork_pr_checks_contract import expand_ci_matrix
+
 ROOT = Path(__file__).resolve().parents[2]
 
 # What: an action ending in a full SHA. Why: the suffix must be exact.
 # Example: "owner/action@" plus 40 hex digits.
 PINNED_ACTION = re.compile(r""".+ @ [0-9a-fA-F]{40} \Z""", re.VERBOSE)
-# What: a versioned hosted runner. Why: floating labels must not pass.
+# What: a versioned hosted runner. Why: a latest suffix floats even with a version.
 # Example: "ubuntu-24.04-arm".
 PINNED_RUNNER = re.compile(
-    r"""(?:ubuntu|macos|windows) - \d+ (?:\.\d+)? (?:-[a-z0-9]+)*""",
+    r"""(?:ubuntu|macos|windows) - \d+ (?:\.\d+)? (?:-(?!latest)[a-z0-9]+)*""",
     re.VERBOSE,
 )
 # What: an OS latest label in a value. Why: labels can occur inside expressions.
@@ -28,14 +29,6 @@ LATEST_RUNNER = re.compile(
 # Example: "${{ matrix.os }}".
 MATRIX_REFERENCE = re.compile(
     r"""\$\{\{ \s* matrix\. (?P<axis>[\w-]+) \s* \}\}""", re.VERBOSE
-)
-# What: the known conditional JSON matrix. Why: both branches need checking.
-# Example: a pull-request choice between two quoted JSON lists.
-JSON_MATRIX = re.compile(
-    r"""\$\{\{ \s* fromJSON\( \s* github\.event_name \s* == \s*
-        'pull_request' \s* && \s* '(?P<first>\[[^']*\])' \s* \|\| \s*
-        '(?P<second>\[[^']*\])' \s* \) \s* \}\}""",
-    re.VERBOSE,
 )
 
 
@@ -60,26 +53,23 @@ def _values(value: object) -> list[object]:
 
 
 def _matrix_labels(path: Path, job: dict, runner: str, axis: str) -> list:
-    """Resolve the supported matrix forms or reject unknown runner labels."""
+    """Resolve the runner of every matrix row, in pull request and other runs."""
     matrix = job.get("strategy", {}).get("matrix", {})
-    assert isinstance(matrix, dict), f"{path}: {matrix} (for {runner})"
-    labels = matrix.get(axis, [])
-    if isinstance(labels, str) and (match := JSON_MATRIX.fullmatch(labels)):
-        try:
-            first = json.loads(match.group("first"))
-            second = json.loads(match.group("second"))
-        except json.JSONDecodeError:
-            raise AssertionError(f"{path}: {labels}") from None
-        assert isinstance(first, list) and isinstance(second, list), f"{path}: {labels}"
-        labels = first + second
-    assert isinstance(labels, list), f"{path}: {labels} (for {runner})"
+    context = f"{path}: {matrix} (for {runner})"
+    assert isinstance(matrix, dict), context
     include = matrix.get("include", [])
-    assert isinstance(include, list), f"{path}: {include} (for {runner})"
-    for entry in include:
-        assert isinstance(entry, dict), f"{path}: {entry} (for {runner})"
-        assert axis in matrix or axis in entry, f"{path}: {entry} (for {runner})"
-        if axis in entry:
-            labels = labels + [entry[axis]]
+    assert isinstance(include, list), context
+    assert all(isinstance(entry, dict) for entry in include), context
+    labels = []
+    for event in ("pull_request", "push"):
+        try:
+            rows = expand_ci_matrix(job, event)
+        except (AssertionError, ValueError) as error:
+            raise AssertionError(f"{context}: {error}") from error
+        assert rows, context
+        for row in rows:
+            assert axis in row, f"{context}: {row}"
+            labels.append(row[axis])
     return labels
 
 
@@ -92,6 +82,11 @@ def _check_runners(path: Path) -> None:
 
     for job in document.get("jobs", {}).values():
         if "runs-on" not in job and "uses" in job:
+            # A caller's matrix can supply the called workflow's runner, so
+            # reject floating labels there too.
+            for value in _values(job.get("strategy", {}).get("matrix")):
+                if isinstance(value, str):
+                    assert "-latest" not in value.lower(), f"{path}: {value}"
             continue
         runner = job.get("runs-on")
         labels = runner
@@ -172,7 +167,16 @@ BAD_JSON = FROM_JSON.replace('\'["ubuntu-26.04", "windows-2025"]\'', "inputs.run
         "runs-on: ${{ matrix.os }}\nstrategy:\n  matrix:\n"
         "    os: [ubuntu-26.04]\n    include: [{arch: arm64}]",
         f"runs-on: ${{{{ matrix.os }}}}\nstrategy:\n  matrix:\n    os: {FROM_JSON}",
+        f"runs-on: ${{{{ matrix.os }}}}\nstrategy:\n  matrix:\n    os: "
+        f"{FROM_JSON.replace('fromJSON(', 'fromJSON( ').replace(')', ' )')}",
+        "runs-on: ${{ matrix.os }}\nstrategy:\n  matrix:\n"
+        '    python: ["3.13"]\n    include: [{os: ubuntu-26.04}]',
         "uses: owner/repo/.github/workflows/build.yml@abc",
+        "uses: ./.github/workflows/build.yml\nstrategy:\n  matrix:\n"
+        "    os: [ubuntu-26.04]",
+        "uses: ./.github/workflows/build.yml\nstrategy:\n"
+        "  fail-fast: ${{ !endsWith(github.ref_name, '-latest') }}\n"
+        "  matrix:\n    os: [ubuntu-26.04]",
         "runs-on: ubuntu-26.04\nsteps:\n  - run: echo fork-latest",
     ],
 )
@@ -195,6 +199,8 @@ def test_accepts_pinned_workflow(tmp_path: Path, job: str) -> None:
             "ubuntu-latest",
         ),
         ("runs-on: macos-latest-xlarge", "macos-latest-xlarge"),
+        ("runs-on: macos-15-latest", "macos-15-latest"),
+        ("runs-on: ubuntu-24.04-latest", "ubuntu-24.04-latest"),
         ("runs-on: self-hosted", "self-hosted"),
         (
             "runs-on: ${{ matrix.os }}\nstrategy:\n  matrix:\n"
@@ -253,6 +259,59 @@ def test_accepts_pinned_workflow(tmp_path: Path, job: str) -> None:
         (
             f"runs-on: ${{{{ matrix.os }}}}\nstrategy:\n  matrix:\n    os: {BAD_JSON}",
             "inputs.runners",
+        ),
+        (
+            "runs-on: ${{ matrix.os }}\nstrategy:\n  matrix:\n"
+            '    python: ["3.13"]\n'
+            '    include: [{os: ubuntu-26.04, python: "3.14"}]',
+            "{'python': '3.13'}",
+        ),
+        (
+            "runs-on: ${{ matrix.os }}\nstrategy:\n  matrix:\n"
+            '    os: [ubuntu-26.04]\n    python: ["3.13"]\n'
+            '    include: [{python: "3.14"}]',
+            "{'python': '3.14'}",
+        ),
+        (
+            f"runs-on: ${{{{ matrix.os }}}}\nstrategy:\n  matrix:\n    os: "
+            f"{FROM_JSON.replace('["ubuntu-26.04"]', '[]')}",
+            "[]",
+        ),
+        (
+            f"runs-on: ${{{{ matrix.os }}}}\nstrategy:\n  matrix:\n    os: "
+            f"{FROM_JSON.replace('["ubuntu-26.04", "windows-2025"]', '[]')}",
+            "[]",
+        ),
+        (
+            f"runs-on: ${{{{ matrix.os }}}}\nstrategy:\n  matrix:\n    os: "
+            f"{FROM_JSON.replace('["ubuntu-26.04"]', '[]')}\n"
+            "    include: [{os: ubuntu-26.04}]",
+            "[]",
+        ),
+        (
+            f"runs-on: ${{{{ matrix.os }}}}\nstrategy:\n  matrix:\n    os: "
+            f"{FROM_JSON.replace('["ubuntu-26.04"]', '[bad]')}",
+            "[bad]",
+        ),
+        (
+            "runs-on: ${{ matrix.os }}\nstrategy:\n  matrix:\n"
+            "    os: [ubuntu-26.04]\n    include: [null]",
+            "None",
+        ),
+        (
+            "uses: ./.github/workflows/build.yml\nstrategy:\n  matrix:\n"
+            "    os: [linux-gpu-latest]",
+            "linux-gpu-latest",
+        ),
+        (
+            "uses: ./.github/workflows/build.yml\nstrategy:\n  matrix:\n"
+            "    include: [{runner: linux-gpu-latest}]",
+            "linux-gpu-latest",
+        ),
+        (
+            "uses: ./.github/workflows/build.yml\nstrategy:\n  matrix:\n"
+            "    os: ${{ fromJSON('[\"linux-gpu-latest\"]') }}",
+            "linux-gpu-latest",
         ),
         ("runs-on:\n  group: hosted", "group"),
         ("name: missing runner", "None"),

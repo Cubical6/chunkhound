@@ -21,9 +21,14 @@ FULL_EVENTS = ("schedule", "workflow_dispatch", "merge_group")
 LINUX = "ubuntu-26.04"
 MACOS = "macos-26"
 WINDOWS = "windows-2025"
+
+# What: a conditional JSON matrix. Why: both event branches need checking.
+# Example: fromJSON( github.event_name == 'pull_request' && '[1]' || '[2]' ).
 OS_BY_EVENT = re.compile(
-    r"\$\{\{\s*fromJSON\(github\.event_name == 'pull_request'"
-    r" && '([^']+)' \|\| '([^']+)'\)\s*\}\}"
+    r"""\$\{\{ \s* fromJSON\( \s* github\.event_name \s* == \s*
+        'pull_request' \s* && \s* '([^']+)' \s* \|\| \s*
+        '([^']+)' \s* \) \s* \}\}""",
+    re.VERBOSE,
 )
 
 
@@ -128,14 +133,10 @@ def _job_runs(
 
 def _axis(values: Any, event: str) -> list[Any]:
     """Resolve a literal axis or an event-dependent choice of runner lists."""
-    if isinstance(values, list):
-        return values
-    match = OS_BY_EVENT.fullmatch(values) if isinstance(values, str) else None
-    if match is None:
-        raise AssertionError(f"Unsupported matrix axis: {values!r}")
-    decoded = json.loads(match[1 if event == "pull_request" else 2])
-    assert isinstance(decoded, list), decoded
-    return decoded
+    if isinstance(values, str) and (match := OS_BY_EVENT.fullmatch(values)):
+        values = json.loads(match[1 if event == "pull_request" else 2])
+    assert isinstance(values, list) and values, f"Unsupported matrix axis: {values!r}"
+    return values
 
 
 def expand_ci_matrix(job: dict[str, Any], event: str) -> list[dict[str, Any]]:
