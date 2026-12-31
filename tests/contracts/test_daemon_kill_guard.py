@@ -1147,8 +1147,11 @@ async def test_late_connect_cannot_rebuild_after_drain(
                 DatabaseTemporarilyUnavailableError, match="shutting down"
             ):
                 await asyncio.wait_for(connect, _TIMEOUT)
-        conn = db.connection
-        assert conn is not None
+        assert not db.is_connected
+    finally:
+        await asyncio.wait_for(asyncio.to_thread(db.close), _TIMEOUT)
+
+    with duckdb.connect(str(db_path)) as conn:
         assert conn.execute("SELECT id, path FROM files").fetchall() == [
             (10, "keep.py")
         ]
@@ -1159,5 +1162,10 @@ async def test_late_connect_cannot_rebuild_after_drain(
             ).fetchall()
             == []
         )
-    finally:
-        await asyncio.wait_for(asyncio.to_thread(db.close), _TIMEOUT)
+        assert (
+            conn.execute(
+                "SELECT table_name FROM information_schema.tables "
+                "WHERE table_name = 'schema_version'"
+            ).fetchall()
+            == []
+        )
