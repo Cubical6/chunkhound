@@ -42,7 +42,11 @@ from chunkhound.services.research.shared.validation import (
     validate_research_prerequisites,
 )
 from chunkhound.services.vector_cache import VectorCache
-from chunkhound.utils.path_scope import WARNING_PREFIX, validate_path_scope
+from chunkhound.utils.path_scope import (
+    WARNING_PREFIX,
+    PathScopeNoticeError,
+    validate_path_scope,
+)
 
 # Response size limits (tokens)
 MAX_RESPONSE_TOKENS = 20000
@@ -745,8 +749,7 @@ async def _check_index_scope(
                 services, path, before, embedding_manager
             )
             if warnings:
-                notices = "\n".join(warnings)
-                raise ValueError(f"{error}\n\n{notices}") from error
+                raise PathScopeNoticeError(str(error), warnings) from error
         raise
     return before, warning
 

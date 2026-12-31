@@ -13,6 +13,29 @@ from chunkhound.utils.path_filter import normalize_path_filter, path_matches_fil
 WARNING_PREFIX = "> **Warning:** "
 
 
+class PathScopeNoticeError(ValueError):
+    """Keep diagnostic notices separate from the original path error."""
+
+    def __init__(self, message: str, notices: list[str]) -> None:
+        self.message = message
+        self.notices = tuple(notices)
+        super().__init__(self._with_notices(self.notices))
+
+    def plain_text(self) -> str:
+        """Render the original error with its notices in terminal form."""
+        return self._with_notices(
+            notice.removeprefix(WARNING_PREFIX) for notice in self.notices
+        )
+
+    def _with_notices(self, notices: Iterable[str]) -> str:
+        """Append notices without rewriting the error itself."""
+        return self.message + "\n\n" + "\n".join(notices)
+
+
+# MCP serializes the class name as the public error type.
+PathScopeNoticeError.__name__ = "ValueError"
+
+
 class PathScope(NamedTuple):
     matching_files: int
     repositories: set[str]

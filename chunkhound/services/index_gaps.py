@@ -449,7 +449,7 @@ def index_gap_warnings(
     *,
     indexed_hits: bool = False,
 ) -> list[str]:
-    """Report the union of observed causes, counting each path only once."""
+    """Report each observed cause, preferring stored failures over live failures."""
     observations = (before, after) if after is not None else (before,)
     warnings = []
     scan_failed = any(item.state.last_scan_failed for item in observations)
@@ -481,7 +481,6 @@ def index_gap_warnings(
     parse: set[str] = set().union(*(item.parse_failures for item in observations))
     incomplete: set[str] = set().union(*(item.incomplete_data for item in observations))
     live: set[str] = set().union(*(item.live_failures for item in observations))
-    incomplete -= parse
     live -= parse | incomplete
     if parse:
         verb = "is" if len(parse) == 1 else "are"

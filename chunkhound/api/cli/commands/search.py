@@ -17,7 +17,7 @@ from chunkhound.services.index_gaps import (
     finish_index_gap_check,
     has_indexed_hits,
 )
-from chunkhound.utils.path_scope import WARNING_PREFIX
+from chunkhound.utils.path_scope import WARNING_PREFIX, PathScopeNoticeError
 
 from ..utils.rich_output import RichOutputFormatter
 
@@ -182,16 +182,13 @@ async def search_command(args: argparse.Namespace, config: Config) -> None:
         # Format and display results
         _format_search_results(formatter, result_dict, args.query, args.regex)
 
-    except Exception as e:
-        raw_message = str(e)
-        message = "".join(
-            line.removeprefix(WARNING_PREFIX)
-            for line in raw_message.splitlines(keepends=True)
-        )
-        formatter.error(f"Search failed: {message}")
+    except PathScopeNoticeError as e:
         # The traceback would repeat the raw MCP-formatted notices on stderr.
-        if message == raw_message:
-            logger.exception("Full error details:")
+        formatter.error(f"Search failed: {e.plain_text()}")
+        sys.exit(1)
+    except Exception as e:
+        formatter.error(f"Search failed: {str(e)}")
+        logger.exception("Full error details:")
         sys.exit(1)
 
 

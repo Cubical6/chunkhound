@@ -2547,17 +2547,34 @@ _UNKNOWN_STARTUP = IndexGapSnapshot(IndexGapState(started_empty=None), has_chunk
             id="scan-failed-after",
         ),
         pytest.param(
-            IndexGapSnapshot(IndexGapState(), has_chunks=True, parse_failures={"bad.py"}, incomplete_data={"bad.py"}),
-            None, [f"{PARSE}: `bad.py`."], id="parse-before-incomplete",
+            IndexGapSnapshot(
+                IndexGapState(), has_chunks=True, parse_failures={"bad.py"}
+            ),
+            IndexGapSnapshot(
+                IndexGapState(), has_chunks=True, incomplete_data={"bad.py"}
+            ),
+            [
+                f"{PARSE}: `bad.py`.",
+                f"{INCOMPLETE} and may be missing or outdated: `bad.py`.",
+            ],
+            id="parse-then-incomplete",
         ),
         pytest.param(
             IndexGapSnapshot(IndexGapState(), has_chunks=True, incomplete_data={"bad.py"}, live_failures={"bad.py"}),
             None, [f"{INCOMPLETE} and may be missing or outdated: `bad.py`."], id="incomplete-before-live",
         ),
         pytest.param(
-            IndexGapSnapshot(IndexGapState(), has_chunks=True, incomplete_data={"bad.py"}),
-            IndexGapSnapshot(IndexGapState(), has_chunks=True, parse_failures={"bad.py"}),
-            [f"{PARSE}: `bad.py`."], id="incomplete-then-parse",
+            IndexGapSnapshot(
+                IndexGapState(), has_chunks=True, incomplete_data={"bad.py"}
+            ),
+            IndexGapSnapshot(
+                IndexGapState(), has_chunks=True, parse_failures={"bad.py"}
+            ),
+            [
+                f"{PARSE}: `bad.py`.",
+                f"{INCOMPLETE} and may be missing or outdated: `bad.py`.",
+            ],
+            id="incomplete-then-parse",
         ),
         pytest.param(
             IndexGapSnapshot(IndexGapState(), has_chunks=True, live_failures={"bad.py"}),
