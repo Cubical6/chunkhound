@@ -451,9 +451,7 @@ class RealtimeIndexingService(RealtimeStartupMixin, RealtimePipelineMixin):
                     # record the failure for status and leave ``rust_consumer``
                     # as None, which makes
                     # every producer path fall back to the Python queue.
-                    self._rust_consumer_start_error = (
-                        str(error) or type(error).__name__
-                    )
+                    self._rust_consumer_start_error = str(error) or type(error).__name__
                     logger.warning(
                         "realtime rust consumer unavailable, "
                         f"falling back to python consumer: {error}"
