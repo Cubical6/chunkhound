@@ -21,6 +21,7 @@ from collections.abc import Callable, Collection, Iterator
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
+from weakref import ref
 
 import duckdb
 from loguru import logger
@@ -70,6 +71,17 @@ from chunkhound.utils.windows_constants import (
     WINDOWS_FILE_HANDLE_DELAY,
     _unlink_compacted,
 )
+
+
+def _close_after_failed_open(close: Callable[[], None]) -> None:
+    """Log a secondary close failure without masking the open error."""
+    try:
+        close()
+    except BaseException as error:
+        with suppress(BaseException):
+            logger.warning(
+                "Failed to close DuckDB connection after open failed: {}", error
+            )
 
 
 def _atomic_replace(src: Path | str, dst: Path | str) -> None:
@@ -327,10 +339,13 @@ class DuckDBProvider(SerialDatabaseProvider):
             read_only=self._connection_manager.is_read_only,
         )
 
-        # Load required extensions
-        conn.execute("INSTALL vss")
-        conn.execute("LOAD vss")
-        conn.execute("SET hnsw_enable_experimental_persistence = true")
+        try:
+            conn.execute("INSTALL vss")
+            conn.execute("LOAD vss")
+            conn.execute("SET hnsw_enable_experimental_persistence = true")
+        except BaseException:
+            _close_after_failed_open(conn.close)
+            raise
 
         logger.debug(
             f"Created new DuckDB connection in executor thread {threading.get_ident()}"
@@ -415,16 +430,26 @@ class DuckDBProvider(SerialDatabaseProvider):
                 allow_claim_if_missing=False,
             )
 
-            # Initialize connection manager FIRST - this handles WAL validation
-            self._connection_manager.connect()
+            had_manager_connection = self._connection_manager.is_connected
+            try:
+                self._connection_manager.connect()
+            except BaseException:
+                # Keep an already-open provider visible to daemon cleanup.
+                if not had_manager_connection:
+                    self._release_failed_manager_open()
+                raise
 
-            # The parent opens the executor's connection
             try:
                 super()._open()
-            except BaseException:
-                # Release the half-open connection, so a retry starts clean
-                # and a failed open does not keep holding the database file.
-                self._connection_manager.disconnect(skip_checkpoint=True)
+            except BaseException as error:
+                self._release_failed_manager_open()
+                if (
+                    isinstance(error, DatabaseOperationTimeoutError)
+                    and not self._is_in_memory_open()
+                ):
+                    # If shutdown has stopped admission, it owns handle cleanup.
+                    with suppress(RuntimeError):
+                        self._executor._db_executor.submit(self._release_timed_out_open)
                 raise
 
         except DatabaseTemporarilyUnavailableError:
@@ -432,6 +457,21 @@ class DuckDBProvider(SerialDatabaseProvider):
         except Exception as e:
             logger.error(f"DuckDB connection failed: {e}")
             raise
+
+    def _is_in_memory_open(self) -> bool:
+        """Identify databases exempt from failed-open handle release."""
+        # Unlike the manager's WAL and checkpoint check, this includes named databases.
+        return str(self.db_path).startswith(":memory:")
+
+    def _release_failed_manager_open(self) -> None:
+        """Release the manager handle and mark the provider disconnected."""
+        manager = self._connection_manager
+        conn = manager.connection
+        try:
+            _close_after_failed_open(lambda: manager.disconnect(skip_checkpoint=True))
+        finally:
+            if manager.connection is conn:
+                manager.connection = None
 
     def ensure_indexed_root_identity(
         self,
@@ -497,8 +537,53 @@ class DuckDBProvider(SerialDatabaseProvider):
             f"be reopened under its original indexed root."
         )
 
-    @work_lock.hold()
     def _executor_connect(self, conn: Any, state: dict[str, Any]) -> None:
+        """Open on the executor and release a failed file-backed connection."""
+        if self._is_in_memory_open():
+            self._executor_connect_guarded(conn, state)
+            return
+
+        transaction_was_active = state["transaction_active"]
+        state.pop("connect_handle", None)
+        try:
+            # Admission itself can fail after the executor has opened the file.
+            self._executor_connect_guarded(conn, state)
+        except BaseException:
+            # A forced open must not roll back a caller's existing transaction.
+            if not transaction_was_active:
+                self._release_failed_executor_open(state)
+            raise
+
+        state["connect_handle"] = ref(_executor_local.connection)
+
+    def _release_timed_out_open(self) -> None:
+        """Release a late open without displacing another owner."""
+        state = getattr(_executor_local, "state", None)
+        if state is None:
+            return
+
+        opened = state.pop("connect_handle", None)
+        if opened is None or state["transaction_active"]:
+            return
+
+        conn = getattr(_executor_local, "connection", None)
+        # Compaction may have replaced the handle between open and release.
+        if conn is not None and conn is opened():
+            self._release_failed_executor_open(state)
+
+    def _release_failed_executor_open(self, state: dict[str, Any]) -> None:
+        """Close the live executor handle and discard its transaction state."""
+        conn = getattr(_executor_local, "connection", None)
+        try:
+            if conn is not None:
+                _close_after_failed_open(conn.close)
+        finally:
+            if hasattr(_executor_local, "connection"):
+                del _executor_local.connection
+            state["transaction_active"] = False
+
+    @work_lock.hold()
+    def _executor_connect_guarded(self, conn: Any, state: dict[str, Any]) -> None:
         """Executor method for connect - runs in DB thread.
 
         Note: The connection is already created by _get_thread_local_connection,

@@ -53,6 +53,7 @@ wrote it.
 
 ## Fixed
 
+- **Database file free after a failed open** — When ChunkHound cannot open its database, or the open finishes only after the caller stopped waiting, it now releases the file at once. Another process can then open the database while the first one keeps running, and a later retry starts with a clean open.
 - **Complete and verified import evidence in research** — `code_research` counts the files added through imports over depth exploration and gap detection together, so new Composer and index hits stay within one `import_resolution_max_files`. Imports of a file found only in gap detection come along as extra evidence, whatever the order of the import statements. Only files indexed as PHP can declare an imported class, and an unreadable file that may declare it prevents a wrong match. An imported file counts as evidence only when its indexed code was read at its own place, not when the same text stands in a comment or string elsewhere, and a file with escaped quotes or line breaks in an SQL string is no longer left out.
 - **Numbers inside code in research answers** — `code_research` no longer changes or reorders numbers such as `$items[2][1]` in code, or in file names in the sources list, when it numbers its citations.
 - **Imports of Drupal files from any working directory** — `code_research` also follows the imports of `.module`, `.inc` and similar files when ChunkHound runs outside the project directory, such as in a shared server.
