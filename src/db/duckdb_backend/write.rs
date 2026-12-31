@@ -5,7 +5,7 @@ use std::time::Instant;
 use duckdb::Connection;
 
 use super::keep_chunks::{delete_unmatched_chunks, match_kept_chunks, update_kept_chunks};
-use super::DuckDbHnswBackend;
+use super::{placeholders, DuckDbHnswBackend};
 use crate::cancellation::StopToken;
 use crate::error::DbError;
 use crate::types::{BatchResult, ChunkRecord, DbWriterBatch, FileRecord};
@@ -17,10 +17,10 @@ struct BatchInner {
 }
 
 impl DuckDbHnswBackend {
-    /// Batch size for path-based DELETE operations (delete_paths, pre_delete_for_upsert).
-    /// 500 paths per batch balances SQL round-trip overhead vs memory usage for IN-list
-    /// parameter binding.
-    pub(crate) const DELETE_BATCH: usize = 500;
+    /// Batch size for IN-list bind parameters, shared by reads and writes
+    /// (delete_paths, pre_delete_for_upsert, read_file_chunks). 500 per batch
+    /// balances SQL round-trip overhead vs memory usage for IN-list binding.
+    pub(crate) const IN_LIST_BATCH: usize = 500;
 
     fn collect_dims_and_count(batch: &DbWriterBatch) -> (HashSet<u32>, usize) {
         let mut dims = HashSet::new();
@@ -271,6 +271,33 @@ impl DuckDbHnswBackend {
         Ok(total)
     }
 
+    /// Delete the chunks selected by `chunk_where` (a WHERE fragment against
+    /// the `chunks` table, e.g. `file_id IN (?)`) together with their
+    /// embedding rows in every known dimension table. Embeddings go first:
+    /// embeddings_N has no FK to chunks, so deleting chunks first would
+    /// leave ghost embedding rows. `params` binds both statements (the same
+    /// placeholders appear in each).
+    fn delete_chunks_and_embeddings(
+        conn: &Connection,
+        emb_tables: &[(String, u32)],
+        chunk_where: &str,
+        params: Vec<duckdb::types::Value>,
+    ) -> Result<(), DbError> {
+        for (table_name, _dims) in emb_tables {
+            conn.execute(
+                &format!(
+                    "DELETE FROM \"{table_name}\" WHERE chunk_id IN (SELECT id FROM chunks WHERE {chunk_where})"
+                ),
+                duckdb::params_from_iter(params.clone()),
+            )?;
+        }
+        conn.execute(
+            &format!("DELETE FROM chunks WHERE {chunk_where}"),
+            duckdb::params_from_iter(params),
+        )?;
+        Ok(())
+    }
+
     // delete_paths (explicit path removals from the caller) run outside the transaction
     // to avoid the DuckDB limitation where ON CONFLICT DO UPDATE on a FK parent row
     // is rejected inside an explicit transaction even after child rows are deleted.
@@ -312,29 +339,18 @@ impl DuckDbHnswBackend {
         // with each other (no ghost emb rows if the process crashes mid-batch).
         conn.execute_batch("BEGIN")?;
         let result = (|| -> Result<(), DbError> {
-            for batch in paths.chunks(Self::DELETE_BATCH) {
+            for batch in paths.chunks(Self::IN_LIST_BATCH) {
                 stop.check()?;
-                let ph = std::iter::repeat_n("?", batch.len())
-                    .collect::<Vec<_>>()
-                    .join(",");
+                let ph = placeholders(batch.len());
                 let params: Vec<duckdb::types::Value> = batch
                     .iter()
                     .map(|p| duckdb::types::Value::Text(p.clone()))
                     .collect();
-                let chunk_subquery = format!(
-                    "SELECT id FROM chunks WHERE file_id IN (SELECT id FROM files WHERE path IN ({ph}))"
-                );
-                for (table_name, _dims) in &emb_tables {
-                    conn.execute(
-                        &format!(
-                            "DELETE FROM \"{table_name}\" WHERE chunk_id IN ({chunk_subquery})"
-                        ),
-                        duckdb::params_from_iter(params.clone()),
-                    )?;
-                }
-                conn.execute(
-                    &format!("DELETE FROM chunks WHERE file_id IN (SELECT id FROM files WHERE path IN ({ph}))"),
-                    duckdb::params_from_iter(params),
+                Self::delete_chunks_and_embeddings(
+                    conn,
+                    &emb_tables,
+                    &format!("file_id IN (SELECT id FROM files WHERE path IN ({ph}))"),
+                    params,
                 )?;
             }
             Ok(())
@@ -354,11 +370,9 @@ impl DuckDbHnswBackend {
         // would still see the (not-yet-committed) chunks referencing the file and
         // reject the DELETE with a FK constraint error.
         let mut removed = 0u64;
-        for batch in paths.chunks(Self::DELETE_BATCH) {
+        for batch in paths.chunks(Self::IN_LIST_BATCH) {
             stop.check()?;
-            let ph = std::iter::repeat_n("?", batch.len())
-                .collect::<Vec<_>>()
-                .join(",");
+            let ph = placeholders(batch.len());
             let params: Vec<duckdb::types::Value> = batch
                 .iter()
                 .map(|p| duckdb::types::Value::Text(p.clone()))
@@ -385,6 +399,7 @@ impl DuckDbHnswBackend {
     //     The dirty UPDATE runs *before* the chunk DELETEs in this transaction so we
     //     do not trip DuckDB's FK check (UPDATE on files after deleting child chunks
     //     in the same txn is rejected). Successful upsert_file overwrites the NULLs.
+    //     In chunk-diff mode, only listed chunks can be deleted or matched again.
     //
     // (b) delete_paths (handled in Step 0a): files ARE removed from the DB.  If the process
     //     crashes after delete_paths commits but before the write transaction below commits,
@@ -396,21 +411,31 @@ impl DuckDbHnswBackend {
         batch: &DbWriterBatch,
         known_dims: &HashSet<u32>,
     ) -> Result<(), DbError> {
+        // Files split into two write modes:
+        //  - bulk (`replaced_chunk_ids == None`): match against all stored
+        //    chunks and delete the unmatched rows with their embeddings.
+        //  - chunk diff (`replaced_chunk_ids == Some(ids)`): only listed
+        //    chunks can be matched or deleted; unlisted rows stay untouched.
+        let legacy: Vec<&FileRecord> = batch
+            .files
+            .iter()
+            .filter(|f| f.replaced_chunk_ids.is_none())
+            .collect();
+        let chunk_diff: Vec<&FileRecord> = batch
+            .files
+            .iter()
+            .filter(|f| f.replaced_chunk_ids.is_some())
+            .collect();
+
         // Verify each candidate id still points at the same path before trusting it — a
         // stale id (e.g. the diff snapshot outliving a concurrent delete/rename) must fall
         // back to the path-keyed path below instead of dirtying/deleting an unrelated
         // file's row. Mirrors upsert_file's `id = ? AND path = ?` fast-path guard.
-        let candidate_ids: Vec<i64> = batch
-            .files
-            .iter()
-            .filter_map(|f| f.existing_file_id)
-            .collect();
+        let candidate_ids: Vec<i64> = legacy.iter().filter_map(|f| f.existing_file_id).collect();
         let mut id_to_path: HashMap<i64, String> = HashMap::new();
-        if !candidate_ids.is_empty() {
-            let ph = std::iter::repeat_n("?", candidate_ids.len())
-                .collect::<Vec<_>>()
-                .join(",");
-            let params: Vec<duckdb::types::Value> = candidate_ids
+        for batch in candidate_ids.chunks(Self::IN_LIST_BATCH) {
+            let ph = placeholders(batch.len());
+            let params: Vec<duckdb::types::Value> = batch
                 .iter()
                 .map(|&id| duckdb::types::Value::BigInt(id))
                 .collect();
@@ -425,16 +450,14 @@ impl DuckDbHnswBackend {
             id_to_path.extend(rows);
         }
 
-        let by_id: Vec<i64> = batch
-            .files
+        let by_id: Vec<i64> = legacy
             .iter()
             .filter_map(|f| {
                 f.existing_file_id
                     .filter(|id| id_to_path.get(id) == Some(&f.path))
             })
             .collect();
-        let by_path: Vec<String> = batch
-            .files
+        let by_path: Vec<String> = legacy
             .iter()
             .filter(|f| match f.existing_file_id {
                 None => true,
@@ -443,7 +466,42 @@ impl DuckDbHnswBackend {
             .map(|f| f.path.clone())
             .collect();
 
-        if by_id.is_empty() && by_path.is_empty() {
+        // Chunk-diff files: resolve their current row by path so the dirty
+        // marker and the targeted chunk deletes always hit the row
+        // `upsert_file` will update. A file with no row yet (new file) has no
+        // chunks to delete; its `replaced_chunk_ids` is empty in practice and
+        // anything stale resolves to nothing.
+        let mut diff_row_ids: HashMap<String, i64> = HashMap::new();
+        if !chunk_diff.is_empty() {
+            let paths: Vec<String> = chunk_diff.iter().map(|f| f.path.clone()).collect();
+            for batch in paths.chunks(Self::IN_LIST_BATCH) {
+                let ph = placeholders(batch.len());
+                let params: Vec<duckdb::types::Value> = batch
+                    .iter()
+                    .map(|p| duckdb::types::Value::Text(p.clone()))
+                    .collect();
+                let mut stmt =
+                    conn.prepare(&format!("SELECT id, path FROM files WHERE path IN ({ph})"))?;
+                let rows = stmt
+                    .query_map(duckdb::params_from_iter(params), |r| {
+                        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(DbError::DuckDb)?;
+                for (id, path) in rows {
+                    diff_row_ids.insert(path, id);
+                }
+            }
+        }
+        let diff_dirty_ids: Vec<i64> = chunk_diff
+            .iter()
+            .filter_map(|f| diff_row_ids.get(&f.path).copied())
+            .collect();
+        // `diff_dirty_ids` is non-empty whenever any chunk-diff file has a
+        // row, so it alone covers the chunk-diff dirty-marker work.
+        let has_work = !by_id.is_empty() || !by_path.is_empty() || !diff_dirty_ids.is_empty();
+
+        if !has_work {
             return Ok(());
         }
 
@@ -459,9 +517,7 @@ impl DuckDbHnswBackend {
                 .flatten()
                 .collect();
             if !by_id.is_empty() {
-                let ph = std::iter::repeat_n("?", by_id.len())
-                    .collect::<Vec<_>>()
-                    .join(",");
+                let ph = placeholders(by_id.len());
                 let params: Vec<duckdb::types::Value> = by_id
                     .iter()
                     .map(|&id| duckdb::types::Value::BigInt(id))
@@ -483,9 +539,7 @@ impl DuckDbHnswBackend {
                 )?;
             }
             if !by_path.is_empty() {
-                let ph = std::iter::repeat_n("?", by_path.len())
-                    .collect::<Vec<_>>()
-                    .join(",");
+                let ph = placeholders(by_path.len());
                 let params: Vec<duckdb::types::Value> = by_path
                     .iter()
                     .map(|p| duckdb::types::Value::Text(p.clone()))
@@ -504,6 +558,63 @@ impl DuckDbHnswBackend {
                     &emb_tables,
                     &kept_ids,
                 )?;
+            }
+            // Chunk-diff files: dirty marker first (same crash-consistency
+            // contract as comment (a): a crash before the write transaction
+            // leaves mtime/hash NULL so the next incremental run reprocesses
+            // the file and re-inserts whatever chunks are missing), then
+            // delete only the unmatched listed chunks for that file row.
+            for batch in diff_dirty_ids.chunks(Self::IN_LIST_BATCH) {
+                let ph = placeholders(batch.len());
+                let params: Vec<duckdb::types::Value> = batch
+                    .iter()
+                    .map(|&id| duckdb::types::Value::BigInt(id))
+                    .collect();
+                conn.execute(
+                    &format!(
+                        "UPDATE files SET modified_time = NULL, content_hash = NULL \
+                         WHERE id IN ({ph})"
+                    ),
+                    duckdb::params_from_iter(params),
+                )?;
+            }
+            // `chunk_diff` was filtered to `Some(replaced_chunk_ids)` above;
+            // filter_map carries the ids alongside so no dead branch remains.
+            for (file, ids) in chunk_diff
+                .iter()
+                .filter_map(|f| f.replaced_chunk_ids.as_ref().map(|ids| (f, ids)))
+            {
+                let Some(&file_id) = diff_row_ids.get(&file.path) else {
+                    // No existing row (new file): normally `ids` is empty
+                    // and there is nothing to delete. Non-empty ids here
+                    // mean the plan referenced chunks of a row that is gone
+                    // (stale baseline) — warn instead of dropping silently.
+                    if !ids.is_empty() {
+                        log::warn!(
+                            "chunk-diff file '{}' has no existing row; dropping {} replaced chunk id(s)",
+                            file.path,
+                            ids.len()
+                        );
+                    }
+                    continue;
+                };
+                if ids.is_empty() {
+                    continue;
+                }
+                for batch_ids in ids.chunks(Self::IN_LIST_BATCH) {
+                    let ph = placeholders(batch_ids.len());
+                    let mut params: Vec<duckdb::types::Value> =
+                        Vec::with_capacity(batch_ids.len() + 1);
+                    params.push(duckdb::types::Value::BigInt(file_id));
+                    params.extend(batch_ids.iter().map(|&id| duckdb::types::Value::BigInt(id)));
+                    delete_unmatched_chunks(
+                        conn,
+                        &format!("file_id = ? AND id IN ({ph})"),
+                        params,
+                        &emb_tables,
+                        &kept_ids,
+                    )?;
+                }
             }
             Ok(())
         })();
@@ -526,7 +637,7 @@ impl DuckDbHnswBackend {
         batch: &DbWriterBatch,
         insert_batch_size: usize,
     ) -> Result<BatchInner, DbError> {
-        // Only matched rows survived preparation, so no embedding lookup is needed here.
+        // Only matched candidates survived preparation, so no embedding lookup is needed here.
         let kept = match_kept_chunks(conn, batch, None)?;
 
         // Upsert files → collect file_ids
@@ -837,6 +948,7 @@ mod upsert_tests {
                 content_hash: Some("abc".into()),
                 language: Some("python".into()),
                 skip_reason: None,
+                replaced_chunk_ids: None,
                 chunks: vec![],
             }],
             delete_paths: vec![],
@@ -854,6 +966,7 @@ mod upsert_tests {
                 content_hash: Some("def".into()),
                 language: Some("python".into()),
                 skip_reason: None,
+                replaced_chunk_ids: None,
                 chunks: vec![],
             }],
             delete_paths: vec![],
@@ -900,6 +1013,7 @@ mod upsert_tests {
                     content_hash: Some("abc".into()),
                     language: Some("python".into()),
                     skip_reason: None,
+                    replaced_chunk_ids: None,
                     chunks: vec![],
                 },
                 crate::types::FileRecord {
@@ -910,6 +1024,7 @@ mod upsert_tests {
                     content_hash: Some("xyz".into()),
                     language: Some("python".into()),
                     skip_reason: None,
+                    replaced_chunk_ids: None,
                     chunks: vec![],
                 },
             ],
@@ -931,6 +1046,7 @@ mod upsert_tests {
                 content_hash: Some("def".into()),
                 language: Some("python".into()),
                 skip_reason: None,
+                replaced_chunk_ids: None,
                 chunks: vec![],
             }],
             delete_paths: vec![],
@@ -989,6 +1105,7 @@ mod upsert_tests {
                 content_hash: Some("abc123".into()),
                 language: Some("python".into()),
                 skip_reason: None,
+                replaced_chunk_ids: None,
                 chunks: vec![],
             }],
             delete_paths: vec![],
@@ -1342,6 +1459,765 @@ mod delete_tests {
             remaining_paths(&backend),
             vec!["a.py".to_string(), "sub/b.py".to_string()],
             "a rejected prefix must not delete rows"
+        );
+    }
+}
+
+/// Chunk-diff write path: a realtime batch replaces only the
+/// chunk rows the plan marked removed, leaving unchanged chunks and their
+/// embeddings in place. Bulk batches (`replaced_chunk_ids: None`) keep the
+/// legacy replace-all behavior covered by the other suites in this file.
+#[cfg(test)]
+mod chunk_diff_write_tests {
+    use super::*;
+    use crate::db::DbBackend;
+
+    fn chunk_with_dims(code: &str, start_line: i64, emb: f32, dims: usize) -> ChunkRecord {
+        let mut record = chunk(code, start_line, emb);
+        record.embedding = Some(vec![emb; dims]);
+        record
+    }
+
+    fn embedding_chunk_ids(backend: &DuckDbHnswBackend, dims: u32) -> Vec<i64> {
+        let conn = backend.conn_or_err().expect("conn");
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT chunk_id FROM embeddings_{dims} ORDER BY chunk_id"
+            ))
+            .expect("prepare emb");
+        let rows = stmt
+            .query_map([], |r| r.get::<_, i64>(0))
+            .expect("query emb")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("collect emb");
+        rows
+    }
+
+    fn chunk(code: &str, start_line: i64, emb: f32) -> ChunkRecord {
+        ChunkRecord {
+            chunk_type: "function".into(),
+            symbol: Some(format!("fn_{start_line}")),
+            code: code.into(),
+            start_line: Some(start_line),
+            end_line: Some(start_line),
+            start_byte: None,
+            end_byte: None,
+            language: Some("python".into()),
+            metadata: None,
+            embed_context: None,
+            embedding: Some(vec![emb; 4]),
+            provider: Some("test".into()),
+            model: Some("m".into()),
+        }
+    }
+
+    fn file_batch(
+        path: &str,
+        existing_id: Option<i64>,
+        chunks: Vec<ChunkRecord>,
+        replaced: Option<Vec<i64>>,
+    ) -> DbWriterBatch {
+        DbWriterBatch {
+            files: vec![FileRecord {
+                existing_file_id: existing_id,
+                path: path.into(),
+                mtime: Some(1.0),
+                size_bytes: Some(10),
+                content_hash: Some("hash1".into()),
+                language: Some("python".into()),
+                skip_reason: None,
+                replaced_chunk_ids: replaced,
+                chunks,
+            }],
+            delete_paths: vec![],
+        }
+    }
+
+    fn open_backend(db_path: String) -> DuckDbHnswBackend {
+        let mut backend = DuckDbHnswBackend::new(super::super::test_support::config(db_path));
+        backend.open().expect("open");
+        backend
+    }
+
+    fn chunk_rows(backend: &DuckDbHnswBackend) -> Vec<(i64, String)> {
+        let conn = backend.conn_or_err().expect("conn");
+        let mut stmt = conn
+            .prepare("SELECT id, code FROM chunks ORDER BY code")
+            .expect("prepare chunks");
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+            .expect("query chunks")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("collect chunks");
+        rows
+    }
+
+    fn embedding_rows(backend: &DuckDbHnswBackend) -> Vec<(i64, f32)> {
+        let conn = backend.conn_or_err().expect("conn");
+        let mut stmt = conn
+            .prepare("SELECT chunk_id, embedding[1] FROM embeddings_4 ORDER BY chunk_id")
+            .expect("prepare emb");
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, f32>(1)?)))
+            .expect("query emb")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("collect emb");
+        rows
+    }
+
+    fn seed_three_chunks(backend: &mut DuckDbHnswBackend) -> (i64, Vec<i64>) {
+        backend
+            .write_batch(&file_batch(
+                "a.py",
+                None,
+                vec![
+                    chunk("alpha", 1, 1.5),
+                    chunk("beta", 2, 2.5),
+                    chunk("gamma", 3, 3.5),
+                ],
+                None,
+            ))
+            .expect("seed");
+        // Read through the backend's open connection; `read_file_states()`
+        // opens a second raw DuckDB connection to the same file, which Windows
+        // refuses while this connection holds the database open.
+        let conn = backend.conn_or_err().expect("conn");
+        let file_id: i64 = conn
+            .query_row("SELECT id FROM files WHERE path = 'a.py'", [], |r| r.get(0))
+            .expect("file row");
+        let rows = chunk_rows(backend);
+        assert_eq!(rows.len(), 3);
+        let id_of = |code: &str| rows.iter().find(|(_, c)| c == code).unwrap().0;
+        (file_id, vec![id_of("alpha"), id_of("beta"), id_of("gamma")])
+    }
+
+    #[test]
+    fn chunk_diff_replaces_only_listed_chunks_and_keeps_embeddings() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("t.duckdb").to_string_lossy().into_owned();
+        let mut backend = open_backend(db_path);
+        let (file_id, ids) = seed_three_chunks(&mut backend);
+        let (alpha_id, beta_id, gamma_id) = (ids[0], ids[1], ids[2]);
+
+        // Replace only beta with a new chunk delta.
+        let batch = file_batch(
+            "a.py",
+            Some(file_id),
+            vec![chunk("delta", 4, 9.5)],
+            Some(vec![beta_id]),
+        );
+        let result = backend.write_batch(&batch).expect("chunk diff write");
+        assert_eq!(result.chunks_written, 1);
+        assert_eq!(result.embeddings_written, 1);
+
+        let rows = chunk_rows(&backend);
+        let codes: Vec<&str> = rows.iter().map(|(_, c)| c.as_str()).collect();
+        assert_eq!(codes, vec!["alpha", "delta", "gamma"]);
+        // Unchanged chunks keep their original ids and embeddings.
+        assert!(rows.iter().any(|(id, c)| *id == alpha_id && c == "alpha"));
+        assert!(rows.iter().any(|(id, c)| *id == gamma_id && c == "gamma"));
+        let delta_id = rows.iter().find(|(_, c)| c == "delta").unwrap().0;
+        assert!(!rows.iter().any(|(id, _)| *id == beta_id));
+
+        let embs = embedding_rows(&backend);
+        assert_eq!(
+            embs.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            vec![alpha_id, gamma_id, delta_id]
+        );
+        let emb_of = |id: i64| embs.iter().find(|(cid, _)| *cid == id).unwrap().1;
+        assert_eq!(emb_of(alpha_id), 1.5f32);
+        assert_eq!(emb_of(gamma_id), 3.5f32);
+        assert_eq!(emb_of(delta_id), 9.5f32);
+
+        let conn = backend.conn_or_err().expect("conn");
+        let (mtime_is_null, hash): (bool, Option<String>) = conn
+            .query_row(
+                "SELECT modified_time IS NULL, content_hash FROM files WHERE id = ?",
+                [file_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("file row");
+        assert!(
+            !mtime_is_null,
+            "write transaction must rewrite the file row"
+        );
+        assert_eq!(hash.as_deref(), Some("hash1"));
+    }
+
+    #[test]
+    fn chunk_diff_with_no_replaced_ids_adds_without_touching_existing() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("t.duckdb").to_string_lossy().into_owned();
+        let mut backend = open_backend(db_path);
+        let (file_id, ids) = seed_three_chunks(&mut backend);
+
+        let batch = file_batch(
+            "a.py",
+            Some(file_id),
+            vec![chunk("delta", 4, 9.5)],
+            Some(vec![]),
+        );
+        backend.write_batch(&batch).expect("chunk diff add");
+        let rows = chunk_rows(&backend);
+        assert_eq!(
+            rows.iter().map(|(_, c)| c.as_str()).collect::<Vec<_>>(),
+            vec!["alpha", "beta", "delta", "gamma"]
+        );
+        for id in &ids {
+            assert!(rows.iter().any(|(cid, _)| cid == id));
+        }
+        assert_eq!(embedding_rows(&backend).len(), 4);
+    }
+
+    #[test]
+    fn chunk_diff_added_duplicate_keeps_the_unlisted_row_in_place() {
+        for embedding in [Some(vec![1.5; 4]), None] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let db_path = tmp.path().join("t.duckdb").to_string_lossy().into_owned();
+            let mut backend = open_backend(db_path);
+            let alpha = |line| ChunkRecord {
+                embedding: embedding.clone(),
+                ..chunk("alpha", line, 1.5)
+            };
+            let seed = backend
+                .write_batch(&file_batch("a.py", None, vec![alpha(1)], None))
+                .expect("seed alpha");
+            let alpha_id = chunk_rows(&backend)[0].0;
+            let batch = file_batch("a.py", Some(seed.file_ids[0]), vec![alpha(5)], Some(vec![]));
+
+            backend.write_batch(&batch).expect("add duplicate alpha");
+
+            let conn = backend.conn_or_err().expect("conn");
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, start_line FROM chunks WHERE code = 'alpha' ORDER BY start_line",
+                )
+                .expect("prepare alpha rows");
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))
+                .expect("query alpha rows")
+                .collect::<Result<Vec<_>, _>>()
+                .expect("collect alpha rows");
+            assert_eq!(rows.len(), 2, "with vector: {}", embedding.is_some());
+            assert_eq!(rows[0], (alpha_id, 1));
+            assert_eq!(rows[1].1, 5);
+        }
+    }
+
+    #[test]
+    fn chunk_diff_listed_chunk_keeps_id_and_vector_when_moved_without_embedding() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("t.duckdb").to_string_lossy().into_owned();
+        let mut backend = open_backend(db_path);
+        let (file_id, ids) = seed_three_chunks(&mut backend);
+        let beta_id = ids[1];
+        let moved = ChunkRecord {
+            embedding: None,
+            ..chunk("beta", 7, 2.5)
+        };
+        let batch = file_batch("a.py", Some(file_id), vec![moved], Some(vec![beta_id]));
+
+        backend.write_batch(&batch).expect("move beta");
+
+        let conn = backend.conn_or_err().expect("conn");
+        let (id, line, old_vector): (i64, i64, bool) = conn
+            .query_row(
+                "SELECT c.id, c.start_line, e.embedding = '[2.5, 2.5, 2.5, 2.5]'::FLOAT[4]
+                 FROM chunks c JOIN embeddings_4 e ON e.chunk_id = c.id WHERE c.code = 'beta'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .expect("beta row with its embedding");
+        assert_eq!((id, line, old_vector), (beta_id, 7, true));
+        let orphans: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM embeddings_4 e LEFT JOIN chunks c ON c.id = e.chunk_id
+                 WHERE c.id IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .expect("count orphaned embeddings");
+        assert_eq!(orphans, 0);
+    }
+
+    #[test]
+    fn chunk_diff_empty_chunks_and_all_ids_replaced_deletes_everything() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("t.duckdb").to_string_lossy().into_owned();
+        let mut backend = open_backend(db_path);
+        let (file_id, ids) = seed_three_chunks(&mut backend);
+
+        let batch = file_batch("a.py", Some(file_id), vec![], Some(ids));
+        let result = backend.write_batch(&batch).expect("chunk diff clear");
+        assert_eq!(result.chunks_written, 0);
+        assert_eq!(result.embeddings_written, 0);
+        assert!(chunk_rows(&backend).is_empty());
+        assert!(
+            embedding_rows(&backend).is_empty(),
+            "deleted chunk embeddings must not linger"
+        );
+        let conn = backend.conn_or_err().expect("conn");
+        let file_rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM files", [], |r| r.get(0))
+            .expect("file rows");
+        assert_eq!(file_rows, 1);
+    }
+
+    #[test]
+    fn chunk_diff_prepare_only_marks_file_dirty_and_removes_only_listed_chunks() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("t.duckdb").to_string_lossy().into_owned();
+        let mut backend = open_backend(db_path);
+        let (file_id, ids) = seed_three_chunks(&mut backend);
+        let (alpha_id, beta_id, gamma_id) = (ids[0], ids[1], ids[2]);
+
+        let batch = file_batch(
+            "a.py",
+            Some(file_id),
+            vec![chunk("delta", 4, 9.5)],
+            Some(vec![beta_id]),
+        );
+        backend.prepare_write(&batch).expect("prepare");
+
+        // Crash between pre-delete and the write transaction: the file row is
+        // dirty so the next incremental run reprocesses it, the unchanged
+        // chunks survive, and only the removed chunk is gone.
+        let conn = backend.conn_or_err().expect("conn");
+        let (mtime_is_null, hash_is_null): (bool, bool) = conn
+            .query_row(
+                "SELECT modified_time IS NULL, content_hash IS NULL FROM files WHERE id = ?",
+                [file_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("file row");
+        assert!(mtime_is_null && hash_is_null);
+        let rows = chunk_rows(&backend);
+        assert_eq!(
+            rows.iter().map(|(_, c)| c.as_str()).collect::<Vec<_>>(),
+            vec!["alpha", "gamma"]
+        );
+        assert!(rows.iter().any(|(id, _)| *id == alpha_id));
+        assert!(rows.iter().any(|(id, _)| *id == gamma_id));
+        assert!(!rows.iter().any(|(id, _)| *id == beta_id));
+        let embs = embedding_rows(&backend);
+        assert_eq!(
+            embs.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            vec![alpha_id, gamma_id]
+        );
+
+        // Finishing the write completes the replacement.
+        backend.write_batch_incremental(&batch).expect("write");
+        let rows = chunk_rows(&backend);
+        assert_eq!(
+            rows.iter().map(|(_, c)| c.as_str()).collect::<Vec<_>>(),
+            vec!["alpha", "delta", "gamma"]
+        );
+        assert_eq!(embedding_rows(&backend).len(), 3);
+        let conn = backend.conn_or_err().expect("conn");
+        let mtime_is_null: bool = conn
+            .query_row(
+                "SELECT modified_time IS NULL FROM files WHERE id = ?",
+                [file_id],
+                |r| r.get(0),
+            )
+            .expect("file row");
+        assert!(!mtime_is_null);
+    }
+
+    #[test]
+    fn chunk_diff_updates_language_with_existing_chunks() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("t.duckdb").to_string_lossy().into_owned();
+        let mut backend = open_backend(db_path);
+        let (file_id, _ids) = seed_three_chunks(&mut backend);
+
+        let mut batch = file_batch(
+            "a.py",
+            Some(file_id),
+            vec![chunk("delta", 4, 9.5)],
+            Some(vec![]),
+        );
+        batch.files[0].language = Some("rust".into());
+        backend
+            .write_batch(&batch)
+            .expect("chunk-diff upsert must update the language with chunks present");
+
+        let conn = backend.conn_or_err().expect("conn");
+        let (language, size): (Option<String>, Option<i64>) = conn
+            .query_row(
+                "SELECT language, size FROM files WHERE id = ?",
+                [file_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("file row");
+        assert_eq!(language.as_deref(), Some("rust"));
+        assert_eq!(size, Some(10));
+        assert_eq!(chunk_rows(&backend).len(), 4);
+    }
+
+    #[test]
+    fn chunk_diff_fills_null_language_with_or_without_existing_chunks() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("t.duckdb").to_string_lossy().into_owned();
+        let mut backend = open_backend(db_path);
+
+        // a.py: skipped-style row — NULL language, no chunks.
+        let mut seed_a = file_batch("a.py", None, vec![], None);
+        seed_a.files[0].language = None;
+        seed_a.files[0].skip_reason = Some("large_config_file".into());
+        backend.write_batch(&seed_a).expect("seed skipped a.py");
+        // b.py: NULL language but already has a chunk row.
+        let mut seed_b = file_batch("b.py", None, vec![chunk("beta", 1, 2.5)], None);
+        seed_b.files[0].language = None;
+        backend.write_batch(&seed_b).expect("seed b.py");
+
+        let language_of = |backend: &DuckDbHnswBackend, path: &str| -> Option<String> {
+            let conn = backend.conn_or_err().expect("conn");
+            conn.query_row("SELECT language FROM files WHERE path = ?", [path], |r| {
+                r.get(0)
+            })
+            .expect("file row")
+        };
+        let id_of = |backend: &DuckDbHnswBackend, path: &str| -> i64 {
+            let conn = backend.conn_or_err().expect("conn");
+            conn.query_row("SELECT id FROM files WHERE path = ?", [path], |r| r.get(0))
+                .expect("file row")
+        };
+        assert_eq!(language_of(&backend, "a.py"), None);
+        assert_eq!(language_of(&backend, "b.py"), None);
+
+        let mut batch = file_batch(
+            "a.py",
+            Some(id_of(&backend, "a.py")),
+            vec![chunk("alpha", 1, 1.5)],
+            Some(vec![]),
+        );
+        batch.files.push(
+            file_batch("b.py", None, vec![chunk("delta", 2, 9.5)], Some(vec![]))
+                .files
+                .into_iter()
+                .next()
+                .expect("b file record"),
+        );
+        backend
+            .write_batch(&batch)
+            .expect("chunk-diff upserts must not fail on NULL language");
+
+        assert_eq!(
+            language_of(&backend, "a.py").as_deref(),
+            Some("python"),
+            "NULL language with no chunks must be filled in"
+        );
+        assert_eq!(
+            language_of(&backend, "b.py").as_deref(),
+            Some("python"),
+            "NULL language with existing chunks must be filled in"
+        );
+        let codes: Vec<String> = chunk_rows(&backend).into_iter().map(|(_, c)| c).collect();
+        assert_eq!(codes, vec!["alpha", "beta", "delta"]);
+    }
+
+    #[test]
+    fn bulk_batch_without_chunk_diff_still_replaces_all_chunks() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("t.duckdb").to_string_lossy().into_owned();
+        let mut backend = open_backend(db_path);
+        let (file_id, _ids) = seed_three_chunks(&mut backend);
+        let before = chunk_rows(&backend);
+
+        // Legacy batch (replaced_chunk_ids: None) for the same file: all old
+        // chunks are deleted and replaced by the new list.
+        let batch = file_batch(
+            "a.py",
+            Some(file_id),
+            vec![chunk("delta", 4, 9.5), chunk("epsilon", 5, 10.5)],
+            None,
+        );
+        let result = backend.write_batch(&batch).expect("bulk write");
+        assert_eq!(result.chunks_written, 2);
+        let rows = chunk_rows(&backend);
+        assert_eq!(
+            rows.iter().map(|(_, c)| c.as_str()).collect::<Vec<_>>(),
+            vec!["delta", "epsilon"]
+        );
+        for (old_id, _) in before {
+            assert!(!rows.iter().any(|(id, _)| *id == old_id));
+        }
+        assert_eq!(embedding_rows(&backend).len(), 2);
+    }
+
+    #[test]
+    fn chunk_diff_replaced_id_of_another_file_is_not_deleted() {
+        // The targeted delete is scoped by (file_id, id): a stale replaced id
+        // that belongs to a different file must neither delete that chunk nor
+        // its embedding row.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("t.duckdb").to_string_lossy().into_owned();
+        let mut backend = open_backend(db_path);
+        let (file_id, _ids) = seed_three_chunks(&mut backend);
+        backend
+            .write_batch(&file_batch(
+                "b.py",
+                None,
+                vec![chunk("other", 1, 7.5)],
+                None,
+            ))
+            .expect("seed b");
+        let other_id = chunk_rows(&backend)
+            .iter()
+            .find(|(_, c)| c == "other")
+            .unwrap()
+            .0;
+
+        let batch = file_batch(
+            "a.py",
+            Some(file_id),
+            vec![chunk("delta", 4, 9.5)],
+            Some(vec![other_id]),
+        );
+        backend.write_batch(&batch).expect("chunk diff write");
+
+        let rows = chunk_rows(&backend);
+        let codes: Vec<&str> = rows.iter().map(|(_, c)| c.as_str()).collect();
+        assert_eq!(
+            codes,
+            vec!["alpha", "beta", "delta", "gamma", "other"],
+            "another file's chunk must survive a.py's chunk-diff write"
+        );
+        assert!(rows.iter().any(|(id, c)| *id == other_id && c == "other"));
+        assert!(
+            embedding_chunk_ids(&backend, 4).contains(&other_id),
+            "another file's embedding row must survive too"
+        );
+    }
+
+    #[test]
+    fn chunk_diff_delete_removes_embeddings_across_dimension_tables() {
+        // One chunk-diff batch touches files whose embeddings live in
+        // different embeddings_N tables (dims 4 and 8); replacing a chunk in
+        // each must remove its embedding row from its own table, leaving no
+        // ghosts in either, while kept chunks retain theirs.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("t.duckdb").to_string_lossy().into_owned();
+        let mut backend = open_backend(db_path);
+        let (file_id, ids) = seed_three_chunks(&mut backend);
+        let (alpha_id, beta_id, gamma_id) = (ids[0], ids[1], ids[2]);
+        backend
+            .write_batch(&file_batch(
+                "c.py",
+                None,
+                vec![
+                    chunk_with_dims("one", 1, 8.5, 8),
+                    chunk_with_dims("two", 2, 9.5, 8),
+                ],
+                None,
+            ))
+            .expect("seed c");
+        let conn = backend.conn_or_err().expect("conn");
+        let c_file_id: i64 = conn
+            .query_row("SELECT id FROM files WHERE path = 'c.py'", [], |r| r.get(0))
+            .expect("c file row");
+        let c_rows = chunk_rows(&backend);
+        let one_id = c_rows.iter().find(|(_, c)| c == "one").unwrap().0;
+        let two_id = c_rows.iter().find(|(_, c)| c == "two").unwrap().0;
+        assert_eq!(embedding_chunk_ids(&backend, 8), vec![one_id, two_id]);
+
+        let mut batch = file_batch(
+            "a.py",
+            Some(file_id),
+            vec![chunk("delta", 4, 9.5)],
+            Some(vec![beta_id]),
+        );
+        batch.files.push(
+            file_batch(
+                "c.py",
+                Some(c_file_id),
+                vec![chunk_with_dims("three", 3, 10.5, 8)],
+                Some(vec![one_id]),
+            )
+            .files
+            .into_iter()
+            .next()
+            .expect("c file record"),
+        );
+        backend.write_batch(&batch).expect("multi-dim chunk diff");
+
+        let rows = chunk_rows(&backend);
+        let codes: Vec<&str> = rows.iter().map(|(_, c)| c.as_str()).collect();
+        assert_eq!(codes, vec!["alpha", "delta", "gamma", "three", "two"]);
+        let delta_id = rows.iter().find(|(_, c)| c == "delta").unwrap().0;
+        let three_id = rows.iter().find(|(_, c)| c == "three").unwrap().0;
+        let mut emb4 = vec![alpha_id, gamma_id, delta_id];
+        emb4.sort_unstable();
+        assert_eq!(
+            embedding_chunk_ids(&backend, 4),
+            emb4,
+            "replaced chunk's dims-4 embedding must be gone, kept ones remain"
+        );
+        let mut emb8 = vec![two_id, three_id];
+        emb8.sort_unstable();
+        assert_eq!(
+            embedding_chunk_ids(&backend, 8),
+            emb8,
+            "replaced chunk's dims-8 embedding must be gone, kept ones remain"
+        );
+    }
+
+    fn file_id_of(backend: &DuckDbHnswBackend, path: &str) -> i64 {
+        let conn = backend.conn_or_err().expect("conn");
+        conn.query_row("SELECT id FROM files WHERE path = ?", [path], |r| r.get(0))
+            .expect("file row")
+    }
+
+    #[test]
+    fn read_file_chunks_while_backend_is_open() {
+        // The pipeline store thread revalidates its chunk-diff baseline
+        // through its already-open backend. `read_file_chunks` must read
+        // through that connection rather than opening a second raw one
+        // (rejected on Windows while the writer holds the file).
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("t.duckdb").to_string_lossy().into_owned();
+        let mut backend = open_backend(db_path);
+        let (file_id, ids) = seed_three_chunks(&mut backend);
+
+        let mut entries = backend
+            .read_file_chunks(&[file_id])
+            .expect("read through the open connection");
+        entries.sort_by_key(|e| e.id);
+        let mut expected = ids.clone();
+        expected.sort_unstable();
+        assert_eq!(entries.iter().map(|e| e.id).collect::<Vec<_>>(), expected);
+        assert!(entries.iter().all(|e| e.file_id == file_id));
+    }
+
+    #[test]
+    fn chunk_diff_delete_list_longer_than_in_list_batch() {
+        // Replaced-id lists are deleted in IN_LIST_BATCH chunks; a list
+        // longer than one batch must delete every listed chunk (and its
+        // embedding), not just the first batch.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("t.duckdb").to_string_lossy().into_owned();
+        let mut backend = open_backend(db_path);
+        let count = DuckDbHnswBackend::IN_LIST_BATCH + 5;
+        let chunks: Vec<ChunkRecord> = (0..count)
+            .map(|i| chunk(&format!("c{i:04}"), i as i64 + 1, 1.5))
+            .collect();
+        backend
+            .write_batch(&file_batch("big.py", None, chunks, None))
+            .expect("seed big file");
+        let file_id = file_id_of(&backend, "big.py");
+        let conn = backend.conn_or_err().expect("conn");
+        let mut stmt = conn
+            .prepare("SELECT id FROM chunks WHERE file_id = ? ORDER BY id")
+            .expect("prepare ids");
+        let all_ids: Vec<i64> = stmt
+            .query_map([file_id], |r| r.get::<_, i64>(0))
+            .expect("query ids")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("collect ids");
+        drop(stmt);
+        assert_eq!(all_ids.len(), count);
+
+        let batch = file_batch(
+            "big.py",
+            Some(file_id),
+            vec![chunk("fresh", count as i64 + 1, 9.5)],
+            Some(all_ids.clone()),
+        );
+        backend.write_batch(&batch).expect("chunk diff write");
+
+        let rows = chunk_rows(&backend);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1, "fresh");
+        assert!(
+            embedding_chunk_ids(&backend, 4)
+                .iter()
+                .all(|id| !all_ids.contains(id)),
+            "no embedding row may survive for a deleted chunk"
+        );
+    }
+
+    #[test]
+    fn chunk_diff_file_without_existing_row_writes_new_file() {
+        // A chunk-diff record for a path with no DB row yet has nothing to
+        // delete: its (stale, non-empty) replaced ids resolve to nothing
+        // and must not delete another file's chunk; the new file and its
+        // chunk are inserted normally.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("t.duckdb").to_string_lossy().into_owned();
+        let mut backend = open_backend(db_path);
+        let (_file_id, ids) = seed_three_chunks(&mut backend);
+        let alpha_id = ids[0];
+
+        let batch = file_batch(
+            "new.py",
+            None,
+            vec![chunk("fresh", 1, 1.5)],
+            Some(vec![alpha_id]),
+        );
+        backend.write_batch(&batch).expect("write new file");
+
+        let rows = chunk_rows(&backend);
+        let codes: Vec<&str> = rows.iter().map(|(_, c)| c.as_str()).collect();
+        assert_eq!(codes, vec!["alpha", "beta", "fresh", "gamma"]);
+        assert!(
+            rows.iter().any(|(id, c)| *id == alpha_id && c == "alpha"),
+            "the stale replaced id must not delete a.py's chunk"
+        );
+        assert!(file_id_of(&backend, "new.py") > 0);
+    }
+
+    #[test]
+    fn mixed_legacy_and_chunk_diff_batch() {
+        // One batch mixing a legacy file (replaced_chunk_ids: None — all
+        // chunks replaced) and a chunk-diff file (only listed ids deleted,
+        // unchanged chunk keeps its id and embedding).
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("t.duckdb").to_string_lossy().into_owned();
+        let mut backend = open_backend(db_path);
+        let (a_id, a_chunks) = seed_three_chunks(&mut backend);
+        backend
+            .write_batch(&file_batch(
+                "b.py",
+                None,
+                vec![chunk("balpha", 1, 1.5), chunk("bbeta", 2, 2.5)],
+                None,
+            ))
+            .expect("seed b");
+        let b_id = file_id_of(&backend, "b.py");
+        let b_rows = chunk_rows(&backend);
+        let balpha_id = b_rows.iter().find(|(_, c)| c == "balpha").unwrap().0;
+        let bbeta_id = b_rows.iter().find(|(_, c)| c == "bbeta").unwrap().0;
+
+        let mut batch = file_batch("a.py", Some(a_id), vec![chunk("areset", 1, 8.5)], None);
+        batch.files.push(
+            file_batch(
+                "b.py",
+                Some(b_id),
+                vec![chunk("bdelta", 3, 9.5)],
+                Some(vec![bbeta_id]),
+            )
+            .files
+            .into_iter()
+            .next()
+            .expect("b file record"),
+        );
+        backend.write_batch(&batch).expect("mixed batch write");
+
+        let rows = chunk_rows(&backend);
+        let codes: Vec<&str> = rows.iter().map(|(_, c)| c.as_str()).collect();
+        assert_eq!(codes, vec!["areset", "balpha", "bdelta"]);
+        for old in &a_chunks {
+            assert!(
+                !rows.iter().any(|(id, _)| id == old),
+                "legacy file's old chunks must all be gone"
+            );
+        }
+        assert!(rows.iter().any(|(id, c)| *id == balpha_id && c == "balpha"));
+        assert!(!rows.iter().any(|(id, _)| *id == bbeta_id));
+        assert!(
+            embedding_chunk_ids(&backend, 4).contains(&balpha_id),
+            "kept chunk-diff chunk retains its embedding"
         );
     }
 }

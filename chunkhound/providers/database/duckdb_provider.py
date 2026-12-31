@@ -382,7 +382,7 @@ class DuckDBProvider(SerialDatabaseProvider):
         """Safely extract file ID from either dict or File model - delegate to file repository."""
         return self._file_repository._extract_file_id(file_record)
 
-    def connect(self) -> None:
+    def _open(self) -> None:
         """Establish database connection and initialize schema with WAL validation."""
         try:
             # Fast-fail if compaction owns the database — connection_manager's
@@ -408,10 +408,6 @@ class DuckDBProvider(SerialDatabaseProvider):
                     "refused until it finishes"
                 )
 
-            # Compose before opening anything, so a composition failure leaves
-            # no connection or file lock behind.
-            self._initialize_shared_instances()
-
             # Validate stored indexed-root identity before any file-backed DB
             # open, WAL replay, extension load, or schema touch happens.
             self.ensure_indexed_root_identity(
@@ -422,8 +418,14 @@ class DuckDBProvider(SerialDatabaseProvider):
             # Initialize connection manager FIRST - this handles WAL validation
             self._connection_manager.connect()
 
-            # Call parent connect which handles executor initialization
-            super().connect()
+            # The parent opens the executor's connection
+            try:
+                super()._open()
+            except BaseException:
+                # Release the half-open connection, so a retry starts clean
+                # and a failed open does not keep holding the database file.
+                self._connection_manager.disconnect(skip_checkpoint=True)
+                raise
 
         except DatabaseTemporarilyUnavailableError:
             raise
@@ -4365,17 +4367,17 @@ class DuckDBProvider(SerialDatabaseProvider):
     def _build_path_like_pattern(normalized_path: str) -> str:
         """Build a LIKE pattern from a normalized path filter.
 
-        Directory patterns (trailing /) keep wildcards on both sides (%/dir/%).
-        File patterns are right-anchored (%/file.py) so module.py does not match
-        module.py.bak.
+        Match whole segments against a path padded with slashes. For an
+        explicit directory, require a character after its slash so the
+        padding alone cannot make a file look like a directory.
 
         Metacharacters (_, %) are escaped so they match literally rather than
         acting as single-character or any-sequence wildcards.
         """
         escaped = escape_like_pattern(normalized_path)
         if escaped.endswith("/"):
-            return f"%/{escaped}%"
-        return f"%/{escaped}"
+            return f"%/{escaped}_%"
+        return f"%/{escaped}/%"
 
     def search_semantic(
         self,
@@ -4493,7 +4495,7 @@ class DuckDBProvider(SerialDatabaseProvider):
                     SELECT c.id AS chunk_id
                     FROM chunks c
                     JOIN files f ON c.file_id = f.id
-                    WHERE CONCAT('/', f.path) LIKE ? ESCAPE '\\'
+                    WHERE CONCAT('/', f.path, '/') LIKE ? ESCAPE '\\'
                 ),
                 candidates AS MATERIALIZED (
                     SELECT e.chunk_id, {similarity} AS similarity
@@ -4669,7 +4671,7 @@ class DuckDBProvider(SerialDatabaseProvider):
             params = [pattern]
 
             if normalized_path is not None:
-                where_conditions.append("CONCAT('/', f.path) LIKE ? ESCAPE '\\'")
+                where_conditions.append("CONCAT('/', f.path, '/') LIKE ? ESCAPE '\\'")
                 params.append(self._build_path_like_pattern(normalized_path))
 
             where_clause = " AND ".join(where_conditions)
@@ -4886,7 +4888,7 @@ class DuckDBProvider(SerialDatabaseProvider):
                     FROM {table_name} scoped
                     JOIN chunks c ON scoped.chunk_id = c.id
                     JOIN files f ON c.file_id = f.id
-                    WHERE CONCAT('/', f.path) LIKE ? ESCAPE '\\'
+                    WHERE CONCAT('/', f.path, '/') LIKE ? ESCAPE '\\'
                     AND scoped.provider = ? AND scoped.model = ?
                 ),
                 candidates AS MATERIALIZED (
@@ -5023,7 +5025,7 @@ class DuckDBProvider(SerialDatabaseProvider):
 
             if normalized_path is not None:
                 path_pattern = self._build_path_like_pattern(normalized_path)
-                path_condition = "AND CONCAT('/', f.path) LIKE ? ESCAPE '\\'"
+                path_condition = "AND CONCAT('/', f.path, '/') LIKE ? ESCAPE '\\'"
                 query_params.append(path_pattern)
             query_params.append(limit)
 
