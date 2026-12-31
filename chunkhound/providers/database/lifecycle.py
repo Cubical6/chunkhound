@@ -14,6 +14,7 @@ from concurrent.futures import Future
 from contextlib import contextmanager
 from dataclasses import dataclass
 
+from chunkhound.providers.database.serial_executor import DatabaseOperationTimeoutError
 from chunkhound.utils.text_sanitization import sanitize_error_text
 
 _URL = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^\s]+")
@@ -31,14 +32,24 @@ class Failure:
     kind: type[BaseException]
     message: str
     cause: tuple["Failure", ...] = ()
+    may_still_complete: bool | None = None
 
     @classmethod
     def capture(
         cls, error: BaseException, seen: frozenset[int] = frozenset()
     ) -> "Failure":
         """Record an exception chain with URLs and secrets redacted."""
+        may_still_complete = (
+            error.may_still_complete
+            if type(error) is DatabaseOperationTimeoutError
+            else None
+        )
         if id(error) in seen:
-            return cls(type(error), "exception cause cycle")
+            return cls(
+                type(error),
+                "exception cause cycle",
+                may_still_complete=may_still_complete,
+            )
         seen = seen | {id(error)}
         text = sanitize_error_text(_URL.sub("[redacted URL]", str(error)))
         links = []
@@ -46,14 +57,19 @@ class Failure:
             if linked is not None and id(linked) not in seen:
                 links.append(cls.capture(linked, seen))
                 seen = seen | {id(linked)}
-        return cls(type(error), text, tuple(links))
+        return cls(type(error), text, tuple(links), may_still_complete)
 
     def exception(self) -> BaseException:
         """Rebuild an exception of the recorded type where that is safe."""
         from chunkhound.core.exceptions import DatabaseError
 
         result: BaseException
-        if issubclass(self.kind, DatabaseError):
+        if self.kind is DatabaseOperationTimeoutError:
+            # Missing metadata cannot establish that the operation was canceled.
+            result = DatabaseOperationTimeoutError.from_redacted_message(
+                self.message, may_still_complete=self.may_still_complete is not False
+            )
+        elif issubclass(self.kind, DatabaseError):
             result = DatabaseError(operation="database readiness", reason=self.message)
         elif self.kind is KeyboardInterrupt or self.kind is SystemExit:
             result = self.kind(self.message)

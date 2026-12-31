@@ -2,7 +2,9 @@
 
 import asyncio
 import threading
+import traceback
 from collections import Counter
+from collections.abc import Callable
 from pathlib import Path
 
 import duckdb
@@ -10,10 +12,14 @@ import pytest
 
 from chunkhound.core.config.config import Config
 from chunkhound.providers.database.duckdb_provider import DuckDBProvider
+from chunkhound.providers.database.lifecycle import ReadinessAttempt
 from chunkhound.providers.database.serial_executor import (
     DatabaseCompactionInProgressError,
+    DatabaseOperationTimeoutError,
 )
 from chunkhound.registry import ProviderRegistry, configure_registry, get_registry
+
+_TIMEOUT = 30
 
 
 def _config(root: Path) -> Config:
@@ -136,6 +142,109 @@ def test_failed_open_raises_its_own_type_to_every_caller(tmp_path: Path) -> None
 
     assert len(errors) == 8
     assert all(type(e) is DatabaseCompactionInProgressError for e in errors)
+
+
+@pytest.mark.parametrize("may_still_complete", [True, False])
+async def test_shared_open_timeout_reaches_both_callers_and_allows_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, may_still_complete: bool
+) -> None:
+    provider = DuckDBProvider(tmp_path / "retry.duckdb", tmp_path)
+    entered = threading.Event()
+    release = threading.Event()
+    joined: asyncio.Future[tuple[ReadinessAttempt, bool]] = (
+        asyncio.get_running_loop().create_future()
+    )
+    original = DatabaseOperationTimeoutError(
+        "connect", may_still_complete=may_still_complete
+    )
+    open_database = provider._open
+    wait_async = provider._readiness.wait_async
+    open_count = 0
+
+    def time_out_first_open() -> None:
+        """Keep the failing attempt open until another caller can join it."""
+        nonlocal open_count
+        open_count += 1
+        if open_count == 1:
+            entered.set()
+            assert release.wait(_TIMEOUT), "Open was not released"
+            raise original
+
+        open_database()
+
+    async def observe_join(
+        claim: tuple[ReadinessAttempt, bool], transition: Callable[[], None]
+    ) -> None:
+        """Record the attempt the later caller is about to await."""
+        joined.set_result(claim)
+        await wait_async(claim, transition)
+
+    monkeypatch.setattr(provider, "_open", time_out_first_open)
+    monkeypatch.setattr(provider._readiness, "wait_async", observe_join)
+    callers = [asyncio.create_task(asyncio.to_thread(provider.ensure_ready))]
+    try:
+        try:
+            assert await asyncio.to_thread(entered.wait, _TIMEOUT), "Open did not enter"
+            attempt = provider._readiness.inflight
+            assert attempt is not None
+            callers.append(asyncio.create_task(provider.ensure_ready_async()))
+            joined_attempt, owns_open = await asyncio.wait_for(joined, _TIMEOUT)
+            assert joined_attempt is attempt
+            assert not owns_open
+        finally:
+            release.set()
+            errors = await asyncio.wait_for(
+                asyncio.gather(*callers, return_exceptions=True), _TIMEOUT
+            )
+
+        assert open_count == 1
+        first, second = errors
+        assert first is not second
+        for error in (first, second):
+            assert type(error) is DatabaseOperationTimeoutError
+            assert error.may_still_complete is may_still_complete
+            assert str(error) == str(original)
+
+        await asyncio.wait_for(asyncio.to_thread(provider.ensure_ready), _TIMEOUT)
+        result = await asyncio.wait_for(
+            asyncio.to_thread(provider.execute_query, "SELECT 1 AS value"), _TIMEOUT
+        )
+        assert result == [{"value": 1}]
+        assert provider.is_connected
+        assert open_count == 2
+    finally:
+        await asyncio.wait_for(asyncio.to_thread(provider.close), _TIMEOUT)
+
+
+async def test_open_timeout_redacts_operation_secrets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    provider = DuckDBProvider(tmp_path / "redacted.duckdb", tmp_path)
+    secret = "hunter2"
+    operation = f"connect https://u:{secret}@h/x api_key=sk-{secret * 3}"
+
+    def time_out_open() -> None:
+        """Simulate a timeout with credentials in the operation and its cause."""
+        raise DatabaseOperationTimeoutError(
+            operation, may_still_complete=True
+        ) from RuntimeError(f"Open failed: {operation}")
+
+    monkeypatch.setattr(provider, "_open", time_out_open)
+    try:
+        with pytest.raises(DatabaseOperationTimeoutError) as caught:
+            await asyncio.wait_for(provider.ensure_ready_async(), _TIMEOUT)
+
+        error = caught.value
+        assert type(error) is DatabaseOperationTimeoutError
+        assert error.may_still_complete is True
+        assert str(error) == (
+            "Operation 'connect [redacted URL] api_key=[REDACTED]' "
+            "timed out: it may still complete"
+        )
+        assert error.__cause__ is not None
+        assert secret not in "".join(traceback.format_exception(error))
+    finally:
+        await asyncio.wait_for(asyncio.to_thread(provider.close), _TIMEOUT)
 
 
 def test_registry_closes_a_provider_it_replaced(tmp_path: Path) -> None:
