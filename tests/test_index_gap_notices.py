@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+import errno
 import json
 import os
 import subprocess
@@ -9,6 +10,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import ExitStack, asynccontextmanager, contextmanager, suppress
 from pathlib import Path
 from threading import Event
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -1156,7 +1158,353 @@ async def test_failed_directory_delete_warns_only_for_remaining_unconfirmed_rows
         await worker._process_deleted_directory_mutation(
             worker._build_mutation("dir_delete", file.parent)
         )
+        answer = await _search(server)
+        assert answer.split("\n\n", 1)[0] == (
+            f"{WARNING}{LIVE} in the index: `{directory}/sub/b.py`."
+        )
+        children = [worker.file_queue.get_nowait()[2] for _ in range(2)]
+        sibling = next(child for child in children if child.path.name == "b.py")
+        mutation, owned = worker._prepare_dequeued_mutation(sibling)
+        await worker._process_delete_mutation(mutation, owned_when_dequeued=owned)
+        assert _db(server).get_file_by_path(f"{directory}/sub/b.py") is None
         assert WARNING not in await _search(server)
+
+
+@asynccontextmanager
+async def _hold_delete_retry(
+    worker: RealtimeIndexingService, monkeypatch: pytest.MonkeyPatch
+) -> AsyncIterator[asyncio.Event]:
+    """Keep a scheduled retry pending until the test releases it."""
+    resume = asyncio.Event()
+    retry = worker._retry_mutation_after_delay
+
+    async def held(mutation, delay_seconds, *, wait_for_release=False):
+        """Defer requeueing without changing retry ownership or the budget."""
+        await resume.wait()
+        await retry(mutation, 0, wait_for_release=wait_for_release)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(worker, "_retry_mutation_after_delay", held)
+        try:
+            yield resume
+        finally:
+            await worker._transient_tasks.cancel_all()
+
+
+@pytest.mark.parametrize("conflict", [False, True], ids=["queued", "conflict-retry"])
+async def test_failed_directory_delete_warns_until_queued_child_is_deleted(
+    project, monkeypatch, conflict
+):
+    async with _server(project) as server:
+        await _seed(server)
+        file = await _seed(server, "old/a.py")
+        file.unlink()
+        file.parent.rmdir()
+        db = _db(server)
+        worker = _worker(server)
+        cleanup = worker._build_mutation("dir_delete", file.parent)
+        notice = f"{WARNING}{LIVE} in the index: `old/a.py`.\n\n{NO_RESULTS}"
+
+        def fail_lookup(*args):
+            raise RuntimeError("could not find children to delete")
+
+        async def fail_delete(*args):
+            raise DuckDBTransactionConflictError("delete conflict")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(db, "list_file_paths_under_directory", fail_lookup)
+            await worker._process_deleted_directory_mutation(cleanup)
+        assert await _search(server, query=MISSING_QUERY) == notice
+
+        async with _hold_delete_retry(worker, monkeypatch) as resume:
+            await worker._process_deleted_directory_mutation(cleanup)
+            if conflict:
+                _, _, child = worker.file_queue.get_nowait()
+                mutation, owned = worker._prepare_dequeued_mutation(child)
+                with monkeypatch.context() as patch:
+                    patch.setattr(db, "delete_file_completely_async", fail_delete)
+                    await worker._process_delete_mutation(
+                        mutation, owned_when_dequeued=owned
+                    )
+                assert worker.file_queue.empty()
+
+            assert await _search(server, query=MISSING_QUERY) == notice
+            resume.set()
+            _, _, child = await asyncio.wait_for(worker.file_queue.get(), 10)
+            mutation, owned = worker._prepare_dequeued_mutation(child)
+            await worker._process_delete_mutation(mutation, owned_when_dequeued=owned)
+
+        assert db.get_file_by_path("old/a.py") is None
+        assert await _search(server, query=MISSING_QUERY) == NO_RESULTS
+
+
+@pytest.mark.parametrize("failure_stage", ["lookup", "children"])
+async def test_failed_directory_delete_omits_file_restored_after_delete_event(
+    project, monkeypatch, failure_stage
+):
+    async with _server(project) as server:
+        await _seed(server)
+        file = await _seed(server, "old/a.py")
+        await _seed(server, "old/sub/b.py")
+        file.parent.rename(_root(project).parent / "renamed")
+        worker = _worker(server)
+        cleanup = worker._build_mutation("dir_delete", file.parent)
+        _source(project, "old/a.py", SOURCE + "# restored\n")
+        await _live(worker, file)
+
+        def fail(*args):
+            raise RuntimeError("delete failed")
+
+        async def fail_batch(*args):
+            fail()
+
+        if failure_stage == "lookup":
+            monkeypatch.setattr(_db(server), "list_file_paths_under_directory", fail)
+            await worker._process_deleted_directory_mutation(cleanup)
+        else:
+            await worker._process_deleted_directory_mutation(cleanup)
+            assert await _search(server, query=MISSING_QUERY) == NO_RESULTS
+            children = [worker.file_queue.get_nowait()[2] for _ in range(2)]
+            monkeypatch.setattr(_db(server), "delete_files_batch_async", fail_batch)
+            await worker._process_delete_batch([
+                worker._prepare_dequeued_mutation(child) for child in children
+            ])
+
+        assert await _search(server, query=MISSING_QUERY) == (
+            f"{WARNING}{LIVE} in the index: `old/sub/b.py`.\n\n{NO_RESULTS}"
+        )
+
+
+async def test_live_update_started_before_directory_delete_does_not_clear_notice(
+    project, monkeypatch
+):
+    async with _server(project) as server:
+        await _seed(server)
+        file = await _seed(server, "old/a.py")
+        file.write_text(SOURCE.replace("a searchable value", "read_before_delete"), encoding="utf-8")
+        worker = _worker(server)
+        db = _db(server)
+        store = db.store_file_result_async
+        entered, resume = asyncio.Event(), asyncio.Event()
+
+        async def hold_write(*args, **kwargs):
+            entered.set()
+            await resume.wait()
+            return await store(*args, **kwargs)
+
+        def fail_lookup(*args):
+            raise RuntimeError("could not find children to delete")
+
+        monkeypatch.setattr(db, "store_file_result_async", hold_write)
+        monkeypatch.setattr(db, "list_file_paths_under_directory", fail_lookup)
+        update = asyncio.create_task(_live(worker, file))
+        try:
+            await asyncio.wait_for(entered.wait(), 10)
+            file.unlink()
+            file.parent.rmdir()
+            await worker._process_deleted_directory_mutation(
+                worker._build_mutation("dir_delete", file.parent)
+            )
+        finally:
+            resume.set()
+            await asyncio.wait_for(update, 10)
+
+        answer = await _search(server, query="read_before_delete")
+        assert answer.startswith(f"{WARNING}{LIVE} in the index: `old/a.py`.\n\n")
+        assert "## `old/a.py`" in answer and "read_before_delete" in answer
+
+
+async def test_coalesced_directory_delete_event_renews_failure_boundary(
+    project, monkeypatch
+):
+    async with _server(project) as server:
+        await _seed(server)
+        file = await _seed(server, "old/a.py")
+        sibling = await _seed(server, "old/sub/b.py")
+        directory = file.parent
+        directory.rename(_root(project).parent / "renamed")
+        worker = _worker(server)
+        worker._MAX_RETRY_BUDGET = 1
+        worker._debounce_delay = 0
+
+        def busy_lookup(*args):
+            raise DatabaseCompactionInProgressError("cleanup could not read rows")
+
+        monkeypatch.setattr(_db(server), "list_file_paths_under_directory", busy_lookup)
+        consumer = asyncio.create_task(worker._consume_events())
+        try:
+            async with _hold_delete_retry(worker, monkeypatch) as resume:
+                await worker.event_queue.put(("dir_deleted", directory))
+                await asyncio.wait_for(worker.event_queue.join(), 10)
+                _, _, first = worker.file_queue.get_nowait()
+                mutation, _ = worker._prepare_dequeued_mutation(first)
+                await worker._process_deleted_directory_mutation(mutation)
+                assert await _search(server, query=MISSING_QUERY) == NO_RESULTS
+
+                _source(project, "old/a.py", SOURCE + "# restored between events\n")
+                await worker.event_queue.put(("dir_created", directory))
+                await asyncio.wait_for(worker.event_queue.join(), 10)
+                _, _, listing = worker.file_queue.get_nowait()
+                await worker._index_directory(listing.path)
+                _, _, change = await asyncio.wait_for(worker.file_queue.get(), 10)
+                await _live(worker, change.path)
+                _, _, embed = worker.file_queue.get_nowait()
+                assert embed.operation == "embed"
+
+                file.unlink()
+                directory.rmdir()
+                await worker.event_queue.put(("dir_deleted", directory))
+                await asyncio.wait_for(worker.event_queue.join(), 10)
+                assert worker.file_queue.empty()
+                _source(project, "old/sub/b.py", SOURCE + "# restored after both events\n")
+                await _live(worker, sibling)
+                _, _, embed = worker.file_queue.get_nowait()
+                assert embed.operation == "embed"
+
+                resume.set()
+                _, _, retry = await asyncio.wait_for(worker.file_queue.get(), 10)
+                mutation, _ = worker._prepare_dequeued_mutation(retry)
+                await worker._process_deleted_directory_mutation(mutation)
+        finally:
+            consumer.cancel()
+            with suppress(asyncio.CancelledError):
+                await consumer
+
+        assert await _search(server, query=MISSING_QUERY) == (
+            f"{WARNING}{LIVE} in the index: `old/a.py`.\n\n{NO_RESULTS}"
+        )
+
+
+async def test_surviving_child_delete_uses_latest_ancestor_event(project, monkeypatch):
+    async with _server(project) as server:
+        await _seed(server)
+        file = await _seed(server, "p/sub/a.py")
+        sibling = await _seed(server, "p/sub/b.py")
+        directory = file.parent.parent
+        directory.rename(_root(project).parent / "renamed")
+        worker = _worker(server)
+        worker._MAX_RETRY_BUDGET = 1
+        worker._debounce_delay = 0
+        db = _db(server)
+        list_paths = db.list_file_paths_under_directory
+        retry = worker._retry_mutation_after_delay
+        resume_parent, resume_children = asyncio.Event(), asyncio.Event()
+        parent_busy = True
+
+        def lookup(prefix):
+            if prefix == "p" and parent_busy:
+                raise DatabaseCompactionInProgressError("parent cleanup must retry")
+            return list_paths(prefix)
+
+        async def conflict(*args):
+            raise DuckDBTransactionConflictError("child delete must retry or fail")
+
+        async def hold_retry(mutation, delay_seconds, *, wait_for_release=False):
+            """Release the parent cleanup before releasing either child delete."""
+            resume = resume_parent if mutation.path == directory else resume_children
+            await resume.wait()
+            await retry(mutation, 0, wait_for_release=wait_for_release)
+
+        async def send(event, path):
+            """Wait until an event has been admitted or coalesced."""
+            await worker.event_queue.put((event, path))
+            await asyncio.wait_for(worker.event_queue.join(), 10)
+
+        async def take_mutation():
+            """Claim the next queued operation as the worker would."""
+            _, _, queued = await asyncio.wait_for(worker.file_queue.get(), 10)
+            return worker._prepare_dequeued_mutation(queued)
+
+        monkeypatch.setattr(db, "list_file_paths_under_directory", lookup)
+        monkeypatch.setattr(db, "delete_files_batch_async", conflict)
+        monkeypatch.setattr(worker, "_retry_mutation_after_delay", hold_retry)
+        consumer = asyncio.create_task(worker._consume_events())
+        try:
+            await send("dir_deleted", directory)
+            parent, _ = await take_mutation()
+            await worker._process_deleted_directory_mutation(parent)
+            await send("dir_deleted", file.parent)
+            nested, _ = await take_mutation()
+            await worker._process_deleted_directory_mutation(nested)
+            children = [await take_mutation(), await take_mutation()]
+            await worker._process_delete_batch(children)
+
+            _source(project, "p/sub/a.py", SOURCE + "# restored before redeletion\n")
+            await send("dir_created", directory)
+            listing, _ = await take_mutation()
+            await worker._index_directory(listing.path)
+            change, _ = await take_mutation()
+            await _live(worker, change.path)
+            await take_mutation()
+
+            file.unlink()
+            file.parent.rmdir()
+            directory.rmdir()
+            await send("dir_deleted", directory)
+            assert worker.file_queue.empty()
+            _source(project, "p/sub/b.py", SOURCE + "# restored after redeletion\n")
+            await _live(worker, sibling)
+            await take_mutation()
+
+            parent_busy = False
+            resume_parent.set()
+            parent_retry, _ = await take_mutation()
+            await worker._process_deleted_directory_mutation(parent_retry)
+            assert worker.file_queue.empty()
+            resume_children.set()
+            child_retries = [await take_mutation(), await take_mutation()]
+            await worker._process_delete_batch(child_retries)
+        finally:
+            consumer.cancel()
+            with suppress(asyncio.CancelledError):
+                await consumer
+            await worker._transient_tasks.cancel_all()
+
+        assert await _search(server, query=MISSING_QUERY) == (
+            f"{WARNING}{LIVE} in the index: `p/sub/a.py`.\n\n{NO_RESULTS}"
+        )
+
+
+@pytest.mark.parametrize("prior_failure", [False, True])
+async def test_directory_lookup_does_not_clear_failure_recorded_during_lookup(
+    project, monkeypatch, prior_failure
+):
+    async with _server(project) as server:
+        await _seed(server)
+        worker = _worker(server)
+        db = _db(server)
+        cleanup = worker._build_mutation("dir_delete", _root(project) / "old")
+        entered, resume = Event(), Event()
+        list_paths = db.list_file_paths_under_directory
+        fail = prior_failure
+
+        def held_lookup(directory):
+            if fail:
+                raise RuntimeError("directory lookup failed")
+            paths = list_paths(directory)
+            entered.set()
+            if not resume.wait(10):
+                raise TimeoutError("overlapping failure did not finish")
+            return paths
+
+        monkeypatch.setattr(db, "list_file_paths_under_directory", held_lookup)
+        if prior_failure:
+            await worker._process_deleted_directory_mutation(cleanup)
+        fail = False
+        lookup = asyncio.create_task(worker._process_deleted_directory_mutation(cleanup))
+        try:
+            assert await asyncio.to_thread(entered.wait, 10)
+            file = await _seed(server, "old/a.py")
+            file.unlink()
+            fail = True
+            await worker._process_deleted_directory_mutation(cleanup)
+        finally:
+            resume.set()
+            await asyncio.wait_for(lookup, 10)
+
+        assert await _search(server, query=MISSING_QUERY) == (
+            f"{WARNING}{LIVE} in the index: `old/a.py`.\n\n{NO_RESULTS}"
+        )
 
 
 @pytest.mark.parametrize("route", ["file", "directory"])
@@ -1279,16 +1627,21 @@ async def test_06_discovery_and_scan_failure_leave_public_status_keys_unchanged(
         assert keys == await public_keys()
 
 
-def _report_walk_error(patch, directory):
+def _report_walk_error(
+    patch: pytest.MonkeyPatch, directory: Path, *, unreadable: Path | None = None
+) -> None:
     """Inject a tolerated walk error independently of OS permissions."""
     walk = os.walk
+    target = directory / "private" if unreadable is None else unreadable
 
     def partial_walk(top, *, onerror=None, **options):
+        """Report an inaccessible child without traversing it."""
         for current, dirs, files in walk(top, onerror=onerror, **options):
-            if Path(current) == directory and "private" in dirs:
-                dirs.remove("private")
+            if Path(current) == target.parent and target.name in dirs:
+                dirs.remove(target.name)
                 if onerror is not None:
-                    onerror(PermissionError("cannot list private child"))
+                    filename = None if unreadable is None else str(unreadable)
+                    onerror(PermissionError(errno.EACCES, "cannot list child", filename))
             yield current, dirs, files
 
     patch.setattr(os, "walk", partial_walk)
@@ -1308,6 +1661,210 @@ async def test_partial_live_discovery_queues_readable_files_and_warns(project, m
         _, _, queued = await asyncio.wait_for(worker.file_queue.get(), 10)
         assert queued.path == file
         assert (await _search(server)).startswith(f"{WARNING}{DISCOVERY}\n\n")
+
+
+@pytest.mark.parametrize(
+    "unreadable",
+    [
+        "node_modules",
+        "ignored/private",
+        pytest.param("other", id="outside-includes-guard"),
+    ],
+)
+async def test_unreadable_directory_notice_uses_excludes_not_includes(
+    project, monkeypatch, unreadable
+):
+    project.indexing.include = ["src/**/*.py"]
+    project.indexing.exclude = ["/new/ignored/"]
+    project.indexing.exclude_user_supplied = True
+    async with _server(project) as server:
+        await _seed(server, "src/good.py")
+        worker = _worker(server)
+        worker._debounce_delay = 0
+        file = _source(project, "new/src/readable.py")
+        directory = _root(project) / "new"
+        hidden = directory / unreadable
+        hidden.mkdir(parents=True)
+        _report_walk_error(monkeypatch, directory, unreadable=hidden)
+
+        await worker._index_directory(directory)
+
+        _, _, queued = await asyncio.wait_for(worker.file_queue.get(), 10)
+        assert queued.path == file
+        answer = await _search(server, path="src", query=MISSING_QUERY)
+        expected = f"{WARNING}{DISCOVERY}\n\n" if unreadable == "other" else ""
+        assert answer == expected + NO_RESULTS
+        assert worker._collect_supported_files(directory).incomplete is True
+
+
+@pytest.mark.parametrize(
+    "target_suffix", [pytest.param(".py", id="indexable-guard"), ".txt"]
+)
+async def test_live_discovery_reports_stat_error_for_indexable_entry(
+    project, monkeypatch, target_suffix
+):
+    project.indexing.include = ["*.py"]
+    async with _server(project) as server:
+        await _seed(server)
+        file = _source(project, "new/readable.py")
+        hidden = _source(project, f"new/unreadable{target_suffix}")
+        worker = _worker(server)
+        worker._debounce_delay = 0
+        real_stat = Path.stat
+
+        def fail_entry_stat(path, *args, **kwargs):
+            if path == hidden and kwargs.get("follow_symlinks", True):
+                raise PermissionError(errno.EACCES, "cannot stat entry", str(path))
+            return real_stat(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "stat", fail_entry_stat)
+
+        await worker._index_directory(file.parent)
+
+        _, _, queued = await asyncio.wait_for(worker.file_queue.get(), 10)
+        assert queued.path == file
+        expected = f"{WARNING}{DISCOVERY}\n\n" if target_suffix == ".py" else ""
+        assert await _search(server, query=MISSING_QUERY) == expected + NO_RESULTS
+
+
+@pytest.mark.parametrize(
+    ("relative", "is_link", "warn"),
+    [
+        ("new/other", False, True),
+        ("new/ignored/other", False, False),
+        ("new/other", True, False),
+    ],
+    ids=["unknown", "excluded-unknown", "unreadable-link-target"],
+)
+async def test_live_discovery_checks_type_of_unindexable_entry_with_failed_stat(
+    project, monkeypatch, relative, is_link, warn
+):
+    project.indexing.include = ["src/**/*.py"]
+    project.indexing.exclude = ["/new/ignored/"]
+    project.indexing.exclude_user_supplied = True
+    async with _server(project) as server:
+        await _seed(server, "src/good.py")
+        file = _source(project, "new/src/readable.py")
+        directory = _root(project) / "new"
+        hidden = _root(project) / relative
+        hidden.mkdir(parents=True)
+        worker = _worker(server)
+        worker._debounce_delay = 0
+        real_scandir, real_stat = os.scandir, Path.stat
+
+        def entry_type(*, follow_symlinks=True):
+            """Simulate a type lookup that needs unreadable metadata."""
+            if is_link and not follow_symlinks:
+                return False
+            raise PermissionError(errno.EACCES, "cannot detect entry type", str(hidden))
+
+        @contextmanager
+        def scandir(path):
+            """Override only the metadata that the walk and the type probe see."""
+            with real_scandir(path) as entries:
+                yield (
+                    SimpleNamespace(
+                        name=entry.name,
+                        path=entry.path,
+                        is_dir=entry_type,
+                        is_file=entry_type,
+                        is_symlink=lambda: is_link,
+                    )
+                    if Path(entry.path) == hidden
+                    else entry
+                    for entry in entries
+                )
+
+        def fail_entry_stat(path, *args, **kwargs):
+            if path == hidden and kwargs.get("follow_symlinks", True):
+                raise PermissionError(errno.EACCES, "cannot stat entry", str(path))
+            return real_stat(path, *args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "scandir", scandir)
+            patch.setattr(Path, "stat", fail_entry_stat)
+            await worker._index_directory(directory)
+            _, _, queued = await asyncio.wait_for(worker.file_queue.get(), 10)
+            assert queued.path == file
+            expected = f"{WARNING}{DISCOVERY}\n\n" if warn else ""
+            assert await _search(server, query=MISSING_QUERY) == expected + NO_RESULTS
+            assert worker._collect_supported_files(directory).incomplete is True
+
+
+@pytest.mark.parametrize(
+    ("target", "code", "winerror"),
+    [
+        ("link", errno.ELOOP, None),
+        ("a.py/x", errno.ENOTDIR, None),
+        ("link", errno.EINVAL, 1921),
+    ],
+)
+async def test_broken_live_links_do_not_warn_but_keep_discovery_incomplete(
+    project, monkeypatch, target, code, winerror
+):
+    async with _server(project) as server:
+        await _seed(server)
+        file = _source(project, "new/a.py")
+        link = file.parent / "link"
+        try:
+            link.symlink_to(target)
+        except NotImplementedError:
+            pytest.skip("symlinks are unavailable")
+        except OSError as error:
+            if error.errno in {errno.EACCES, errno.EPERM, errno.ENOSYS, errno.ENOTSUP}:
+                pytest.skip("symlinks are unavailable")
+            if getattr(error, "winerror", None) == 1314:
+                pytest.skip("symlinks require privileges")
+            raise
+        worker = _worker(server)
+        worker._debounce_delay = 0
+        real_stat = Path.stat
+
+        def broken_link_stat(path, *args, **kwargs):
+            if path == link and kwargs.get("follow_symlinks", True):
+                error = OSError(code, "broken link target", str(path))
+                if winerror is not None:
+                    error.winerror = winerror
+                raise error
+            return real_stat(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "stat", broken_link_stat)
+
+        await worker._index_directory(file.parent)
+
+        _, _, queued = await asyncio.wait_for(worker.file_queue.get(), 10)
+        assert queued.path == file
+        assert await _search(server, query=MISSING_QUERY) == NO_RESULTS
+        assert worker._collect_supported_files(file.parent).incomplete is True
+
+
+@pytest.mark.parametrize("repair", ["relist", "relist-parent", "remove", "replace"])
+async def test_live_discovery_notice_ends_when_unreadable_directory_is_resolved(
+    project, monkeypatch, repair
+):
+    async with _server(project) as server:
+        await _seed(server)
+        directory = _root(project) / "new"
+        unreadable = directory / "private"
+        unreadable.mkdir(parents=True)
+        worker = _worker(server)
+        with monkeypatch.context() as patch:
+            _report_walk_error(patch, directory, unreadable=unreadable)
+            await worker._index_directory(directory)
+        assert await _search(server, query=MISSING_QUERY) == (
+            f"{WARNING}{DISCOVERY}\n\n{NO_RESULTS}"
+        )
+
+        if repair == "relist":
+            await worker._index_directory(unreadable)
+        elif repair == "relist-parent":
+            await worker._index_directory(directory)
+        else:
+            unreadable.rmdir()
+            if repair == "replace":
+                unreadable.write_text("no longer a directory", encoding="utf-8")
+
+        assert await _search(server, query=MISSING_QUERY) == NO_RESULTS
 
 
 @pytest.mark.parametrize("stage", ["collecting", "queueing"])
@@ -1358,6 +1915,7 @@ async def test_live_discovery_does_not_warn_for_expected_outcomes(
             file.parent.rmdir()
             if outcome == "replaced-by-file":
                 file.parent.write_text("replacement", encoding="utf-8")
+                assert worker._collect_supported_files(file.parent).incomplete is True
         elif outcome == "coalesced":
             monkeypatch.setattr(worker, "add_file", coalesced)
         else:

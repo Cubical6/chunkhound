@@ -130,11 +130,13 @@ class DiscoveryResult(list[Path]):
         *,
         incomplete: bool = False,
         needs_walk: bool = False,
+        notice_paths: dict[Path, bool] | None = None,
     ) -> None:
-        """Carry whether a partial Git result still needs the native fallback."""
+        """Carry live notice paths, each marked as a directory or a file entry."""
         super().__init__(files)
         self.incomplete = incomplete
         self.needs_walk = needs_walk
+        self.notice_paths = notice_paths if notice_paths is not None else {}
 
 
 def _mem_available_bytes() -> int:
@@ -1206,6 +1208,7 @@ class IndexingCoordinator(BaseService):
         try:
             import time as _t
 
+            scan_started_at = _t.monotonic()
             _t0 = _t.perf_counter()
 
             discovery_task: TaskID | None = None
@@ -1225,7 +1228,6 @@ class IndexingCoordinator(BaseService):
                 )
 
             # Phase 1: Discovery - Discover files in directory (now parallelized)
-            prior_discovery_failures = self.index_gaps.discovery_failure_count
             realtime_files: set[Path] = set()
             self._files_seen_during_discovery = realtime_files
             try:
@@ -1278,9 +1280,7 @@ class IndexingCoordinator(BaseService):
                     return DiscoveryResult(reconciled, incomplete=files.incomplete)
 
                 files = await asyncio.to_thread(_reconcile_realtime_files)
-            self.index_gaps.record_scan_discovery(
-                files.incomplete, prior_discovery_failures
-            )
+            self.index_gaps.record_scan_discovery(files.incomplete, scan_started_at)
             _t1 = _t.perf_counter()
             if discovery_task is not None and self.progress:
                 self.progress.update(

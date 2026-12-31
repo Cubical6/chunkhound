@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import stat
+import time
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
@@ -51,6 +53,7 @@ _DELETE_FAILURE_ROWS = """
     """
 _BUSY_ERRORS = (DatabaseCompactionInProgressError, DatabaseRustPipelineInProgressError)
 INDEXED_HITS_METADATA = "_has_indexed_hits"
+_WINERROR_CANNOT_RESOLVE_FILENAME = 1921
 
 EMPTY_INDEX_CLI = (
     "The index is empty; run `chunkhound index` with the same project path "
@@ -77,62 +80,126 @@ class IndexGapState:
     scanning: bool = False
     scan_succeeded: bool = False
     last_scan_failed: bool = False
-    discovery_incomplete: bool = False
+    scan_discovery_incomplete: bool = False
     started_empty: bool | None = False
     empty_index_advice: str = EMPTY_INDEX_CLI
-    discovery_failure_count: int = 0
+    live_discovery_failures: dict[Path, tuple[bool, float]] = field(
+        default_factory=dict
+    )
     failed_file_deletes: set[str] = field(default_factory=set)
-    failed_directory_deletes: dict[str, set[str]] = field(default_factory=dict)
+    failed_directory_deletes: dict[str, float] = field(default_factory=dict)
+    confirmed_paths: dict[str, float] = field(default_factory=dict)
+    directory_delete_events: dict[str, float] = field(default_factory=dict)
+    directory_failure_tokens: dict[str, object] = field(default_factory=dict)
 
-    def record_discovery_failure(self) -> None:
-        """Keep a partial live listing visible even across an overlapping scan."""
-        self.discovery_failure_count += 1
-        self.discovery_incomplete = True
+    def record_discovery_failures(self, paths: dict[Path, bool]) -> None:
+        """Remember unlisted directories and unreadable entries."""
+        recorded_at = time.monotonic()
+        for path, is_directory in paths.items():
+            self.live_discovery_failures[path] = (is_directory, recorded_at)
 
-    def record_scan_discovery(self, incomplete: bool, prior_failures: int) -> None:
-        """Clear the discovery notice only if the clean listing is still current."""
-        if incomplete or self.discovery_failure_count == prior_failures:
-            self.discovery_incomplete = incomplete
+    def record_live_listing(self, directory: Path, started_at: float) -> None:
+        """Retire older failures covered by a completed listing."""
+        self.live_discovery_failures = {
+            path: failure
+            for path, failure in self.live_discovery_failures.items()
+            if failure[1] >= started_at or not path.is_relative_to(directory)
+        }
+
+    def record_scan_discovery(self, incomplete: bool, started_at: float) -> None:
+        """Preserve live failures that a clean scan may have missed."""
+        self.scan_discovery_incomplete = incomplete
+        if not incomplete:
+            self.live_discovery_failures = {
+                path: failure
+                for path, failure in self.live_discovery_failures.items()
+                if failure[1] >= started_at
+            }
+
+    def confirmed_after(self, path: str, boundary: float) -> bool:
+        """Check whether confirmed live work began after the delete event."""
+        started_at = self.confirmed_paths.get(path)
+        return started_at is not None and started_at > boundary
 
     def record_file_delete_failure(
-        self, path: Path, provider: DatabaseProvider
+        self, path: Path, provider: DatabaseProvider, queued_at: float
     ) -> None:
-        """Remember the database key before the filesystem can change its spelling."""
+        """Remember the database key unless newer work has already repaired it."""
         relative = _delete_path(path, provider.get_base_directory())
-        if relative is not None:
+        if relative is None:
+            return
+        boundary = self.directory_delete_boundary(relative, queued_at)
+        if not self.confirmed_after(relative, boundary):
             self.failed_file_deletes.add(relative)
 
-    def record_directory_delete_failure(self, directory: str) -> None:
-        """Remember an unconfirmed cleanup and start tracking subsequent repairs."""
-        self.failed_directory_deletes[directory] = set()
+    def record_directory_delete_event(self, directory: str, received_at: float) -> None:
+        """Keep the newest delete boundary even when pending work is coalesced."""
+        self.directory_delete_events[directory] = received_at
+        if directory in self.failed_directory_deletes:
+            self.record_directory_delete_failure(directory, received_at)
 
-    def confirm_directory_cleanup(self, directory: str) -> None:
-        """Stop reporting directory cleanup once its file deletes are queued."""
-        self.failed_directory_deletes.pop(directory, None)
+    def directory_delete_boundary(self, path: str, queued_at: float) -> float:
+        """Include coalesced deletes covering the path or any of its ancestors."""
+        boundary = max(queued_at, self.directory_delete_events.get(path, queued_at))
+        for parent in Path(path).parents:
+            key = str(parent) if parent.is_absolute() else parent.as_posix()
+            boundary = max(boundary, self.directory_delete_events.get(key, boundary))
+        return boundary
 
-    def confirm_live_path(self, path: Path, provider: DatabaseProvider) -> None:
-        """Clear earlier live failures covered by a confirmed path update."""
-        self.live_failures.discard(path)
-        if not self.failed_file_deletes and not self.failed_directory_deletes:
+    def record_directory_delete_failure(self, directory: str, queued_at: float) -> None:
+        """Remember an unconfirmed cleanup without losing a newer boundary."""
+        boundary = self.directory_delete_boundary(directory, queued_at)
+        self.failed_directory_deletes[directory] = max(
+            self.failed_directory_deletes.get(directory, boundary), boundary
+        )
+        # Two attempts can fail at the same event boundary.
+        self.directory_failure_tokens[directory] = object()
+
+    def confirm_directory_listing(
+        self,
+        directory: str,
+        prior_failure: object | None,
+        paths: Iterable[Path],
+        provider: DatabaseProvider,
+    ) -> None:
+        """Carry the unresolved rows forward without clearing a concurrent failure."""
+        if prior_failure is None:
             return
+        if self.directory_failure_tokens.get(directory) is not prior_failure:
+            return
+
+        boundary = self.failed_directory_deletes[directory]
+        for path in paths:
+            self.record_file_delete_failure(path, provider, boundary)
+        del self.failed_directory_deletes[directory]
+        del self.directory_failure_tokens[directory]
+
+    def confirm_live_path(
+        self, path: Path, provider: DatabaseProvider, started_at: float
+    ) -> None:
+        """Clear path failures and remember when the confirmed work began."""
+        self.live_failures.discard(path)
         relative = _delete_path(path, provider.get_base_directory())
         if relative is None:
             return
         self.failed_file_deletes.discard(relative)
-        for directory, confirmed in self.failed_directory_deletes.items():
-            if relative == directory or relative.startswith(f"{directory}/"):
-                confirmed.add(relative)
+        self.confirmed_paths[relative] = max(
+            self.confirmed_paths.get(relative, started_at), started_at
+        )
 
     def copy_for_query(self) -> IndexGapState:
         """Isolate the observations from live work while a query is in flight."""
         return replace(
             self,
             live_failures=self.live_failures.copy(),
+            live_discovery_failures=self.live_discovery_failures.copy(),
             failed_file_deletes=self.failed_file_deletes.copy(),
-            failed_directory_deletes={
-                directory: confirmed.copy()
-                for directory, confirmed in self.failed_directory_deletes.items()
-            },
+            failed_directory_deletes=self.failed_directory_deletes.copy(),
+            confirmed_paths=(
+                self.confirmed_paths.copy() if self.failed_directory_deletes else {}
+            ),
+            directory_delete_events={},
+            directory_failure_tokens={},
         )
 
     @contextmanager
@@ -173,6 +240,25 @@ class IndexGapSnapshot:
     database_busy: bool = False
     missing_embeddings: dict[str, int] = field(default_factory=dict)
     embedding_count_busy: bool = False
+    discovery_incomplete: bool = False
+
+
+def is_missing_discovery_path(error: OSError) -> bool:
+    """Distinguish broken paths from uncertain filesystem states."""
+    return (
+        isinstance(error, (FileNotFoundError, NotADirectoryError))
+        or error.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP)
+        or getattr(error, "winerror", None) == _WINERROR_CANNOT_RESOLVE_FILENAME
+    )
+
+
+def _discovery_failure_remains(path: Path, is_directory: bool) -> bool:
+    """Keep uncertain entries but not directories that no longer exist as such."""
+    try:
+        mode = path.stat().st_mode
+    except OSError as error:
+        return not is_missing_discovery_path(error)
+    return not is_directory or stat.S_ISDIR(mode)
 
 
 def _live_path(path: Path, root: Path) -> str | None:
@@ -242,6 +328,10 @@ def _collect(
         if (relative := _live_path(path, root)) is not None
         and (path_filter is None or path_matches_filter(relative, path_filter))
     }
+    snapshot.discovery_incomplete = state.scan_discovery_incomplete or any(
+        _discovery_failure_remains(path, is_directory)
+        for path, (is_directory, _) in state.live_discovery_failures.items()
+    )
 
     def query(sql: str, params: list[Any] | None = None) -> list[dict[str, Any]] | None:
         """Keep the other causes visible if this particular SQL check fails."""
@@ -275,7 +365,9 @@ def _collect(
         )
         for row in rows or ():
             path, directory = row["path"], row["directory"]
-            if directory is not None and path in failed_directories[directory]:
+            if directory is not None and state.confirmed_after(
+                path, failed_directories[directory]
+            ):
                 continue
             if path_filter is None or path_matches_filter(path, path_filter):
                 snapshot.live_failures.add(path)
@@ -412,7 +504,7 @@ def index_gap_warnings(
         warnings.append(
             "The last directory scan failed; check `daemon_status` for details."
         )
-    if any(item.state.discovery_incomplete for item in observations):
+    if any(item.discovery_incomplete for item in observations):
         warnings.append("File discovery was incomplete.")
     missing: dict[str, int] = {}
     for item in observations:

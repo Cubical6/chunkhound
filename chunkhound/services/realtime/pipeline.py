@@ -8,7 +8,7 @@ import stat
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from contextlib import asynccontextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
@@ -24,6 +24,7 @@ from chunkhound.providers.database.duckdb_provider import DuckDBTransactionConfl
 from chunkhound.providers.database.serial_executor import (
     DatabaseTemporarilyUnavailableError,
 )
+from chunkhound.services.index_gaps import is_missing_discovery_path
 from chunkhound.services.indexing_coordinator import DiscoveryResult
 from chunkhound.utils.logging_guard import log_if_not_mcp
 
@@ -36,6 +37,15 @@ from .events import (
 
 if TYPE_CHECKING:
     from chunkhound.database_factory import DatabaseServices
+
+
+@dataclass(frozen=True)
+class _DiscoveryError:
+    """Keep the origin of a tolerated error for notice classification."""
+
+    error: OSError
+    entry: Path | None = None
+    stat_failed: bool = False
 
 
 class RealtimePipelineMixin:
@@ -1152,7 +1162,7 @@ class RealtimePipelineMixin:
             return DiscoveryResult(supported_files)
 
         supported_files = []
-        walk_errors: list[OSError] = []
+        walk_errors: list[_DiscoveryError] = []
 
         def _record_walk_error(error: OSError) -> None:
             """Mark a scan incomplete if an error could hide files."""
@@ -1162,7 +1172,7 @@ class RealtimePipelineMixin:
             # walk error (permission denied, I/O failure) stays incomplete.
             if isinstance(error, FileNotFoundError):
                 return
-            walk_errors.append(error)
+            walk_errors.append(_DiscoveryError(error))
 
         try:
             dir_path.stat()
@@ -1196,7 +1206,9 @@ class RealtimePipelineMixin:
                 except FileNotFoundError:
                     continue
                 except OSError as error:
-                    walk_errors.append(error)
+                    walk_errors.append(
+                        _DiscoveryError(error, file_path, stat_failed=True)
+                    )
                     continue
                 if not stat.S_ISREG(file_stat.st_mode):
                     continue
@@ -1206,12 +1218,12 @@ class RealtimePipelineMixin:
                 except FileNotFoundError:
                     continue
                 except OSError as error:
-                    walk_errors.append(error)
+                    walk_errors.append(_DiscoveryError(error, file_path))
 
         if walk_errors:
             logger.warning(
                 f"Folder discovery for {dir_path} was incomplete: "
-                f"{len(walk_errors)} walk error(s); first={walk_errors[0]}"
+                f"{len(walk_errors)} walk error(s); first={walk_errors[0].error}"
             )
         filter_degraded = simple_handler._path_filter.is_degraded
         if filter_degraded:
@@ -1219,9 +1231,73 @@ class RealtimePipelineMixin:
                 f"Folder discovery for {dir_path} was incomplete: "
                 "the path filter was degraded"
             )
-        return DiscoveryResult(
-            supported_files, incomplete=bool(walk_errors) or filter_degraded
+        # Notice classification must not change file selection or reconcile safety.
+        notice_paths = self._discovery_notice_paths(
+            dir_path, walk_errors, simple_handler
         )
+        if simple_handler._path_filter.is_degraded:
+            notice_paths[dir_path] = True
+        return DiscoveryResult(
+            supported_files,
+            incomplete=bool(walk_errors) or filter_degraded,
+            notice_paths=notice_paths,
+        )
+
+    def _discovery_notice_paths(
+        self,
+        root: Path,
+        errors: list[_DiscoveryError],
+        handler: SimpleEventHandler,
+    ) -> dict[Path, bool]:
+        """Keep errors that could hide files admitted by the indexing policy."""
+        notices: dict[Path, bool] = {}
+        for failure in errors:
+            error, entry = failure.error, failure.entry
+            if is_missing_discovery_path(error):
+                continue
+            path = Path(os.fsdecode(error.filename)) if error.filename else root
+            if entry is None:
+                if handler._path_filter.could_contain_indexed_files(path):
+                    notices[path] = True
+                continue
+            try:
+                should_index = handler._should_index(entry)
+            except (OSError, RuntimeError) as admission_error:
+                # Older Python can raise a runtime error while resolving a link.
+                if isinstance(admission_error, OSError) and is_missing_discovery_path(
+                    admission_error
+                ):
+                    continue
+                should_index = True
+            if not should_index:
+                if (
+                    failure.stat_failed
+                    and self._entry_may_be_directory(entry)
+                    and handler._path_filter.could_contain_indexed_files(path)
+                ):
+                    notices[path] = True
+                continue
+            if error.filename:
+                notices.setdefault(path, False)
+            else:
+                notices[root] = True
+        return notices
+
+    @staticmethod
+    def _entry_may_be_directory(path: Path) -> bool:
+        """Trust known entry types without following a link to its target."""
+        try:
+            with os.scandir(path.parent) as entries:
+                for entry in entries:
+                    if entry.name != path.name:
+                        continue
+                    if entry.is_file(follow_symlinks=False) or entry.is_symlink():
+                        return False
+                    return entry.is_dir(follow_symlinks=False)
+        except OSError:
+            # Without type information the entry could be an unreadable directory.
+            return True
+        return True
 
     def _path_filter_root(self, fallback_path: Path | None = None) -> Path:
         """Return the logical workspace root for realtime scope decisions."""
@@ -1501,6 +1577,13 @@ class RealtimePipelineMixin:
                 # write.
                 file_key = str(file_path)
                 current_time = time.time()
+                if event_type == "dir_deleted":
+                    received_at = time.monotonic()
+                    directory = self._deleted_directory_prefix(
+                        self._normalize_mutation_path(file_path)
+                    )
+                    gaps = self.services.indexing_coordinator.index_gaps
+                    gaps.record_directory_delete_event(directory, received_at)
 
                 if file_key in self._recent_file_events:
                     last_event_type, last_event_time = self._recent_file_events[
@@ -1586,12 +1669,13 @@ class RealtimePipelineMixin:
     async def remove_file(self, file_path: Path) -> None:
         """Remove file from database."""
         logger.debug(f"Removing file from database: {file_path}")
+        started_at = time.monotonic()
         if await self.services.provider.delete_file_completely_async(str(file_path)):
             self.record_index_change()
         self._watcher_indexed.discard(file_path)
         self._unindexed_changes.discard(file_path)
         self.services.indexing_coordinator.index_gaps.confirm_live_path(
-            self._normalize_mutation_path(file_path), self.services.provider
+            self._normalize_mutation_path(file_path), self.services.provider, started_at
         )
         self._debug(f"removed file from database: {file_path}")
         normalized = normalize_file_path(file_path)
@@ -1636,7 +1720,11 @@ class RealtimePipelineMixin:
             return str(path)
 
     async def _cleanup_deleted_directory(
-        self, dir_path: str | Path, *, source_generation: int | None = None
+        self,
+        dir_path: str | Path,
+        *,
+        source_generation: int | None = None,
+        queued_monotonic: float | None = None,
     ) -> int:
         """Queue cleanup work for files that were under a deleted directory.
 
@@ -1644,10 +1732,12 @@ class RealtimePipelineMixin:
         chunkless rows (binary, empty, or unparseable files) are still cleaned
         up alongside chunked rows.
         """
+        queued_at = time.monotonic() if queued_monotonic is None else queued_monotonic
         normalized_dir = self._normalize_mutation_path(dir_path)
         absolute_dir = str(normalized_dir)
-
         relative_dir = self._deleted_directory_prefix(normalized_dir)
+        gaps = self.services.indexing_coordinator.index_gaps
+        prior_failure = gaps.directory_failure_tokens.get(relative_dir)
 
         provider = self.services.provider
         list_paths = getattr(provider, "list_file_paths_under_directory", None)
@@ -1663,6 +1753,14 @@ class RealtimePipelineMixin:
                 for result in search_results
             ]
 
+        gaps.confirm_directory_listing(
+            relative_dir,
+            prior_failure,
+            (Path(path) for path in file_paths if path),
+            provider,
+        )
+        # A child still represents the directory event, not its own enqueue time.
+        boundary = gaps.directory_delete_boundary(relative_dir, queued_at)
         queued_files = 0
         for file_path in file_paths:
             if not file_path:
@@ -1672,13 +1770,12 @@ class RealtimePipelineMixin:
                     "delete",
                     file_path,
                     source_generation=source_generation,
+                    queued_monotonic=boundary,
                 )
             )
             if accepted:
                 queued_files += 1
 
-        gaps = self.services.indexing_coordinator.index_gaps
-        gaps.confirm_directory_cleanup(relative_dir)
         logger.info(
             "Queued cleanup for "
             f"{queued_files} files from deleted directory: {absolute_dir}"
@@ -1795,6 +1892,7 @@ class RealtimePipelineMixin:
         sample_paths = ", ".join(
             str(mutation.path) for mutation in executable_mutations[:3]
         )
+        started_at = time.monotonic()
         try:
             removed = await self.services.provider.delete_files_batch_async(
                 [str(mutation.path) for mutation in executable_mutations]
@@ -1803,7 +1901,9 @@ class RealtimePipelineMixin:
                 self.record_index_change()
             gaps = self.services.indexing_coordinator.index_gaps
             for mutation in executable_mutations:
-                gaps.confirm_live_path(mutation.path, self.services.provider)
+                gaps.confirm_live_path(
+                    mutation.path, self.services.provider, started_at
+                )
                 self._watcher_indexed.discard(mutation.path)
                 self._unindexed_changes.discard(mutation.path)
                 self._record_processing_finished(mutation.path, completed=True)
@@ -1882,6 +1982,7 @@ class RealtimePipelineMixin:
             await self._cleanup_deleted_directory(
                 mutation.path,
                 source_generation=mutation.source_generation,
+                queued_monotonic=mutation.queued_monotonic,
             )
             completed = True
         except DatabaseTemporarilyUnavailableError:
@@ -1904,6 +2005,7 @@ class RealtimePipelineMixin:
         """Index files in a newly created directory."""
         self._record_processing_started(dir_path)
         gaps = self.services.indexing_coordinator.index_gaps
+        started_at = time.monotonic()
         completed = False
         try:
             supported_files = await asyncio.to_thread(
@@ -1914,10 +2016,8 @@ class RealtimePipelineMixin:
             for file_path in supported_files:
                 await self.add_file(file_path, priority="change")
 
-            if supported_files.incomplete and not await asyncio.to_thread(
-                dir_path.is_file
-            ):
-                gaps.record_discovery_failure()
+            gaps.record_live_listing(dir_path, started_at)
+            gaps.record_discovery_failures(supported_files.notice_paths)
             logger.debug(
                 f"Queued {len(supported_files)} files from new directory: {dir_path}"
             )
@@ -1927,7 +2027,7 @@ class RealtimePipelineMixin:
             completed = True
 
         except Exception as e:
-            gaps.record_discovery_failure()
+            gaps.record_discovery_failures({dir_path: True})
             logger.error(f"Error indexing new directory {dir_path}: {e}")
             self._record_processing_error()
             self._set_error(f"Error indexing new directory {dir_path}: {e}")
@@ -2201,11 +2301,12 @@ class RealtimePipelineMixin:
             return
         gaps = self.services.indexing_coordinator.index_gaps
         if mutation.operation == "dir_delete":
-            gaps.record_directory_delete_failure(
-                self._deleted_directory_prefix(mutation.path)
-            )
+            directory = self._deleted_directory_prefix(mutation.path)
+            gaps.record_directory_delete_failure(directory, mutation.queued_monotonic)
         elif not self._delete_mutation_is_stale(mutation):
-            gaps.record_file_delete_failure(mutation.path, self.services.provider)
+            gaps.record_file_delete_failure(
+                mutation.path, self.services.provider, mutation.queued_monotonic
+            )
 
     async def _process_change_mutation(self, mutation: RealtimeMutation) -> None:
         """Apply a text update, remembering paths that vanished before processing."""
@@ -2231,6 +2332,7 @@ class RealtimePipelineMixin:
         """Apply a live update and keep its text failure until a confirmed repair."""
         file_path = mutation.path
         coordinator = self.services.indexing_coordinator
+        started_at = time.monotonic()
         result = await coordinator.process_file(file_path, skip_embeddings=True)
         normalized = normalize_file_path(file_path)
         status = result.get("status")
@@ -2243,14 +2345,14 @@ class RealtimePipelineMixin:
             ):
                 self._record_live_failure(mutation)
             else:
-                gaps.confirm_live_path(file_path, self.services.provider)
+                gaps.confirm_live_path(file_path, self.services.provider, started_at)
             async with self._file_condition:
                 self.failed_files.add(normalized)
                 self._file_condition.notify_all()
             return False
         if hasattr(self.services.provider, "flush"):
             await self.services.provider.flush()
-        gaps.confirm_live_path(file_path, self.services.provider)
+        gaps.confirm_live_path(file_path, self.services.provider, started_at)
         if result.get("chunks"):
             self.record_index_change()
         self._unindexed_changes.discard(file_path)

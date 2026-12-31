@@ -20,10 +20,17 @@ _NOT_HELD = {
 }
 
 
+def _provider(base_directory: Path, **methods: object) -> SimpleNamespace:
+    """Provide the database root and default to an unheld connection."""
+    return SimpleNamespace(
+        **{**_NOT_HELD, "get_base_directory": lambda: base_directory, **methods}
+    )
+
+
 @pytest.fixture
-async def service():
+async def service(tmp_path: Path):
     services = MagicMock()
-    services.provider = SimpleNamespace(**_NOT_HELD)
+    services.provider = _provider(tmp_path)
     svc = RealtimeIndexingService(
         services=services,
         config=MagicMock(),
@@ -75,7 +82,7 @@ async def test_change_processing_retries_when_compaction_is_active(
         indexing_coordinator=SimpleNamespace(
             process_file=flaky_process_file, index_gaps=IndexGapState()
         ),
-        provider=SimpleNamespace(flush=AsyncMock(), **_NOT_HELD),
+        provider=_provider(tmp_path, flush=AsyncMock()),
     )
     service.add_file = AsyncMock(return_value=True)
 
@@ -127,7 +134,7 @@ async def test_change_processing_retries_when_rust_pipeline_owns_db(
         indexing_coordinator=SimpleNamespace(
             process_file=flaky_process_file, index_gaps=IndexGapState()
         ),
-        provider=SimpleNamespace(flush=AsyncMock(), **_NOT_HELD),
+        provider=_provider(tmp_path, flush=AsyncMock()),
     )
     service.add_file = AsyncMock(return_value=True)
 
@@ -190,13 +197,14 @@ async def test_write_rejected_while_db_held_waits_for_release(
         indexing_coordinator=SimpleNamespace(
             process_file=process_while_held, index_gaps=IndexGapState()
         ),
-        provider=SimpleNamespace(
+        provider=_provider(
+            tmp_path,
             flush=AsyncMock(),
             rust_pipeline_store_phase=lambda: None,
             rust_pipeline_progress=lambda: (0.0, None)
             if held and hold_flag == "is_rust_pipeline_in_progress"
             else None,
-            **{**_NOT_HELD, hold_flag: lambda: held},
+            **{hold_flag: lambda: held},
         ),
     )
     service.add_file = AsyncMock(return_value=True)
@@ -247,7 +255,7 @@ async def test_compaction_retry_budget_exhaustion_marks_failure(
         indexing_coordinator=SimpleNamespace(
             process_file=always_busy, index_gaps=IndexGapState()
         ),
-        provider=SimpleNamespace(flush=AsyncMock(), **_NOT_HELD),
+        provider=_provider(tmp_path, flush=AsyncMock()),
     )
     service.add_file = AsyncMock(return_value=True)
 
@@ -286,9 +294,7 @@ async def test_delete_processing_retries_when_compaction_is_active(
 
     service.services = SimpleNamespace(
         indexing_coordinator=SimpleNamespace(index_gaps=IndexGapState()),
-        provider=SimpleNamespace(
-            delete_file_completely_async=flaky_delete, **_NOT_HELD
-        ),
+        provider=_provider(tmp_path, delete_file_completely_async=flaky_delete),
     )
 
     await service._enqueue_mutation(service._build_mutation("delete", target_file))
@@ -436,7 +442,7 @@ async def test_embed_compaction_retry_budget_exhaustion_marks_failure(
         indexing_coordinator=SimpleNamespace(
             generate_missing_embeddings=always_busy_generate,
         ),
-        provider=SimpleNamespace(**_NOT_HELD),
+        provider=_provider(tmp_path),
     )
 
     await service._enqueue_mutation(service._build_mutation("embed", target_file))
