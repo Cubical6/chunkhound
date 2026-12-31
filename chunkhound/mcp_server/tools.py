@@ -977,7 +977,7 @@ async def deep_research_impl(
         previous_query: Prior query for follow-up framing (optional). When set, the synthesis stage frames the answer in the prior topic's context. Does not affect which code is searched or retrieved.
 
     Returns:
-        Dict with answer and metadata
+        Dict with answer, metadata, and any prepended warnings listed separately.
 
     Raises:
         ValueError: If LLM, embeddings, or reranker are not configured
@@ -1032,6 +1032,7 @@ async def deep_research_impl(
     if warnings:
         notices = "\n".join(warnings)
         result["answer"] = f"{notices}\n\n{result.get('answer', '')}"
+        result["warnings"] = warnings
     return result
 
 

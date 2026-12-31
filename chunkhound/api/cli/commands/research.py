@@ -12,6 +12,7 @@ from chunkhound.database_factory import DatabaseServices, create_services
 from chunkhound.embeddings import EmbeddingManager
 from chunkhound.llm_manager import LLMManager
 from chunkhound.mcp_server.tools import deep_research_impl
+from chunkhound.utils.path_scope import WARNING_PREFIX, PathScopeNoticeError
 
 from ..utils.provider_setup import setup_embedding_manager, setup_llm_manager
 from ..utils.rich_output import RichOutputFormatter
@@ -65,7 +66,17 @@ async def run_research(
                 "Try a more specific query or check that relevant code exists.",
             )
             print("\n")
+            warnings = result.get("warnings")
+            if warnings:
+                answer = answer.removeprefix("\n".join(warnings) + "\n\n")
+                # Keep notices with the answer when quiet mode redirects progress.
+                for warning in warnings:
+                    print(f"[WARN] {warning.removeprefix(WARNING_PREFIX)}")
+                print()
             print(answer)
+        except PathScopeNoticeError as e:
+            formatter.error(f"Research failed: {e.plain_text()}")
+            sys.exit(1)
         except Exception as e:
             formatter.error(f"Research failed: {e}")
             logger.exception("Full error details:")

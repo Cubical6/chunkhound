@@ -8,6 +8,7 @@ import os
 import subprocess
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import ExitStack, asynccontextmanager, contextmanager, suppress
+from io import StringIO
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
@@ -16,6 +17,7 @@ from typing import Any
 import httpx
 import pytest
 from duckdb import BinderException
+from loguru import logger
 
 from chunkhound import pipeline_bridge
 from chunkhound.api.cli.commands.research import research_command
@@ -106,6 +108,7 @@ class _ResearchModel(FakeLLMProvider):
     """Answer from the real research pipeline without contacting a model."""
 
     on_completion: Callable[[], Awaitable[None]] | None = None
+    answer = (ANSWER + " ") * 24
 
     async def complete(
         self,
@@ -121,7 +124,7 @@ class _ResearchModel(FakeLLMProvider):
             if self.on_completion is not None:
                 callback, self.on_completion = self.on_completion, None
                 await callback()
-            content = (ANSWER + " ") * 24
+            content = self.answer
         return LLMResponse(
             content=content, tokens_used=100, model=self.model, finish_reason="stop"
         )
@@ -363,6 +366,20 @@ async def _cli_search(
                 verbose=False, regex=regex, single_hop=single_hop, multi_hop=False,
                 query=query, page_size=10, offset=0, path_filter=path,
                 last_n_commits=last_n_commits,
+            ),
+            config,
+        )
+
+
+async def _cli_research(config: Config, *, path: str | None = None) -> None:
+    """Run research against the persisted index and release its connections."""
+    with _close_cli_databases():
+        await research_command(
+            argparse.Namespace(
+                verbose=False,
+                query="What does alpha do?",
+                path_filter=path,
+                previous_query=None,
             ),
             config,
         )
@@ -680,8 +697,66 @@ async def test_cli_research_warns_only_when_it_reads_the_empty_index(
 
     expected = EMPTY_RESEARCH_ANSWER.rstrip()
     if not diff_only:
-        expected = f"{WARNING}{EMPTY_CLI}\n\n{expected}"
+        expected = f"[WARN] {EMPTY_CLI}\n\n{expected}"
     assert capsys.readouterr().out.strip() == expected
+
+
+@pytest.mark.parametrize("quiet", [False, True], ids=["normal", "quiet"])
+async def test_cli_research_keeps_plain_notices_on_stdout_and_preserves_answer(
+    project: Config,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    quiet: bool,
+) -> None:
+    if quiet:
+        monkeypatch.setenv("CHUNKHOUND_QUICKRESEARCH_QUIET", "1")
+    answer_line = f"{WARNING}This line belongs to the answer."
+    model_answer = f"{answer_line}\n\n{_ResearchModel.answer}"
+    monkeypatch.setattr(_ResearchModel, "answer", model_answer)
+    notice = f"{PARSE}: `bad.py`."
+    async with _server(project) as server:
+        await _seed(server)
+        await _skip_row(_db(server), "bad.py", "timeout")
+        mcp = await _research(server)
+    capsys.readouterr()
+
+    await _cli_research(project)
+
+    assert mcp.startswith(f"{WARNING}{notice}\n\n{answer_line}\n")
+    captured = capsys.readouterr()
+    mcp_answer = mcp.split("\n\n", 1)[1].rstrip()
+    assert captured.out.rstrip().endswith(f"[WARN] {notice}\n\n{mcp_answer}")
+    assert captured.out.count(notice) == 1
+    assert notice not in captured.err
+
+
+@pytest.mark.parametrize("gap", [True, False], ids=["with-gap", "healthy"])
+async def test_cli_research_unmatched_path_logs_traceback_only_without_notice(
+    project: Config, capsys: pytest.CaptureFixture[str], gap: bool
+) -> None:
+    async with _server(project) as server:
+        if gap:
+            await _skip_row(_db(server), "other/good.py", "binary_file")
+        else:
+            await _seed(server, "other/good.py")
+    capsys.readouterr()
+    logs = StringIO()
+    sink = logger.add(logs, level="ERROR", diagnose=False)
+    try:
+        with pytest.raises(SystemExit) as error:
+            await _cli_research(project, path="missing")
+    finally:
+        logger.remove(sink)
+
+    assert error.value.code == 1
+    captured = capsys.readouterr()
+    assert "Research failed: path 'missing' matches no indexed file." in captured.out
+    expected = "Top-level directories: other/"
+    if gap:
+        expected += f"\n\n{NO_CONTENT}"
+    assert captured.out.rstrip().endswith(expected)
+    assert WARNING not in captured.out + captured.err + logs.getvalue()
+    assert ("Traceback (most recent call last):" in logs.getvalue()) is (not gap)
 
 
 async def test_02_scan_timeout_warns_above_hits_until_repaired(project, monkeypatch):
@@ -1587,7 +1662,7 @@ async def test_failed_delete_keeps_the_logical_link_name_and_ignores_outside_pat
 
 async def test_06_discovery_and_scan_failure_leave_public_status_keys_unchanged(project, monkeypatch):
     async with _server(project) as server:
-        await _seed(server)
+        await _seed(server, "other/good.py")
         original = file_patterns._rust_scan_files_counted
 
         async def public_keys():
@@ -1610,6 +1685,7 @@ async def test_06_discovery_and_scan_failure_leave_public_status_keys_unchanged(
             patch.setattr(file_patterns, "_rust_scan_files_counted", partial_walk)
             await _scan(server)
         assert DISCOVERY in await _search(server)
+        assert DISCOVERY in await _search(server, path="other")
 
         async def failed_discovery(*args, **kwargs):
             raise PermissionError("walk failed")
@@ -1664,6 +1740,101 @@ async def test_partial_live_discovery_queues_readable_files_and_warns(project, m
 
 
 @pytest.mark.parametrize(
+    ("path_filter", "warn"),
+    [
+        (None, True),
+        ("a/", True),
+        ("b/", True),
+        ("a/b/", True),
+        ("a/b/c/", True),
+        ("b/c/", True),
+        ("a/b/x.py", True),
+        ("b/x.py", True),
+        ("other/", False),
+        ("c/", False),
+        ("x.py", False),
+        ("ab/", False),
+        ("a/bc/", False),
+    ],
+)
+async def test_mcp_search_scopes_unreadable_directory_notice(
+    project: Config,
+    monkeypatch: pytest.MonkeyPatch,
+    path_filter: str | None,
+    warn: bool,
+) -> None:
+    root = _root(project)
+    unreadable = root / "a" / "b"
+    unreadable.mkdir(parents=True)
+    indexed = path_filter or ""
+    if not indexed or indexed.endswith("/"):
+        indexed += "good.py"
+    async with _server(project) as server:
+        await _seed(server, f"indexed/{indexed}")
+        with monkeypatch.context() as patch:
+            _report_walk_error(patch, root / "a", unreadable=unreadable)
+            await _worker(server)._index_directory(root / "a")
+
+        answer = await _search(server, path=path_filter, query=MISSING_QUERY)
+
+    expected = f"{WARNING}{DISCOVERY}\n\n" if warn else ""
+    assert answer == expected + NO_RESULTS
+
+
+@pytest.mark.skipif(
+    os.name == "nt", reason="Windows cannot store a literal backslash in a name"
+)
+@pytest.mark.parametrize(
+    ("path_filter", "warn"),
+    [
+        ("a/b/", True),
+        ("b/", True),
+        ("a/b/x.py", True),
+        ("b/x.py", True),
+        ("other/", False),
+    ],
+)
+async def test_mcp_search_scopes_unreadable_directory_with_literal_backslash(
+    project: Config,
+    monkeypatch: pytest.MonkeyPatch,
+    path_filter: str,
+    warn: bool,
+) -> None:
+    root = _root(project)
+    unreadable = root / r"a\b"
+    unreadable.mkdir()
+    indexed = path_filter + "good.py" if path_filter.endswith("/") else path_filter
+    async with _server(project) as server:
+        await _seed(server, f"indexed/{indexed}")
+        with monkeypatch.context() as patch:
+            _report_walk_error(patch, root, unreadable=unreadable)
+            await _worker(server)._index_directory(root)
+
+        answer = await _search(server, path=path_filter, query=MISSING_QUERY)
+
+    expected = f"{WARNING}{DISCOVERY}\n\n" if warn else ""
+    assert answer == expected + NO_RESULTS
+
+
+@pytest.mark.parametrize("location", ["root", "outside"])
+async def test_mcp_search_keeps_root_and_outside_discovery_notices(
+    project: Config, location: str
+) -> None:
+    root = _root(project)
+    failed = root if location == "root" else root.parent / "outside"
+    failed.mkdir(exist_ok=True)
+    async with _server(project) as server:
+        await _seed(server, "other/good.py")
+        _services(server).indexing_coordinator.index_gaps.record_discovery_failures(
+            {failed: True}
+        )
+
+        answer = await _search(server, path="other", query=MISSING_QUERY)
+
+    assert answer == f"{WARNING}{DISCOVERY}\n\n{NO_RESULTS}"
+
+
+@pytest.mark.parametrize(
     "unreadable",
     [
         "node_modules",
@@ -1678,7 +1849,7 @@ async def test_unreadable_directory_notice_uses_excludes_not_includes(
     project.indexing.exclude = ["/new/ignored/"]
     project.indexing.exclude_user_supplied = True
     async with _server(project) as server:
-        await _seed(server, "src/good.py")
+        await _seed(server, "src/new/good.py")
         worker = _worker(server)
         worker._debounce_delay = 0
         file = _source(project, "new/src/readable.py")
@@ -1691,7 +1862,7 @@ async def test_unreadable_directory_notice_uses_excludes_not_includes(
 
         _, _, queued = await asyncio.wait_for(worker.file_queue.get(), 10)
         assert queued.path == file
-        answer = await _search(server, path="src", query=MISSING_QUERY)
+        answer = await _search(server, path="new", query=MISSING_QUERY)
         expected = f"{WARNING}{DISCOVERY}\n\n" if unreadable == "other" else ""
         assert answer == expected + NO_RESULTS
         assert worker._collect_supported_files(directory).incomplete is True
@@ -1705,7 +1876,8 @@ async def test_live_discovery_reports_stat_error_for_indexable_entry(
 ):
     project.indexing.include = ["*.py"]
     async with _server(project) as server:
-        await _seed(server)
+        await _seed(server, "other/good.py")
+        await _seed(server, "indexed/new/good.py")
         file = _source(project, "new/readable.py")
         hidden = _source(project, f"new/unreadable{target_suffix}")
         worker = _worker(server)
@@ -1725,6 +1897,9 @@ async def test_live_discovery_reports_stat_error_for_indexable_entry(
         assert queued.path == file
         expected = f"{WARNING}{DISCOVERY}\n\n" if target_suffix == ".py" else ""
         assert await _search(server, query=MISSING_QUERY) == expected + NO_RESULTS
+        scoped = await _search(server, path="new", query=MISSING_QUERY)
+        assert scoped == expected + NO_RESULTS
+        assert await _search(server, path="other", query=MISSING_QUERY) == NO_RESULTS
 
 
 @pytest.mark.parametrize(
@@ -2156,7 +2331,7 @@ async def test_13_interrupted_write_warns_in_mcp_and_cli_until_reindexed(
             project,
         )
     output = capsys.readouterr().out
-    assert f"{WARNING}{INCOMPLETE}" in output and ANSWER in output
+    assert f"[WARN] {INCOMPLETE}" in output and ANSWER in output
     async with _server(project) as server:
         await _scan(server)
         assert WARNING not in await _search(server)
@@ -2749,10 +2924,8 @@ async def test_cli_embedding_gap_notice_only_for_vector_queries(
         assert WARNING not in output and "[WARN]" not in output and "bad.py" in output
     else:
         hit = ANSWER if mode == "research" else "good.py"
-        notice = MISSING_BAD_VECTOR
-        if mode != "research":
-            notice = "[WARN] " + notice.removeprefix(WARNING)
-            assert WARNING not in output
+        notice = "[WARN] " + MISSING_BAD_VECTOR.removeprefix(WARNING)
+        assert WARNING not in output
         assert notice in output
         assert output.index(notice) < output.index(hit)
 

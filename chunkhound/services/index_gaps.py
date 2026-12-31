@@ -252,6 +252,30 @@ def is_missing_discovery_path(error: OSError) -> bool:
     )
 
 
+def _discovery_failure_in_scope(
+    path: Path, root: Path, is_directory: bool, path_filter: str
+) -> bool:
+    """Match known discovery gaps without probing the filesystem."""
+    try:
+        relative = path.relative_to(root)
+    except ValueError:
+        return True
+    if not relative.parts or ".." in relative.parts:
+        return True
+    normalized = relative.as_posix().replace("\\", "/")
+    if not is_directory:
+        return path_matches_filter(normalized, path_filter)
+    if path_matches_filter(f"{normalized}/", path_filter):
+        return True
+
+    # A descendant filter must start with a directory suffix on a segment boundary.
+    segments = normalized.split("/")
+    return any(
+        path_filter.startswith("/".join(segments[start:]) + "/")
+        for start in range(len(segments))
+    )
+
+
 def _discovery_failure_remains(path: Path, is_directory: bool) -> bool:
     """Keep uncertain entries but not directories that no longer exist as such."""
     try:
@@ -331,6 +355,8 @@ def _collect(
     snapshot.discovery_incomplete = state.scan_discovery_incomplete or any(
         _discovery_failure_remains(path, is_directory)
         for path, (is_directory, _) in state.live_discovery_failures.items()
+        if path_filter is None
+        or _discovery_failure_in_scope(path, root, is_directory, path_filter)
     )
 
     def query(sql: str, params: list[Any] | None = None) -> list[dict[str, Any]] | None:
