@@ -458,7 +458,6 @@ chunkhound/services/research/shared/budget_calculator.py: E501 | f"input={input_
 chunkhound/services/research/shared/chunk_context_builder.py: E501 | ...     {"start_line": 1, "end_line": 10, "symbol": "main", "content": "def main():..."}
 chunkhound/services/research/shared/chunk_range.py: E501 | # Heuristic: function signatures often have (...) or start with keywords
 chunkhound/services/research/shared/chunk_range.py: E501 | # If this chunk is marked as a complete function/class/method, use its exact boundaries
-chunkhound/services/research/shared/citation_manager.py: E501 | including reference mapping, citation remapping, validation, and source footer generation.
 chunkhound/services/research/shared/context_manager.py: E501 | """Check if chunk is 100% duplicate of any previously explored data in BFS graph.
 chunkhound/services/research/shared/context_manager.py: E501 | """Detect if node has new information vs all previously explored nodes in BFS graph.
 chunkhound/services/research/shared/context_manager.py: E501 | # Check each chunk against global explored data (entire BFS graph, not just ancestors)
@@ -568,7 +567,6 @@ chunkhound/services/research/v1/synthesis_engine.py: E501 | # Cap cluster target
 chunkhound/services/research/v1/synthesis_engine.py: E501 | # Proportional output budget: each cluster gets output proportional to its input share
 chunkhound/services/research/v1/synthesis_engine.py: E501 | # The LLM needs to know how much content it's integrating to prioritize effectively
 chunkhound/services/research/v1/synthesis_engine.py: E501 | - You are synthesizing {len(cluster_results)} cluster analyses totaling ~{total_input_tokens:,} tokens
-chunkhound/services/research/v1/synthesis_engine.py: E501 | NOTE: All citation numbers [N] in the cluster analyses have been remapped to match the global Source References table above. Simply preserve these citations as you integrate the analyses.
 chunkhound/services/research/v1/synthesis_engine.py: E501 | all_chunks: All chunks from clusters (will be filtered to match synthesized files)
 chunkhound/services/research/v1/synthesis_engine.py: E501 | chunks: All chunks from BFS traversal (will be filtered to match budgeted files)
 chunkhound/services/research/v1/synthesis_engine.py: E501 | f"(input: {total_input_tokens:,} tokens, output budget: {max_output_tokens:,} tokens, "

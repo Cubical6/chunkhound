@@ -16,6 +16,7 @@ import signal
 import subprocess
 import sys
 from abc import abstractmethod
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -301,6 +302,14 @@ async def terminate_cli_process(
         pass
 
 
+@dataclass(frozen=True)
+class CLICompletion:
+    """Keep the output and completion status together for one request."""
+
+    content: str
+    finish_reason: str = "stop"  # Most CLIs report no reason.
+
+
 class BaseCLIProvider(LLMProvider):
     """Base class for CLI-based LLM providers.
 
@@ -376,6 +385,19 @@ class BaseCLIProvider(LLMProvider):
         """
         ...
 
+    async def _run_cli_completion(
+        self,
+        prompt: str,
+        system: str | None,
+        max_completion_tokens: int | None,
+        timeout: int | None,
+    ) -> CLICompletion:
+        """Run a completion with a default status for text-only providers."""
+        content = await self._run_cli_command(
+            prompt, system, max_completion_tokens, timeout
+        )
+        return CLICompletion(content)
+
     @abstractmethod
     def _get_provider_name(self) -> str:
         """Get the provider name for this CLI provider.
@@ -420,9 +442,10 @@ class BaseCLIProvider(LLMProvider):
         """
         try:
             output_limit = self.resolve_synthesis_output_limit(max_completion_tokens)
-            content = await self._run_cli_command(
+            completion = await self._run_cli_completion(
                 prompt, system, output_limit.max_tokens, timeout
             )
+            content = completion.content
 
             # Validate content is not empty
             if not content or not content.strip():
@@ -454,7 +477,7 @@ class BaseCLIProvider(LLMProvider):
                 content=content,
                 tokens_used=total_tokens,
                 model=self._model,
-                finish_reason="stop",  # CLI doesn't provide this
+                finish_reason=completion.finish_reason,
             )
 
         except RuntimeError:

@@ -3,8 +3,7 @@
 This module provides quality control mechanisms for synthesis outputs including:
 - Verbosity filtering: Remove common LLM meta-commentary and defensive patterns
 - Quality validation: Check for theoretical placeholders, citation density, and vague measurements
-- Citation validation: Ensure proper numbered reference citations
-- Citation sorting: Sort consecutive citation sequences for readability
+- Citation validation: Report citation metrics and warnings without editing text
 
 Quality checks act as safety nets even with good prompting, ensuring outputs are
 concrete, well-cited, and actionable rather than vague or theoretical.
@@ -18,7 +17,6 @@ from loguru import logger
 from chunkhound.llm_manager import LLMManager
 from chunkhound.services.research.shared.models import (
     _CITATION_PATTERN,
-    _CITATION_SEQUENCE_PATTERN,
     REQUIRE_CITATIONS,
 )
 
@@ -167,7 +165,7 @@ class QualityValidator:
             chunks: Chunks that were analyzed
 
         Returns:
-            Answer with citations appended if missing
+            Answer text unchanged
         """
         if not REQUIRE_CITATIONS:
             return answer
@@ -221,37 +219,4 @@ class QualityValidator:
                 f"({citation_count} total citations). Consider reviewing prompt emphasis."
             )
 
-        # Sort citation sequences for improved readability
-        answer = self.sort_citation_sequences(answer)
-
         return answer
-
-    def sort_citation_sequences(self, text: str) -> str:
-        """Sort inline citation sequences in ascending numerical order.
-
-        Transforms sequences like [11][2][1][5] into [1][2][5][11] for improved
-        readability. Only sorts consecutive citations - isolated citations and
-        citations separated by text remain in their original positions.
-
-        Args:
-            text: Text containing citation sequences
-
-        Returns:
-            Text with sorted citation sequences
-
-        Examples:
-            >>> sort_citation_sequences("Algorithm [11][2][1] uses BFS")
-            "Algorithm [1][2][11] uses BFS"
-
-            >>> sort_citation_sequences("Timeout [5] and threshold [3][1][2]")
-            "Timeout [5] and threshold [1][2][3]"
-        """
-
-        def sort_sequence(match: re.Match[str]) -> str:
-            """Extract numbers, sort numerically, and reconstruct."""
-            sequence = match.group(0)
-            numbers = re.findall(r"\d+", sequence)
-            sorted_numbers = sorted(int(n) for n in numbers)
-            return "".join(f"[{n}]" for n in sorted_numbers)
-
-        return _CITATION_SEQUENCE_PATTERN.sub(sort_sequence, text)

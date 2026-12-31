@@ -325,7 +325,13 @@ class ResearchConfig(BaseSettings):
         ge=1,
         le=50,
         description=(
-            "Maximum number of import source files to fetch per synthesis (1-50)"
+            "Import file limit (1-50). Normal imports have a separate limit in "
+            "each exploration phase and can exceed it together. Extra Composer and "
+            "indexed imports use the slots left after counting distinct normal and "
+            "extra paths across depth and gap detection. Already counted paths do "
+            "not need another slot. Imports of gap-only sources that do not fit the "
+            "normal selection can reuse slots taken by normal imports in depth "
+            "exploration."
         ),
     )
 

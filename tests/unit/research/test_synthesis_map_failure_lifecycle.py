@@ -64,10 +64,12 @@ async def _run_maps(
     count: int,
     concurrency: int,
 ) -> list[dict[str, Any]]:
+    """Run the map stage with a deterministic set of source groups."""
     return await service._run_synthesis_maps(
         cluster_groups=_clusters(count),
         context=ResearchContext(root_query="query"),
         prioritized_chunks=[],
+        file_reference_map={f"cluster-{i}.py": i + 1 for i in range(count)},
         synthesis_budgets={"output_tokens": 30_000},
         constants_context="constants",
         evidence_ledger=cast(Any, _Ledger()),
