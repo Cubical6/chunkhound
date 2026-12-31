@@ -15,10 +15,9 @@ of the asyncio ``event_queue``; this class owns the worker's callbacks:
   that discovery reports an incomplete scan (a walk/stat error was tolerated),
   the deletes are skipped and the discovered files are still indexed.
 
-This is the default consumer since Milestone 4a: it is constructed unless
-``indexing.realtime_consumer`` is ``"python"``. When the native extension
-cannot be built, the service leaves ``rust_consumer`` as ``None`` and the
-producer falls back to the Python queue path.
+This consumer is constructed when ``indexing.realtime_consumer`` is
+``"rust"``. When the native extension cannot be built, the service leaves
+``rust_consumer`` as ``None`` and the producer falls back to the Python queue path.
 """
 
 import threading

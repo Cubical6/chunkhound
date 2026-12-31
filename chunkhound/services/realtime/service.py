@@ -283,9 +283,8 @@ class RealtimeIndexingService(RealtimeStartupMixin, RealtimePipelineMixin):
         self._indexed_files: set[str] = set()
         self._removed_files: set[str] = set()
         self._stopping = False
-        # Rust consumer (the default since Milestone 4a). None when
-        # ``realtime_consumer = "python"`` or when the native consumer could
-        # not be built, in which case the producer uses the Python queue path.
+        # Rust consumer, or None when Python is selected or the native
+        # consumer could not be built; the producer then uses the Python queue.
         self.rust_consumer: Any | None = None
         self._retiring_rust_consumer = None
         self._rust_consumer_starts_refused = False
@@ -356,14 +355,12 @@ class RealtimeIndexingService(RealtimeStartupMixin, RealtimePipelineMixin):
         return default_realtime_backend_for_current_install()
 
     def _rust_realtime_consumer_enabled(self) -> bool:
-        """True when the Rust consumer is selected for this run.
+        """Return whether the Rust consumer is explicitly selected.
 
-        Default since Milestone 4a: an absent flag (duck-typed configs that
-        predate the field) also selects Rust. Only an explicit ``"python"``
-        keeps the legacy asyncio consumer.
+        Configs without the field select the Python consumer.
         """
         indexing = getattr(self.config, "indexing", None)
-        return getattr(indexing, "realtime_consumer", "rust") == "rust"
+        return getattr(indexing, "realtime_consumer", "python") == "rust"
 
     def _rust_consumer_snapshot(self) -> dict[str, Any] | None:
         """The Rust consumer's status snapshot, or ``None`` when it is absent."""
@@ -450,9 +447,9 @@ class RealtimeIndexingService(RealtimeStartupMixin, RealtimePipelineMixin):
                     consumer.start()
                 except Exception as error:
                     # The native extension is unavailable (not built, or an
-                    # incompatible build). Rust is the default, so a daemon
-                    # must not fail to start over it: record the failure for
-                    # status and leave ``rust_consumer`` as None, which makes
+                    # incompatible build). The daemon must not fail to start:
+                    # record the failure for status and leave ``rust_consumer``
+                    # as None, which makes
                     # every producer path fall back to the Python queue.
                     self._rust_consumer_start_error = (
                         str(error) or type(error).__name__

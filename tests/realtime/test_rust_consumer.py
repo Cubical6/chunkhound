@@ -88,11 +88,19 @@ def _install_capturing_native(monkeypatch) -> dict[str, Any]:
 # ── config flag ─────────────────────────────────────────────────────
 
 
-def test_indexing_config_defaults_realtime_consumer_to_rust():
-    # Milestone 4a: Rust is the default; "python" remains selectable as the
-    # rollback path until Milestone 4b.
-    assert IndexingConfig().realtime_consumer == "rust"
-    assert IndexingConfig(realtime_consumer="python").realtime_consumer == "python"
+def test_indexing_config_defaults_realtime_consumer_to_python():
+    assert IndexingConfig().realtime_consumer == "python"
+    assert IndexingConfig(realtime_consumer="rust").realtime_consumer == "rust"
+
+
+def test_config_without_realtime_consumer_selects_python():
+    from types import SimpleNamespace
+
+    from chunkhound.services.realtime.service import RealtimeIndexingService
+
+    service = SimpleNamespace(config=SimpleNamespace(indexing=SimpleNamespace()))
+
+    assert RealtimeIndexingService._rust_realtime_consumer_enabled(service) is False
 
 
 def test_indexing_config_loads_realtime_consumer_from_env(monkeypatch):
@@ -1632,8 +1640,7 @@ def test_explicit_python_consumer_never_builds_or_starts_a_native_consumer(
 ):
     """PR #831 review issue 11: with realtime_consumer="python", the Rust
     path is never entered — on the constructor/start surface itself, not only
-    on the resulting status. (Milestone 4a made Rust the default, so the
-    flag is now set explicitly.)"""
+    on the resulting status. The flag is set explicitly to test that choice."""
     from types import SimpleNamespace
 
     from chunkhound.core.config.config import Config

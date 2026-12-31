@@ -151,8 +151,8 @@ class RealtimePipelineMixin:
         try:
             return self.services.provider.get_file_by_path(str(file_path)) is not None
         except DatabaseTemporarilyUnavailableError:
-            # Another owner (a Rust realtime batch, the default since M4a, or
-            # compaction) currently holds the database, so the lookup cannot
+            # Another owner (a Rust realtime batch or compaction) currently
+            # holds the database, so the lookup cannot
             # answer. Admit the delete anyway: deleting an untracked path is
             # a no-op downstream, whereas dropping it here would leave a
             # stale row orphaned until the next resync.
