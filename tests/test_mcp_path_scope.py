@@ -21,6 +21,7 @@ from chunkhound.mcp_server.tools import (
 )
 from chunkhound.parsers.parser_factory import create_parser_for_language
 from chunkhound.providers.database.duckdb_provider import DuckDBProvider
+from chunkhound.services.embedding_service import EmbeddingService
 from chunkhound.services.indexing_coordinator import IndexingCoordinator
 from chunkhound.services.search_service import SearchService
 from tests.fixtures.fake_providers import FakeEmbeddingProvider
@@ -47,7 +48,7 @@ async def indexed_scope(tmp_path):
             assert result["status"] == "success"
             assert not result.get("embedding_error")
         yield DatabaseServices(
-            db, coordinator, SearchService(db, embeddings.get_provider()), None
+            db, coordinator, SearchService(db, embeddings.get_provider()), EmbeddingService(db)
         )
     finally:
         db.disconnect()
@@ -88,7 +89,7 @@ async def test_unmatched_path_is_invalid_before_search_or_research(
     )
     embedding_manager = SimpleNamespace(
         list_providers=lambda: ["fake"],
-        get_provider=lambda: SimpleNamespace(supports_reranking=lambda: True),
+        get_provider=lambda: FakeEmbeddingProvider(),
     )
     llm_manager = SimpleNamespace(
         is_configured=lambda: True,
@@ -104,6 +105,7 @@ async def test_unmatched_path_is_invalid_before_search_or_research(
     assert "path 'missing' matches no indexed file" in message
     assert "path segment anywhere" in message
     assert "Top-level directories: alpha/, beta/" in message
+    assert "Could not check whether the index is complete." not in message
 
 
 @pytest.mark.asyncio
@@ -167,6 +169,7 @@ async def test_search_both_with_commit_allows_diff_only_path(
         vector_source="both",
         commit_range="HEAD~1..HEAD",
     )
+    assert "Could not check whether the index is complete." not in str(response)
     expected = str(Path("missing/new_file.py"))
     assert any(row["file_path"] == expected for row in response["results"])
 
@@ -229,6 +232,7 @@ async def test_semantic_path_matches_the_same_files_as_regex(indexed_scope, path
         indexed_scope, embeddings, "semantic", "scope_marker", path=path
     )
     assert semantic["results"]
+    assert "Could not check whether the index is complete." not in str(semantic)
     assert {row["file_path"] for row in semantic["results"]} == {
         row["file_path"] for row in regex["results"]
     }

@@ -416,17 +416,12 @@ async def test_01_empty_index_distinguishes_build_disabled_and_binary(project, m
         answer = await _search(server)
         assert NO_CONTENT in answer
         assert "chunkhound index" not in answer
-
-
-def _zero_global_stats(patch: pytest.MonkeyPatch) -> None:
-    """Simulate a failed stats read without changing the stored chunks."""
-
-    def zero_counts(
-        provider: DuckDBProvider, conn: Any, state: dict[str, Any]
-    ) -> dict[str, int]:
-        return {"files": 0, "chunks": 0, "embeddings": 0, "providers": 0}
-
-    patch.setattr(DuckDBProvider, "_executor_get_stats", zero_counts)
+    async with _server(project) as server:
+        db = _db(server)
+        rows = db.execute_query("SELECT skip_reason FROM files")
+        assert len(rows) == 1 and rows[0]["skip_reason"] is not None
+        assert db.execute_query("SELECT count(*) AS n FROM chunks")[0]["n"] == 0
+        assert await _search(server) == f"{WARNING}{NO_CONTENT}\n\n{NO_RESULTS}"
 
 
 def _commit_git_diff(config: Config, changed_file: Path | None = None) -> None:
@@ -452,12 +447,7 @@ def _commit_git_diff(config: Config, changed_file: Path | None = None) -> None:
     )
 
 
-@pytest.mark.parametrize("populated", [False, True], ids=["empty", "filled-zero-stats"])
-async def test_mcp_search_miss_during_first_scan(project, monkeypatch, populated):
-    if populated:
-        async with _server(project) as server:
-            await _seed(server)
-        _zero_global_stats(monkeypatch)
+async def test_mcp_search_miss_during_first_scan(project, monkeypatch):
     project.mcp.realtime_indexing = True
 
     async with _server(project) as server:
@@ -465,8 +455,7 @@ async def test_mcp_search_miss_during_first_scan(project, monkeypatch, populated
         async with _hold_discovery(server, monkeypatch, server._scan_task):
             answer = await _search(server, query=MISSING_QUERY)
 
-    expected = NO_RESULTS if populated else f"{WARNING}{BUILDING}\n\n{NO_RESULTS}"
-    assert answer == expected
+    assert answer == f"{WARNING}{BUILDING}\n\n{NO_RESULTS}"
 
 
 async def test_mcp_search_miss_keeps_notice_when_first_scan_finishes_before_rendering(
@@ -632,22 +621,19 @@ async def test_mcp_semantic_search_of_empty_diff_ignores_empty_index(project):
 
 
 @pytest.mark.parametrize(
-    ("populated", "zero_stats", "single_hop"),
+    ("populated", "single_hop"),
     [
-        pytest.param(False, False, False, id="empty"),
-        pytest.param(True, False, False, id="filled"),
-        pytest.param(True, True, False, id="filled-zero-stats"),
-        pytest.param(False, False, True, id="single-hop-last-n-zero"),
+        pytest.param(False, False, id="empty"),
+        pytest.param(True, False, id="filled"),
+        pytest.param(False, True, id="single-hop-last-n-zero"),
     ],
 )
 async def test_cli_search_miss_warns_only_for_an_empty_index(
-    project, monkeypatch, capsys, populated, zero_stats, single_hop
+    project, monkeypatch, capsys, populated, single_hop
 ):
     async with _server(project) as server:
         if populated:
             await _seed(server)
-    if zero_stats:
-        _zero_global_stats(monkeypatch)
     capsys.readouterr()
 
     await _cli_search(
@@ -727,6 +713,8 @@ async def test_03_retained_chunks_and_out_of_scope_parse_failures_stay_silent(pr
         assert "good.py" in answer and WARNING not in answer
         await _skip_row(_db(server), "elsewhere/bad.py", "parse_error: failed")
         assert PARSE in await _search(server)
+        live = _source(project, "elsewhere/live.py")
+        _services(server).indexing_coordinator.index_gaps.live_failures.add(live)
         assert WARNING not in await _search(server, path="src")
 
 
@@ -1429,9 +1417,7 @@ async def test_07_complete_rescan_restart_and_chosen_skips_stay_silent(project, 
 
 @pytest.mark.parametrize("tool", ["search", "code_research"])
 async def test_08_only_effective_diff_only_queries_omit_notices(project, tool):
-    root = _root(project)
-    for args in (["init"], ["-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "--allow-empty", "-m", "seed"]):
-        subprocess.run(["git", "-C", str(root), *args], check=True, timeout=10, capture_output=True)
+    _commit_git_diff(project)
     async with _server(project) as server:
         await _seed(server)
         await _skip_row(_db(server), "bad.py", "timeout")
@@ -1654,6 +1640,7 @@ async def test_14_first_build_warns_even_after_live_hits_before_first_scan(proje
                 assert CHECK in answer and FIRST not in answer
             else:
                 assert WARNING not in answer
+                assert await _search(server, query=MISSING_QUERY) == NO_RESULTS
         assert WARNING not in await _search(server)
 
 
@@ -1919,7 +1906,7 @@ async def test_parse_failures_keep_distinct_posix_names(project, monkeypatch, or
             else "failed to update live and may be missing or outdated in the index"
         )
 
-        answer = await _search(server, path="pkg")
+        answer = await _search(server)
 
         assert answer.startswith(f"{WARNING}2 files {cause}: `pkg/bad.py`, `pkg\\bad.py`.")
         assert "good.py" in answer and answer.count(WARNING) == 1
@@ -2000,6 +1987,24 @@ _UNKNOWN_STARTUP = IndexGapSnapshot(IndexGapState(started_empty=None), has_chunk
             ),
             [SCAN],
             id="scan-failed-after",
+        ),
+        pytest.param(
+            IndexGapSnapshot(IndexGapState(), has_chunks=True, parse_failures={"bad.py"}, incomplete_data={"bad.py"}),
+            None, [f"{PARSE}: `bad.py`."], id="parse-before-incomplete",
+        ),
+        pytest.param(
+            IndexGapSnapshot(IndexGapState(), has_chunks=True, incomplete_data={"bad.py"}, live_failures={"bad.py"}),
+            None, [f"{INCOMPLETE} and may be missing or outdated: `bad.py`."], id="incomplete-before-live",
+        ),
+        pytest.param(
+            IndexGapSnapshot(IndexGapState(), has_chunks=True, incomplete_data={"bad.py"}),
+            IndexGapSnapshot(IndexGapState(), has_chunks=True, parse_failures={"bad.py"}),
+            [f"{PARSE}: `bad.py`."], id="incomplete-then-parse",
+        ),
+        pytest.param(
+            IndexGapSnapshot(IndexGapState(), has_chunks=True, live_failures={"bad.py"}),
+            IndexGapSnapshot(IndexGapState(), has_chunks=True, incomplete_data={"bad.py"}),
+            [f"{INCOMPLETE} and may be missing or outdated: `bad.py`."], id="live-then-incomplete",
         ),
         pytest.param(_BUSY, _COMPLETE, [], id="busy-then-complete"),
         pytest.param(
@@ -2198,7 +2203,7 @@ async def test_embedding_gap_notice_requires_indexed_vectors(project, tool, sour
         assert answer == (NO_RESULTS if tool == "search" else EMPTY_RESEARCH_ANSWER)
 
 
-@pytest.mark.parametrize("unusable", ["size", "model", "learned-size"])
+@pytest.mark.parametrize("unusable", ["size", "model", "learned-size", "unknown-size"])
 async def test_semantic_notice_checks_vectors_the_query_can_read(
     project, monkeypatch, unusable
 ):
@@ -2208,7 +2213,7 @@ async def test_semantic_notice_checks_vectors_the_query_can_read(
         db = _db(server)
         manager = server.embedding_manager
         provider = manager.get_provider()
-        dims = 32 if unusable in {"size", "learned-size"} else 16
+        dims = 32 if unusable in {"size", "learned-size", "unknown-size"} else 16
         chunks = db.execute_query(
             "SELECT c.id FROM chunks c JOIN files f ON c.file_id = f.id "
             "WHERE f.path = 'bad.py'"
@@ -2233,6 +2238,8 @@ async def test_semantic_notice_checks_vectors_the_query_can_read(
                 "WHERE f.path = 'bad.py')",
                 ["query-model"],
             )
+        if unusable == "unknown-size":
+            monkeypatch.setattr(type(provider), "supported_dimensions", property(lambda _: []))
         if unusable == "learned-size":
             discovered = False
 
@@ -2249,7 +2256,20 @@ async def test_semantic_notice_checks_vectors_the_query_can_read(
             provider.on_query = discover_dimensions
 
         answer = await _search(server, "semantic", strategy="single_hop")
+        if unusable == "unknown-size":
+            assert WARNING not in answer
+            assert "good.py" in answer
+            await _seed(server, "missing.py", skip_embeddings=True)
+            answer = await _search(server, "semantic", strategy="single_hop")
 
+    if unusable == "unknown-size":
+        notice, hits = answer.split("\n\n", 1)
+        assert notice == (
+            f"{WARNING}1 chunk in 1 file has {EMBEDDING_GAP}, "
+            "so it cannot find it; regex search can: `missing.py`."
+        )
+        assert "good.py" in hits
+        return
     notice, hits = answer.split("\n\n", 1)
     assert notice == MISSING_BAD_VECTOR
     assert "good.py" in hits and "bad.py" not in hits
@@ -2275,6 +2295,22 @@ async def test_semantic_notice_ignores_chunks_outside_coverage(project, ignored)
     assert WARNING not in answer and "good.py" in answer
 
 
+@pytest.mark.parametrize(("scope", "other"), [("my_pkg/sub", "myxpkg/sub"), ("my%pkg/sub", "myANYpkg/sub")])
+async def test_semantic_notice_scope_treats_wildcards_literally(project, scope, other):
+    async with _server(project) as server:
+        await _seed(server, f"{scope}/good.py")
+        await _seed(server, f"{scope}/missing.py", skip_embeddings=True)
+        await _seed(server, f"{other}/outside.py", skip_embeddings=True)
+
+        answer = await _search(server, "semantic", path=scope, strategy="single_hop")
+
+    assert answer.startswith(
+        f"{WARNING}1 chunk in 1 file has {EMBEDDING_GAP}, "
+        f"so it cannot find it; regex search can: `{scope}/missing.py`.\n\n"
+    )
+    assert "outside.py" not in answer
+
+
 async def test_semantic_notice_without_coordinator_config(project, monkeypatch):
     async with _server(project) as server:
         await _seed(server)
@@ -2296,6 +2332,23 @@ async def test_semantic_notice_counts_missing_files_without_an_embedding_table(p
     assert answer == (
         f"{WARNING}4 chunks in 4 files have {EMBEDDING_GAP}, "
         f"so it cannot find them; regex search can: `a.py`, `b.py`, `c.py`.\n\n{NO_RESULTS}"
+    )
+
+
+async def test_semantic_notice_counts_two_missing_chunks_in_one_file(project):
+    async with _server(project) as server:
+        await _seed(server, "bad.py", skip_embeddings=True)
+        _db(server).execute_query(
+            "INSERT INTO chunks (file_id, chunk_type, symbol, code, start_line, end_line, language) "
+            "SELECT file_id, chunk_type, 'second', code, start_line, end_line, language "
+            "FROM chunks WHERE file_id = (SELECT id FROM files WHERE path = 'bad.py')"
+        )
+
+        answer = await _search(server, "semantic", strategy="single_hop")
+
+    assert answer == (
+        f"{WARNING}2 chunks in 1 file have {EMBEDDING_GAP}, "
+        f"so it cannot find them; regex search can: `bad.py`.\n\n{NO_RESULTS}"
     )
 
 

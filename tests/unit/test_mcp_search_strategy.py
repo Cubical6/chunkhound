@@ -20,7 +20,10 @@ def search_dependencies():
     )
     services = SimpleNamespace(
         search_service=search_service,
-        indexing_coordinator=SimpleNamespace(index_gaps=IndexGapState()),
+        indexing_coordinator=SimpleNamespace(index_gaps=IndexGapState(), config=None),
+        embedding_service=SimpleNamespace(
+            count_chunks_without_usable_embeddings_by_path=Mock(return_value={})
+        ),
         provider=Mock(execute_query=Mock(side_effect=lambda sql: (
             [{"has_chunks": True, "has_files": True}] if "AS has_chunks" in sql else []
         ))),
@@ -28,7 +31,7 @@ def search_dependencies():
     embedding_manager = Mock()
     embedding_manager.list_providers.return_value = ["test"]
     embedding_manager.get_provider.return_value = SimpleNamespace(
-        name="test", model="test-model"
+        name="test", model="test-model", output_dims=None, supported_dimensions=[]
     )
     return services, embedding_manager
 
@@ -58,12 +61,13 @@ async def test_mcp_search_uses_configured_strategy(
     )
     arguments = {"type": "semantic", "query": "retry logic"}
     if dispatch:
-        await execute_tool(
+        answer = await execute_tool(
             "search", services, embedding_manager, arguments, config=config
         )
     else:
-        await search_impl(services, embedding_manager, **arguments, config=config)
+        answer = await search_impl(services, embedding_manager, **arguments, config=config)
 
+    assert "Could not check whether the index is complete." not in str(answer)
     assert (
         services.search_service.search_semantic.await_args.kwargs["force_strategy"]
         == expected
