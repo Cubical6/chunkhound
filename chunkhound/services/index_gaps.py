@@ -323,7 +323,7 @@ def _missing_embeddings(
     except ValueError:
         return {}
 
-    from chunkhound.registry import configured_embedding_dims
+    from chunkhound.core.embedding_dimensions import configured_embedding_dims
 
     config = services.indexing_coordinator.config
     excludes = config.indexing.get_effective_config_excludes() if config else None
