@@ -5,7 +5,9 @@ import asyncio
 import errno
 import json
 import os
+import stat
 import subprocess
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import ExitStack, asynccontextmanager, contextmanager, suppress
 from io import StringIO
@@ -1964,6 +1966,202 @@ async def test_live_discovery_checks_type_of_unindexable_entry_with_failed_stat(
             expected = f"{WARNING}{DISCOVERY}\n\n" if warn else ""
             assert await _search(server, query=MISSING_QUERY) == expected + NO_RESULTS
             assert worker._collect_supported_files(directory).incomplete is True
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "unchanged",
+        "first type listing fails",
+        "replaced",
+        pytest.param(
+            "replaced, modification time restored",
+            marks=pytest.mark.skipif(
+                os.name == "nt", reason="Windows ctime is creation time"
+            ),
+        ),
+        pytest.param(
+            "parent becomes unreadable",
+            marks=pytest.mark.skipif(
+                os.name == "nt", reason="Windows chmod does not revoke read access"
+            ),
+        ),
+    ],
+)
+async def test_live_discovery_reuses_only_current_complete_type_listings(
+    project, monkeypatch, scenario
+):
+    project.indexing.include = ["*.py"]
+    async with _server(project) as server:
+        await _seed(server, "src/good.py")
+        worker = _worker(server)
+        worker._debounce_delay = 0
+        gaps = worker.services.indexing_coordinator.index_gaps
+        directory = _root(project) / "new"
+        directory.mkdir()
+        unknown = {directory / "00-unknown.txt", directory / "zz-unknown.txt"}
+        files = [directory / f"file-{i:02}.txt" for i in range(30)]
+        for path in [*unknown, *files[:3]]:
+            path.touch()
+        link = directory / "link.txt"
+        link.symlink_to(_root(project) / "src/good.py")
+        original_mode = stat.S_IMODE(os.stat(directory).st_mode)
+        unreadable = scenario == "parent becomes unreadable"
+        restore_mtime = scenario == "replaced, modification time restored"
+        real_scandir, real_stat = os.scandir, Path.stat
+        listings = 0
+        first_failed: Path | None = None
+        first_probe: Path | None = None
+        replaced: Path | None = None
+
+        def fail_entry_stat(path: Path, *args, **kwargs) -> os.stat_result:
+            """Deny entry metadata without blocking access to the parent."""
+            nonlocal first_failed
+            if path.parent == directory and kwargs.get("follow_symlinks", True):
+                if first_failed is None:
+                    first_failed = path
+                raise PermissionError(errno.EACCES, "cannot stat entry", str(path))
+            return real_stat(path, *args, **kwargs)
+
+        def change_only_ctime(
+            before: os.stat_result, change: Callable[[], None]
+        ) -> None:
+            """Repeat a mutation until even a coarse filesystem records the change."""
+            for _ in range(100):
+                change()
+                after = os.stat(directory)
+                if after.st_ctime_ns != before.st_ctime_ns:
+                    if after.st_mtime_ns != before.st_mtime_ns:
+                        pytest.fail("Directory modification time changed unexpectedly")
+                    return
+                time.sleep(0.01)
+            pytest.fail("Directory change time did not differ after repeated mutations")
+
+        def mutate_parent(path: Path) -> None:
+            """Change permissions or replace an entry not yet classified."""
+            nonlocal replaced
+            if unreadable:
+                before = os.stat(directory)
+                change_only_ctime(before, lambda: os.chmod(directory, 0))
+                return
+            if scenario != "replaced" and not restore_mtime:
+                return
+            replaced = files[1] if path == files[0] else files[0]
+            before = os.stat(directory)
+            replaced.unlink()
+            replaced.mkdir()
+            if restore_mtime:
+                change_only_ctime(
+                    before,
+                    lambda: os.utime(
+                        directory, ns=(before.st_atime_ns, before.st_mtime_ns)
+                    ),
+                )
+            elif os.stat(directory).st_mtime_ns == before.st_mtime_ns:
+                os.utime(
+                    directory,
+                    ns=(before.st_atime_ns, before.st_mtime_ns - 2_000_000_000),
+                )
+
+        def type_probe(entry: os.DirEntry[str]) -> SimpleNamespace:
+            """Simulate unknown types and allow changes during classification."""
+            path = Path(entry.path)
+            # Keep the listed type even on filesystems that resolve it on demand.
+            known_file = path not in unknown and entry.is_file(follow_symlinks=False)
+
+            def is_dir(*, follow_symlinks: bool = True) -> bool:
+                """Leave the entry's type unknown even to the initial walk."""
+                if path in unknown:
+                    raise PermissionError(errno.EACCES, "unknown type", str(path))
+                return entry.is_dir(follow_symlinks=follow_symlinks)
+
+            def is_file(*, follow_symlinks: bool = True) -> bool:
+                """Apply the scenario's change before classifying other entries."""
+                nonlocal first_probe
+                if first_probe is None:
+                    first_probe = path
+                    mutate_parent(path)
+                if path in unknown:
+                    raise PermissionError(errno.EACCES, "unknown type", str(path))
+                return entry.is_file() if follow_symlinks else known_file
+
+            return SimpleNamespace(
+                name=entry.name,
+                path=entry.path,
+                is_dir=is_dir,
+                is_file=is_file,
+                is_symlink=entry.is_symlink,
+            )
+
+        @contextmanager
+        def scandir(
+            path: str | os.PathLike[str] | int,
+        ) -> Iterator[Iterator[os.DirEntry[str] | SimpleNamespace]]:
+            """Count listings of the scan root and fail the first type listing once."""
+            nonlocal listings
+            if isinstance(path, int) or Path(path) != directory:
+                with real_scandir(path) as entries:
+                    yield entries
+                return
+            listings += 1
+            if scenario == "first type listing fails" and listings == 2:
+                raise OSError(errno.EIO, "cannot list directory", str(path))
+            # Honor the revoked permissions even when running as root.
+            if unreadable and stat.S_IMODE(os.stat(path).st_mode) == 0:
+                raise PermissionError(errno.EACCES, "cannot list directory", str(path))
+            with real_scandir(path) as entries:
+                yield (type_probe(entry) for entry in entries)
+
+        async def scan() -> tuple[int, dict[Path, bool]]:
+            """Count one live scan's listings and read its recorded notices."""
+            nonlocal listings, first_failed, first_probe
+            listings = 0
+            first_failed = None
+            first_probe = None
+            await worker._index_directory(directory)
+            return listings, {
+                path: is_dir
+                for path, (is_dir, _) in gaps.live_discovery_failures.items()
+            }
+
+        monkeypatch.setattr(os, "scandir", scandir)
+        monkeypatch.setattr(Path, "stat", fail_entry_stat)
+
+        try:
+            small_count, notices = await scan()
+        finally:
+            if unreadable:
+                os.chmod(directory, original_mode)
+
+        expected = dict.fromkeys(unknown, True)
+        if scenario == "first type listing fails":
+            assert first_failed is not None
+            assert notices in (expected, expected | {first_failed: True})
+            return
+        if scenario == "replaced" or restore_mtime:
+            assert replaced is not None
+            assert notices == expected | {replaced: True}
+            return
+        if unreadable:
+            assert first_probe is not None
+            all_entries = unknown | {*files[:3], link}
+            required = all_entries.copy()
+            if first_probe not in unknown:
+                required.remove(first_probe)
+            assert required <= notices.keys() <= all_entries
+            assert all(notices.values())
+            return
+        assert notices == expected
+
+        for path in files[3:]:
+            path.touch()
+
+        large_count, large_notices = await scan()
+        repeat_count, repeat_notices = await scan()
+
+        assert large_count == small_count
+        assert repeat_count == large_count
+        assert large_notices == repeat_notices == expected
 
 
 @pytest.mark.parametrize(

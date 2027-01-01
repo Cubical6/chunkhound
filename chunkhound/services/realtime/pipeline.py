@@ -1251,6 +1251,7 @@ class RealtimePipelineMixin:
     ) -> dict[Path, bool]:
         """Keep errors that could hide files admitted by the indexing policy."""
         notices: dict[Path, bool] = {}
+        listings: dict[Path, tuple[tuple[int, int], dict[str, os.DirEntry[str]]]] = {}
         for failure in errors:
             error, entry = failure.error, failure.entry
             if is_missing_discovery_path(error):
@@ -1272,7 +1273,7 @@ class RealtimePipelineMixin:
             if not should_index:
                 if (
                     failure.stat_failed
-                    and self._entry_may_be_directory(entry)
+                    and self._entry_may_be_directory(entry, listings)
                     and handler._path_filter.could_contain_indexed_files(path)
                 ):
                     notices[path] = True
@@ -1284,20 +1285,43 @@ class RealtimePipelineMixin:
         return notices
 
     @staticmethod
-    def _entry_may_be_directory(path: Path) -> bool:
-        """Trust known entry types without following a link to its target."""
+    def _entry_may_be_directory(
+        path: Path,
+        listings: dict[Path, tuple[tuple[int, int], dict[str, os.DirEntry[str]]]],
+    ) -> bool:
+        """Reuse complete listings without following links to their targets.
+
+        Updates the scan's listings and treats unknown entry types as possible
+        directories.
+        """
+        parent = path.parent
+        names: dict[str, os.DirEntry[str]] = {}
         try:
-            with os.scandir(path.parent) as entries:
-                for entry in entries:
-                    if entry.name != path.name:
-                        continue
-                    if entry.is_file(follow_symlinks=False) or entry.is_symlink():
-                        return False
-                    return entry.is_dir(follow_symlinks=False)
+            # An entry can be replaced while its siblings are being classified.
+            # On POSIX, permission changes or a restored mtime show only in ctime.
+            parent_stat = os.stat(parent)
+            timestamps = (parent_stat.st_mtime_ns, parent_stat.st_ctime_ns)
+            cached = listings.get(parent)
+            if cached is not None and cached[0] == timestamps:
+                names = cached[1]
+            else:
+                with os.scandir(parent) as entries:
+                    for listed_entry in entries:
+                        names[listed_entry.name] = listed_entry
+                listings[parent] = (timestamps, names)
+        except OSError:
+            listings.pop(parent, None)
+
+        entry = names.get(path.name)
+        if entry is None:
+            return True
+        try:
+            if entry.is_file(follow_symlinks=False) or entry.is_symlink():
+                return False
+            return entry.is_dir(follow_symlinks=False)
         except OSError:
             # Without type information the entry could be an unreadable directory.
             return True
-        return True
 
     def _path_filter_root(self, fallback_path: Path | None = None) -> Path:
         """Return the logical workspace root for realtime scope decisions."""
