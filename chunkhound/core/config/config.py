@@ -34,6 +34,7 @@ from .database_config import DatabaseConfig
 from .decision_log_config import DecisionLogConfig
 from .embedding_config import EmbeddingConfig
 from .fetchurl_config import FetchUrlConfig
+from .hub_config import HubConfig
 from .indexing_config import IndexingConfig
 from .llm_config import LLMConfig
 from .mcp_config import MCPConfig, is_loopback_host
@@ -144,6 +145,7 @@ class Config(BaseModel):
     websearch: WebSearchConfig = Field(default_factory=WebSearchConfig)
     c4: C4Config = Field(default_factory=C4Config)
     remote_config: RemoteConfig | None = Field(default=None)
+    hub: HubConfig = Field(default_factory=HubConfig)
     analytics: AnalyticsConfig = Field(default_factory=AnalyticsConfig)
     decision_log: DecisionLogConfig = Field(default_factory=DecisionLogConfig)
     debug: bool = Field(default=False)
@@ -532,6 +534,8 @@ class Config(BaseModel):
             config["analytics"] = analytics_config
         if decision_log_config := DecisionLogConfig.load_from_env():
             config["decision_log"] = decision_log_config
+        if hub_config := HubConfig.load_from_env():
+            config["hub"] = hub_config
 
         return config
 

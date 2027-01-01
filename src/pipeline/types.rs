@@ -25,6 +25,17 @@ pub(crate) struct ParsedFile {
     /// dropped, so the diff phase recognizes it as already-checked on future
     /// runs instead of rediscovering and reprocessing it forever.
     pub skip_reason: Option<String>,
+    /// True when the parse callback reported a skip token (unknown type,
+    /// binary, large structured config, timeout) or the file failed to parse
+    /// (both error branches in `parse_one_batch` set this too, so consumers
+    /// need no separate `error.is_some()` check). Chunk-diff leaves existing
+    /// chunks and embeddings untouched, unlike Python realtime when a skipped
+    /// file's hash is absent or changed.
+    pub keep_existing_chunks: bool,
+    /// `None` outside chunk-diff mode. In chunk-diff mode store: `Some(ids)`
+    /// with the existing chunk ids the plan found unmatched (deleted before
+    /// insert), and `chunks` holds only the added (validated) chunks.
+    pub replaced_chunk_ids: Option<Vec<i64>>,
 }
 
 /// A chunk from the Python parse callback, before embedding.

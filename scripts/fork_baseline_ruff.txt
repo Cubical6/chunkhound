@@ -147,7 +147,6 @@ chunkhound/parsers/mappings/markdown.py: E501 | In Markdown, sections (defined b
 chunkhound/parsers/mappings/matlab.py: E501 | # not assignments inside function bodies (those are extracted via function_definition)
 chunkhound/parsers/mappings/objc.py: E501 | # System includes (#include <...> or #import <...>) - external, return empty list
 chunkhound/parsers/mappings/objc.py: E501 | ; Note: Tree-sitter queries search entire tree by default (top-level, function-scoped, nested blocks)
-chunkhound/parsers/mappings/objc.py: E501 | ; This pattern matches declarations at ALL nesting levels (top-level, methods, nested blocks, etc.)
 chunkhound/parsers/mappings/objc.py: E501 | import_text: The import statement text (e.g., '#include "file.h"' or '#import "file.h"')
 chunkhound/parsers/mappings/php.py: E501 | # First argument is the constant name (usually a string)
 chunkhound/parsers/mappings/swift.py: E501 | # Check if it's an extension (uses class_declaration with extension keyword child)

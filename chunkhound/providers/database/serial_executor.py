@@ -10,7 +10,7 @@ import random
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any
+from typing import Any, Self
 
 from loguru import logger
 
@@ -44,6 +44,14 @@ class DatabaseOperationTimeoutError(TimeoutError):
             else "it never started and will not run"
         )
         super().__init__(f"Operation '{operation_name}' timed out: {outcome}")
+
+    @classmethod
+    def from_redacted_message(cls, message: str, *, may_still_complete: bool) -> Self:
+        """Restore a timeout without rebuilding its already redacted message."""
+        error = TimeoutError.__new__(cls)
+        BaseException.__init__(error, message)
+        error.may_still_complete = may_still_complete
+        return error
 
 
 # Connection and transaction operations open or close state that callers rely on.

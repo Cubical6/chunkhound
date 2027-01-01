@@ -21,6 +21,7 @@ from collections.abc import Callable, Collection, Iterator
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
+from weakref import ref
 
 import duckdb
 from loguru import logger
@@ -70,6 +71,17 @@ from chunkhound.utils.windows_constants import (
     WINDOWS_FILE_HANDLE_DELAY,
     _unlink_compacted,
 )
+
+
+def _close_after_failed_open(close: Callable[[], None]) -> None:
+    """Log a secondary close failure without masking the open error."""
+    try:
+        close()
+    except BaseException as error:
+        with suppress(BaseException):
+            logger.warning(
+                "Failed to close DuckDB connection after open failed: {}", error
+            )
 
 
 def _atomic_replace(src: Path | str, dst: Path | str) -> None:
@@ -327,10 +339,13 @@ class DuckDBProvider(SerialDatabaseProvider):
             read_only=self._connection_manager.is_read_only,
         )
 
-        # Load required extensions
-        conn.execute("INSTALL vss")
-        conn.execute("LOAD vss")
-        conn.execute("SET hnsw_enable_experimental_persistence = true")
+        try:
+            conn.execute("INSTALL vss")
+            conn.execute("LOAD vss")
+            conn.execute("SET hnsw_enable_experimental_persistence = true")
+        except BaseException:
+            _close_after_failed_open(conn.close)
+            raise
 
         logger.debug(
             f"Created new DuckDB connection in executor thread {threading.get_ident()}"
@@ -382,7 +397,7 @@ class DuckDBProvider(SerialDatabaseProvider):
         """Safely extract file ID from either dict or File model - delegate to file repository."""
         return self._file_repository._extract_file_id(file_record)
 
-    def connect(self) -> None:
+    def _open(self) -> None:
         """Establish database connection and initialize schema with WAL validation."""
         try:
             # Fast-fail if compaction owns the database — connection_manager's
@@ -408,10 +423,6 @@ class DuckDBProvider(SerialDatabaseProvider):
                     "refused until it finishes"
                 )
 
-            # Compose before opening anything, so a composition failure leaves
-            # no connection or file lock behind.
-            self._initialize_shared_instances()
-
             # Validate stored indexed-root identity before any file-backed DB
             # open, WAL replay, extension load, or schema touch happens.
             self.ensure_indexed_root_identity(
@@ -419,17 +430,48 @@ class DuckDBProvider(SerialDatabaseProvider):
                 allow_claim_if_missing=False,
             )
 
-            # Initialize connection manager FIRST - this handles WAL validation
-            self._connection_manager.connect()
+            had_manager_connection = self._connection_manager.is_connected
+            try:
+                self._connection_manager.connect()
+            except BaseException:
+                # Keep an already-open provider visible to daemon cleanup.
+                if not had_manager_connection:
+                    self._release_failed_manager_open()
+                raise
 
-            # Call parent connect which handles executor initialization
-            super().connect()
+            try:
+                super()._open()
+            except BaseException as error:
+                self._release_failed_manager_open()
+                if (
+                    isinstance(error, DatabaseOperationTimeoutError)
+                    and not self._is_in_memory_open()
+                ):
+                    # If shutdown has stopped admission, it owns handle cleanup.
+                    with suppress(RuntimeError):
+                        self._executor._db_executor.submit(self._release_timed_out_open)
+                raise
 
         except DatabaseTemporarilyUnavailableError:
             raise
         except Exception as e:
             logger.error(f"DuckDB connection failed: {e}")
             raise
+
+    def _is_in_memory_open(self) -> bool:
+        """Identify databases exempt from failed-open handle release."""
+        # Unlike the manager's WAL and checkpoint check, this includes named databases.
+        return str(self.db_path).startswith(":memory:")
+
+    def _release_failed_manager_open(self) -> None:
+        """Release the manager handle and mark the provider disconnected."""
+        manager = self._connection_manager
+        conn = manager.connection
+        try:
+            _close_after_failed_open(lambda: manager.disconnect(skip_checkpoint=True))
+        finally:
+            if manager.connection is conn:
+                manager.connection = None
 
     def ensure_indexed_root_identity(
         self,
@@ -495,8 +537,53 @@ class DuckDBProvider(SerialDatabaseProvider):
             f"be reopened under its original indexed root."
         )
 
-    @work_lock.hold()
     def _executor_connect(self, conn: Any, state: dict[str, Any]) -> None:
+        """Open on the executor and release a failed file-backed connection."""
+        if self._is_in_memory_open():
+            self._executor_connect_guarded(conn, state)
+            return
+
+        transaction_was_active = state["transaction_active"]
+        state.pop("connect_handle", None)
+        try:
+            # Admission itself can fail after the executor has opened the file.
+            self._executor_connect_guarded(conn, state)
+        except BaseException:
+            # A forced open must not roll back a caller's existing transaction.
+            if not transaction_was_active:
+                self._release_failed_executor_open(state)
+            raise
+
+        state["connect_handle"] = ref(_executor_local.connection)
+
+    def _release_timed_out_open(self) -> None:
+        """Release a late open without displacing another owner."""
+        state = getattr(_executor_local, "state", None)
+        if state is None:
+            return
+
+        opened = state.pop("connect_handle", None)
+        if opened is None or state["transaction_active"]:
+            return
+
+        conn = getattr(_executor_local, "connection", None)
+        # Compaction may have replaced the handle between open and release.
+        if conn is not None and conn is opened():
+            self._release_failed_executor_open(state)
+
+    def _release_failed_executor_open(self, state: dict[str, Any]) -> None:
+        """Close the live executor handle and discard its transaction state."""
+        conn = getattr(_executor_local, "connection", None)
+        try:
+            if conn is not None:
+                _close_after_failed_open(conn.close)
+        finally:
+            if hasattr(_executor_local, "connection"):
+                del _executor_local.connection
+            state["transaction_active"] = False
+
+    @work_lock.hold()
+    def _executor_connect_guarded(self, conn: Any, state: dict[str, Any]) -> None:
         """Executor method for connect - runs in DB thread.
 
         Note: The connection is already created by _get_thread_local_connection,
@@ -4365,17 +4452,17 @@ class DuckDBProvider(SerialDatabaseProvider):
     def _build_path_like_pattern(normalized_path: str) -> str:
         """Build a LIKE pattern from a normalized path filter.
 
-        Directory patterns (trailing /) keep wildcards on both sides (%/dir/%).
-        File patterns are right-anchored (%/file.py) so module.py does not match
-        module.py.bak.
+        Match whole segments against a path padded with slashes. For an
+        explicit directory, require a character after its slash so the
+        padding alone cannot make a file look like a directory.
 
         Metacharacters (_, %) are escaped so they match literally rather than
         acting as single-character or any-sequence wildcards.
         """
         escaped = escape_like_pattern(normalized_path)
         if escaped.endswith("/"):
-            return f"%/{escaped}%"
-        return f"%/{escaped}"
+            return f"%/{escaped}_%"
+        return f"%/{escaped}/%"
 
     def search_semantic(
         self,
@@ -4493,7 +4580,7 @@ class DuckDBProvider(SerialDatabaseProvider):
                     SELECT c.id AS chunk_id
                     FROM chunks c
                     JOIN files f ON c.file_id = f.id
-                    WHERE CONCAT('/', f.path) LIKE ? ESCAPE '\\'
+                    WHERE CONCAT('/', f.path, '/') LIKE ? ESCAPE '\\'
                 ),
                 candidates AS MATERIALIZED (
                     SELECT e.chunk_id, {similarity} AS similarity
@@ -4669,7 +4756,7 @@ class DuckDBProvider(SerialDatabaseProvider):
             params = [pattern]
 
             if normalized_path is not None:
-                where_conditions.append("CONCAT('/', f.path) LIKE ? ESCAPE '\\'")
+                where_conditions.append("CONCAT('/', f.path, '/') LIKE ? ESCAPE '\\'")
                 params.append(self._build_path_like_pattern(normalized_path))
 
             where_clause = " AND ".join(where_conditions)
@@ -4886,7 +4973,7 @@ class DuckDBProvider(SerialDatabaseProvider):
                     FROM {table_name} scoped
                     JOIN chunks c ON scoped.chunk_id = c.id
                     JOIN files f ON c.file_id = f.id
-                    WHERE CONCAT('/', f.path) LIKE ? ESCAPE '\\'
+                    WHERE CONCAT('/', f.path, '/') LIKE ? ESCAPE '\\'
                     AND scoped.provider = ? AND scoped.model = ?
                 ),
                 candidates AS MATERIALIZED (
@@ -5023,7 +5110,7 @@ class DuckDBProvider(SerialDatabaseProvider):
 
             if normalized_path is not None:
                 path_pattern = self._build_path_like_pattern(normalized_path)
-                path_condition = "AND CONCAT('/', f.path) LIKE ? ESCAPE '\\'"
+                path_condition = "AND CONCAT('/', f.path, '/') LIKE ? ESCAPE '\\'"
                 query_params.append(path_pattern)
             query_params.append(limit)
 

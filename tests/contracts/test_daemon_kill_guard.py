@@ -909,16 +909,19 @@ async def test_schema_rebuild_guard_outlives_executor_wait(
     gate = _Gate()
     create = db._create_connection
     resolve_timeout = db._executor.resolve_timeout
+    short_deadline_used = False
 
     def wrap_connection() -> _RebuildProbe:
         """Observe SQL on the real executor connection, not the caller's handle."""
         return _RebuildProbe(create(), gate, fail)
 
     def connect_timeout(operation: str) -> float:
-        """Start the short caller deadline only after the table is gone."""
-        if operation != "connect" or fail:
+        """Start the first short caller deadline only after the table is gone."""
+        nonlocal short_deadline_used
+        if operation != "connect" or fail or short_deadline_used:
             return resolve_timeout(operation)
         assert gate.entered.wait(_TIMEOUT), "Schema rebuild did not drop the table"
+        short_deadline_used = True
         return _GRACE
 
     monkeypatch.setattr(db, "_create_connection", wrap_connection)
@@ -1147,8 +1150,11 @@ async def test_late_connect_cannot_rebuild_after_drain(
                 DatabaseTemporarilyUnavailableError, match="shutting down"
             ):
                 await asyncio.wait_for(connect, _TIMEOUT)
-        conn = db.connection
-        assert conn is not None
+        assert not db.is_connected
+    finally:
+        await asyncio.wait_for(asyncio.to_thread(db.close), _TIMEOUT)
+
+    with duckdb.connect(str(db_path)) as conn:
         assert conn.execute("SELECT id, path FROM files").fetchall() == [
             (10, "keep.py")
         ]
@@ -1159,5 +1165,10 @@ async def test_late_connect_cannot_rebuild_after_drain(
             ).fetchall()
             == []
         )
-    finally:
-        await asyncio.wait_for(asyncio.to_thread(db.close), _TIMEOUT)
+        assert (
+            conn.execute(
+                "SELECT table_name FROM information_schema.tables "
+                "WHERE table_name = 'schema_version'"
+            ).fetchall()
+            == []
+        )
