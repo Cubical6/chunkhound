@@ -133,6 +133,10 @@ class ProviderRegistry:
         # Names whose provider this registry built, and so closes when it is
         # replaced. A provider a caller registered stays the caller's to close.
         self._owned: set[str] = set()
+        # Whether the current embedding provider came from a configuration, so the
+        # next configuration forgets it. This is separate from _owned so forgetting
+        # never closes a provider that belongs to the caller.
+        self._embedding_from_configuration = False
         self._services: RetainedServices = {}
         self._language_parsers: LazyLanguageParsers = LazyLanguageParsers()
         self._config: Config | None = None
@@ -190,11 +194,13 @@ class ProviderRegistry:
     def _register_embedding_from(
         self, embedding_manager: EmbeddingManager | None, *, strict: bool
     ) -> None:
-        """Register the manager's default provider as ``embedding``.
+        """Forget the prior configuration's provider and register a manager default.
 
         A caller that passed the manager explicitly (``strict``) gets the error
         when it cannot be read; otherwise the failure is logged and skipped.
         """
+        if self._embedding_from_configuration:
+            self.unregister_provider("embedding")
         self._embedding_manager = embedding_manager
         if embedding_manager is None:
             return
@@ -207,6 +213,7 @@ class ProviderRegistry:
             return
         if embedding is not None:
             self.register_provider("embedding", embedding)
+            self._embedding_from_configuration = True
 
     def _bind_service_graph(self) -> None:
         self.get_provider("database").bind_services(
@@ -230,8 +237,8 @@ class ProviderRegistry:
         active-model record, claimed on first sight and updated on a switch.
         """
         # Only a provider built from this config is ours to check. Without an
-        # embedding section nothing was built, and whatever is registered is left
-        # over from an earlier configure() or was placed there by another caller.
+        # embedding section nothing was built; a caller may still have supplied
+        # a provider.
         if (
             self._config is None
             or self._config.embedding is None
@@ -410,6 +417,8 @@ class ProviderRegistry:
             self._owned.add(name)
         else:
             self._owned.discard(name)
+        if name == "embedding":
+            self._embedding_from_configuration = False
         if name in ("database", "embedding"):
             self._drop_services()
 
@@ -418,6 +427,8 @@ class ProviderRegistry:
 
     def unregister_provider(self, name: str) -> None:
         """Forget a provider, closing it only if this registry built it."""
+        if name == "embedding":
+            self._embedding_from_configuration = False
         provider = self._providers.pop(name, None)
         owned = name in self._owned
         self._owned.discard(name)
@@ -665,6 +676,7 @@ class ProviderRegistry:
             # Also register provider in registry for backward compatibility
             logger.debug("[REGISTRY] Registering embedding provider")
             self.register_provider("embedding", provider, singleton=True)
+            self._embedding_from_configuration = True
             logger.debug("[REGISTRY] Successfully registered embedding provider")
 
             if not os.environ.get("CHUNKHOUND_MCP_MODE"):
