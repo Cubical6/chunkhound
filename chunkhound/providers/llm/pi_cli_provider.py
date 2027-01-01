@@ -13,6 +13,7 @@ from chunkhound.core.config.llm_config import DEFAULT_LLM_TIMEOUT
 from chunkhound.core.exceptions.core import ConfigurationError
 from chunkhound.providers.llm.base_cli_provider import (
     BaseCLIProvider,
+    CLICompletion,
     build_cli_argv,
     resolve_cli_binary,
     terminate_cli_process,
@@ -96,8 +97,8 @@ class PiCLIProvider(BaseCLIProvider):
             args.extend(["--thinking", self._reasoning_effort])
         return build_cli_argv(binary, *args)
 
-    def _parse_ndjson(self, stdout: bytes) -> str:
-        """Read only the last completed assistant message, not streaming deltas."""
+    def _parse_ndjson(self, stdout: bytes) -> CLICompletion:
+        """Read the final assistant text and status, ignoring streaming deltas."""
         message: dict[str, Any] | None = None
         for line in stdout.decode("utf-8", errors="replace").splitlines():
             try:
@@ -116,22 +117,26 @@ class PiCLIProvider(BaseCLIProvider):
         if stop_reason in ("error", "aborted"):
             error = message.get("errorMessage") or f"assistant {stop_reason}"
             raise _PiResponseError(f"pi-cli: {error}")
+        finish_reason = "stop"
         if stop_reason == "length":
             logger.warning("pi-cli response reached the model's output length limit")
+            finish_reason = "length"
         content = message.get("content", [])
         if not isinstance(content, list):
-            return ""
-        return "".join(
+            return CLICompletion("", finish_reason)
+        text = "".join(
             block["text"]
             for block in content
             if isinstance(block, dict)
             and block.get("type") == "text"
             and isinstance(block.get("text"), str)
         )
+        return CLICompletion(text, finish_reason)
 
     async def _run_single_attempt(
         self, binary: str, prompt: str, system: str | None, timeout: int
-    ) -> str:
+    ) -> CLICompletion:
+        """Run an isolated request and collect its final reply."""
         with tempfile.TemporaryDirectory(prefix="chunkhound-pi-") as workdir:
             system_path = None
             if system is not None:
@@ -167,6 +172,20 @@ class PiCLIProvider(BaseCLIProvider):
         max_completion_tokens: int | None = None,
         timeout: int | None = None,
     ) -> str:
+        """Return only the text for callers that parse their own output."""
+        completion = await self._run_cli_completion(
+            prompt, system, max_completion_tokens, timeout
+        )
+        return completion.content
+
+    async def _run_cli_completion(
+        self,
+        prompt: str,
+        system: str | None,
+        max_completion_tokens: int | None,
+        timeout: int | None,
+    ) -> CLICompletion:
+        """Preserve the completion status through transient retries."""
         # Resolve before changing cwd; PATH may contain relative directories.
         binary = str(
             Path(resolve_cli_binary("pi", env_var="CHUNKHOUND_PI_BIN")).absolute()

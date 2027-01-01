@@ -95,7 +95,6 @@ async def test_reduce_prompt_includes_follow_up_framing(capturing_llm_manager):
         {
             "summary": "Cluster analysis of a.py [1] shows a print call.",
             "file_paths": ["a.py"],
-            "file_reference_map": {"a.py": 1},
         }
     ]
 
@@ -139,6 +138,7 @@ async def test_map_prompt_includes_follow_up_framing(capturing_llm_manager):
         ),
         synthesis_budgets={"output_tokens": 30_000},
         total_input_tokens=100_000,
+        file_reference_map={"a.py": 1},
     )
 
     assert len(fake_provider.calls) == 1
@@ -185,6 +185,7 @@ async def test_map_orchestration_forwards_follow_up_framing(
             previous_query=PRIOR,
         ),
         prioritized_chunks=chunks,
+        file_reference_map={"a.py": 1, "b.py": 2},
         synthesis_budgets={"output_tokens": 30_000},
         constants_context="",
         evidence_ledger=cast(Any, _MapLedger()),

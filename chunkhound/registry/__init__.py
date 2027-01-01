@@ -20,6 +20,7 @@ from chunkhound.core.config.config import Config
 
 # Import embedding factory for unified provider creation
 from chunkhound.core.config.embedding_factory import EmbeddingProviderFactory
+from chunkhound.core.embedding_dimensions import configured_embedding_dims
 from chunkhound.core.embedding_model_drift import (
     ActiveModel,
     ActiveModelStateError,
@@ -44,21 +45,6 @@ from chunkhound.parsers.parser_factory import get_parser_factory
 # Answers "the configured model or dims differ from the index; switch to them?".
 # True re-embeds under the configuration, False keeps the index's settings.
 ModelDriftDecision = Callable[[ModelDrift], bool]
-
-
-def configured_embedding_dims(provider: EmbeddingProvider) -> int | None:
-    """Dimensions the provider will embed at, or None if it cannot know yet.
-
-    An explicit ``output_dims`` wins. Otherwise a provider that knows its
-    model's dimensions reports them; an unknown model on a custom endpoint only
-    learns them from its first response, and guessing would flag drift against
-    an index that is actually fine.
-    """
-    if provider.output_dims is not None:
-        return provider.output_dims
-    if provider.supported_dimensions:
-        return provider.dims
-    return None
 
 
 class LazyLanguageParsers(MutableMapping[Language, Any]):
@@ -144,6 +130,13 @@ class ProviderRegistry:
     def __init__(self):
         """Initialize the provider registry."""
         self._providers: dict[str, Any] = {}
+        # Names whose provider this registry built, and so closes when it is
+        # replaced. A provider a caller registered stays the caller's to close.
+        self._owned: set[str] = set()
+        # Whether the current embedding provider came from a configuration, so the
+        # next configuration forgets it. This is separate from _owned so forgetting
+        # never closes a provider that belongs to the caller.
+        self._embedding_from_configuration = False
         self._services: RetainedServices = {}
         self._language_parsers: LazyLanguageParsers = LazyLanguageParsers()
         self._config: Config | None = None
@@ -165,17 +158,21 @@ class ProviderRegistry:
         ``embedding_manager`` supplies a caller-built embedding provider. It is
         registered before the services are built, so they share that instance.
         """
+        # Drop the previous project's database so failed setup cannot leave it
+        # paired with the new config. Close it if owned to release its file
+        # before the new provider opens it.
+        self.unregister_provider("database")
         self._config = config
         self._register_embedding_from(embedding_manager, strict=False)
         if embedding_manager is None:
             self._setup_embedding_provider()
-        # TODO(#757): close a provider that this call replaces. Configuring the
-        # same registry twice after a successful connect leaves the first
-        # provider open, holding its database file.
         self._setup_database_provider()
         self._setup_language_parsers()
         self._bind_service_graph()
-        self._connect_database_provider()
+        # Open now, so a bad database path fails at startup rather than on the
+        # first operation. A failed open leaves the provider registered and
+        # retryable; configuring again replaces and closes it.
+        self.get_provider("database").ensure_ready()
         self._resolve_embedding_model_drift(on_model_drift)
 
     def configure_existing(
@@ -199,11 +196,13 @@ class ProviderRegistry:
     def _register_embedding_from(
         self, embedding_manager: EmbeddingManager | None, *, strict: bool
     ) -> None:
-        """Register the manager's default provider as ``embedding``.
+        """Forget the prior configuration's provider and register a manager default.
 
         A caller that passed the manager explicitly (``strict``) gets the error
         when it cannot be read; otherwise the failure is logged and skipped.
         """
+        if self._embedding_from_configuration:
+            self.unregister_provider("embedding")
         self._embedding_manager = embedding_manager
         if embedding_manager is None:
             return
@@ -215,25 +214,11 @@ class ProviderRegistry:
             logger.opt(exception=True).warning("Provider registration failed: {}", exc)
             return
         if embedding is not None:
+            # The prior configuration's provider is gone, so an identical
+            # registration must have come directly from the caller.
+            registered_directly = self._providers.get("embedding") is embedding
             self.register_provider("embedding", embedding)
-
-    def _connect_database_provider(self) -> None:
-        """Connect the registered provider, unregistering it if that fails.
-
-        A provider left registered after a failed connect would be replaced by a
-        retry (the run.py lock-error path) while its executor kept running.
-        """
-        provider = self.get_provider("database")
-        try:
-            provider.connect()
-        except Exception:
-            del self._providers["database"]
-            self._drop_services()
-            try:
-                provider.disconnect()
-            except Exception as exc:
-                logger.debug(f"Closing the unconnected database provider failed: {exc}")
-            raise
+            self._embedding_from_configuration = not registered_directly
 
     def _bind_service_graph(self) -> None:
         self.get_provider("database").bind_services(
@@ -257,8 +242,8 @@ class ProviderRegistry:
         active-model record, claimed on first sight and updated on a switch.
         """
         # Only a provider built from this config is ours to check. Without an
-        # embedding section nothing was built, and whatever is registered is left
-        # over from an earlier configure() or was placed there by another caller.
+        # embedding section nothing was built; a caller may still have supplied
+        # a provider.
         if (
             self._config is None
             or self._config.embedding is None
@@ -422,18 +407,52 @@ class ProviderRegistry:
             )
 
     def register_provider(
-        self, name: str, provider: Any, singleton: bool = True
+        self, name: str, provider: Any, singleton: bool = True, *, owned: bool = False
     ) -> None:
         """Register a provider instance directly.
 
-        Simplified: Takes actual instances instead of classes.
+        ``owned`` means this registry built the provider, so it closes it when
+        another provider replaces it. Registering a different provider under a
+        name first unregisters the current one.
         """
+        if self._providers.get(name) is not provider:
+            self.unregister_provider(name)
         self._providers[name] = provider
+        if owned:
+            self._owned.add(name)
+        else:
+            self._owned.discard(name)
+        if name == "embedding":
+            self._embedding_from_configuration = False
         if name in ("database", "embedding"):
             self._drop_services()
 
         if not os.environ.get("CHUNKHOUND_MCP_MODE"):
             logger.debug(f"Registered {type(provider).__name__} as {name}")
+
+    def unregister_provider(self, name: str) -> None:
+        """Forget a provider, closing it only if this registry built it."""
+        if name == "embedding":
+            self._embedding_from_configuration = False
+        provider = self._providers.pop(name, None)
+        owned = name in self._owned
+        self._owned.discard(name)
+        if provider is None:
+            return
+        if name in ("database", "embedding"):
+            self._drop_services()
+        if not owned:
+            return
+        try:
+            provider.close()
+        except Exception as exc:
+            # The provider is being dropped either way; its replacement must
+            # still be able to open.
+            logger.warning(f"Closing the replaced {name} provider failed: {exc}")
+
+    def providers(self) -> dict[str, Any]:
+        """The registered providers by name, as a copy."""
+        return dict(self._providers)
 
     def _drop_services(self) -> None:
         """Forget retained services; they hold the provider they were built around."""
@@ -599,7 +618,7 @@ class ProviderRegistry:
             provider = DuckDBProvider(
                 db_path=".chunkhound/db", base_directory=Path.cwd()
             )
-            self.register_provider("database", provider, singleton=True)
+            self.register_provider("database", provider, singleton=True, owned=True)
             return
 
         # Use get_db_path() to get the actual database location (includes provider-specific transformations)
@@ -614,7 +633,7 @@ class ProviderRegistry:
 
         provider = DuckDBProvider(db_path, base_directory, config=self._config.database)
 
-        self.register_provider("database", provider, singleton=True)
+        self.register_provider("database", provider, singleton=True, owned=True)
 
     def _setup_embedding_provider(self) -> None:
         """Create and register the embedding provider if configured."""
@@ -662,6 +681,7 @@ class ProviderRegistry:
             # Also register provider in registry for backward compatibility
             logger.debug("[REGISTRY] Registering embedding provider")
             self.register_provider("embedding", provider, singleton=True)
+            self._embedding_from_configuration = True
             logger.debug("[REGISTRY] Successfully registered embedding provider")
 
             if not os.environ.get("CHUNKHOUND_MCP_MODE"):
@@ -773,7 +793,6 @@ def create_embedding_service() -> EmbeddingService:
 __all__ = [
     "ProviderRegistry",
     "as_config",
-    "configured_embedding_dims",
     "get_registry",
     "configure_registry",
     "get_provider",

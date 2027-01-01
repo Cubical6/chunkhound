@@ -107,6 +107,7 @@ async def _run_synthesis(
             synthesis_budgets=budgets,
         )
 
+    file_reference_map = CitationManager().build_file_reference_map(chunks, files)
     total_input_tokens = sum(cluster.total_tokens for cluster in clusters)
     tasks = [
         asyncio.create_task(
@@ -116,6 +117,7 @@ async def _run_synthesis(
                 context=ResearchContext(root_query=query),
                 synthesis_budgets=budgets,
                 total_input_tokens=total_input_tokens,
+                file_reference_map=file_reference_map,
             )
         )
         for cluster in clusters
@@ -140,7 +142,11 @@ async def _run_maps(
     engine: SynthesisEngine,
     clusters: Sequence[ClusterGroup],
 ) -> list[dict[str, Any]]:
+    """Send map requests using the complete set of sources for numbering."""
     chunks = _chunks(clusters)
+    file_reference_map = CitationManager().build_file_reference_map(
+        chunks, _all_files(clusters)
+    )
     total_input_tokens = sum(cluster.total_tokens for cluster in clusters)
     return await asyncio.gather(
         *(
@@ -150,6 +156,7 @@ async def _run_maps(
                 context=ResearchContext(root_query="Characterize floor allocation"),
                 synthesis_budgets={"output_tokens": OUTPUT_BUDGET},
                 total_input_tokens=total_input_tokens,
+                file_reference_map=file_reference_map,
             )
             for cluster in clusters
         )

@@ -53,7 +53,12 @@ async def test_imported_code_reaches_synthesis_prompt(
             total_tokens=100,
         )
         await engine._map_synthesis_on_cluster(
-            cluster, chunks, context, budgets, total_input_tokens=100
+            cluster,
+            chunks,
+            context,
+            budgets,
+            total_input_tokens=100,
+            file_reference_map={path: 1},
         )
 
     assert len(llm.calls) == 1
