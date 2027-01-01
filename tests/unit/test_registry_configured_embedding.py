@@ -246,3 +246,94 @@ async def test_same_provider_registered_by_caller_survives_reconfiguration(
 
         async with _open_project(registry, second):
             assert registry.get_provider("embedding") is embedder
+
+
+async def test_direct_embedding_registration_survives_same_manager_default(
+    tmp_path: Path, caller_embedder: OpenAIEmbeddingProvider
+) -> None:
+    registry = ProviderRegistry()
+    registry.register_provider("embedding", caller_embedder)
+    manager = EmbeddingManager()
+    manager.register_provider(caller_embedder, set_default=True)
+    first = _project(tmp_path / "first")
+    second = _project(tmp_path / "second")
+
+    async with _open_project(registry, first, manager):
+        async with _open_project(registry, second):
+            assert registry.get_provider("embedding") is caller_embedder
+
+
+@pytest.mark.usefixtures("clean_environment")
+@pytest.mark.parametrize(
+    ("missing_field", "error_message"),
+    [
+        ("api_key", "Missing: api_key"),
+        ("database_path", "Database path not configured"),
+    ],
+    ids=["missing-api-key", "missing-database-path"],
+)
+async def test_failed_setup_drops_owned_database_and_allows_reconfiguration(
+    tmp_path: Path, missing_field: str, error_message: str
+) -> None:
+    registry = ProviderRegistry()
+    first = _project(tmp_path / "first")
+    second = _project(tmp_path / "second")
+    second_db_path = second.database.path
+    if missing_field == "api_key":
+        second.embedding = EmbeddingConfig(
+            provider="openai", model="text-embedding-3-small"
+        )
+    else:
+        second.database.path = None
+    select_chunks = "SELECT code FROM chunks ORDER BY code"
+
+    async with _open_project(registry, first) as first_services:
+        await _index(first_services, first, "def first():\n    return 'first'\n")
+        first_provider = first_services.provider
+        first_chunks = first_provider.execute_query(select_chunks)
+        assert first_chunks
+        assert first_provider.is_connected
+
+        with pytest.raises(ValueError, match=error_message):
+            registry.configure(second)
+
+        with pytest.raises(ValueError, match="No provider registered for database"):
+            registry.create_indexing_coordinator()
+        assert not first_provider.is_connected
+
+        second.embedding = None
+        second.database.path = second_db_path
+        async with _open_project(registry, second) as second_services:
+            await _index(
+                second_services, second, "def second():\n    return 'second'\n"
+            )
+            second_chunks = second_services.provider.execute_query(select_chunks)
+            assert any("return 'second'" in chunk["code"] for chunk in second_chunks)
+
+    async with _open_project(registry, first) as reopened:
+        assert reopened.provider.execute_query(select_chunks) == first_chunks
+
+
+@pytest.mark.usefixtures("clean_environment")
+def test_failed_setup_unregisters_but_leaves_caller_database_open(
+    tmp_path: Path,
+) -> None:
+    registry = ProviderRegistry()
+    first_root = tmp_path / "first"
+    first = _project(first_root)
+    second = _project(
+        tmp_path / "second",
+        EmbeddingConfig(provider="openai", model="text-embedding-3-small"),
+    )
+
+    with closing(DuckDBProvider(first.database.get_db_path(), first_root)) as db:
+        registry.configure_existing(db, first)
+        db.connect()
+
+        with pytest.raises(ValueError, match="Missing: api_key"):
+            registry.configure(second)
+
+        with pytest.raises(ValueError, match="No provider registered for database"):
+            registry.create_indexing_coordinator()
+        assert db.is_connected
+        assert db.execute_query("SELECT 1 AS ready") == [{"ready": 1}]

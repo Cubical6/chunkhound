@@ -158,12 +158,14 @@ class ProviderRegistry:
         ``embedding_manager`` supplies a caller-built embedding provider. It is
         registered before the services are built, so they share that instance.
         """
+        # Drop the previous project's database so failed setup cannot leave it
+        # paired with the new config. Close it if owned to release its file
+        # before the new provider opens it.
+        self.unregister_provider("database")
         self._config = config
         self._register_embedding_from(embedding_manager, strict=False)
         if embedding_manager is None:
             self._setup_embedding_provider()
-        # Registering the new provider closes the one a previous call built,
-        # releasing its database file before the new provider opens it.
         self._setup_database_provider()
         self._setup_language_parsers()
         self._bind_service_graph()
@@ -212,8 +214,11 @@ class ProviderRegistry:
             logger.opt(exception=True).warning("Provider registration failed: {}", exc)
             return
         if embedding is not None:
+            # The prior configuration's provider is gone, so an identical
+            # registration must have come directly from the caller.
+            registered_directly = self._providers.get("embedding") is embedding
             self.register_provider("embedding", embedding)
-            self._embedding_from_configuration = True
+            self._embedding_from_configuration = not registered_directly
 
     def _bind_service_graph(self) -> None:
         self.get_provider("database").bind_services(
