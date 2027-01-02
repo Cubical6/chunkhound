@@ -9,6 +9,7 @@ from chunkhound.providers.database.serial_executor import (
     DatabaseCompactionInProgressError,
     DatabaseRustPipelineInProgressError,
 )
+from chunkhound.services.index_gaps import IndexGapState
 from chunkhound.services.realtime.service import RealtimeIndexingService
 from tests.contracts.mock_embed import MockEmbeddingProvider
 
@@ -19,10 +20,17 @@ _NOT_HELD = {
 }
 
 
+def _provider(base_directory: Path, **methods: object) -> SimpleNamespace:
+    """Provide the database root and default to an unheld connection."""
+    return SimpleNamespace(
+        **{**_NOT_HELD, "get_base_directory": lambda: base_directory, **methods}
+    )
+
+
 @pytest.fixture
-async def service():
+async def service(tmp_path: Path):
     services = MagicMock()
-    services.provider = SimpleNamespace(**_NOT_HELD)
+    services.provider = _provider(tmp_path)
     svc = RealtimeIndexingService(
         services=services,
         config=MagicMock(),
@@ -71,8 +79,10 @@ async def test_change_processing_retries_when_compaction_is_active(
         return {"chunks": 1, "embeddings": 0}
 
     service.services = SimpleNamespace(
-        indexing_coordinator=SimpleNamespace(process_file=flaky_process_file),
-        provider=SimpleNamespace(flush=AsyncMock(), **_NOT_HELD),
+        indexing_coordinator=SimpleNamespace(
+            process_file=flaky_process_file, index_gaps=IndexGapState()
+        ),
+        provider=_provider(tmp_path, flush=AsyncMock()),
     )
     service.add_file = AsyncMock(return_value=True)
 
@@ -121,8 +131,10 @@ async def test_change_processing_retries_when_rust_pipeline_owns_db(
         return {"chunks": 1, "embeddings": 0}
 
     service.services = SimpleNamespace(
-        indexing_coordinator=SimpleNamespace(process_file=flaky_process_file),
-        provider=SimpleNamespace(flush=AsyncMock(), **_NOT_HELD),
+        indexing_coordinator=SimpleNamespace(
+            process_file=flaky_process_file, index_gaps=IndexGapState()
+        ),
+        provider=_provider(tmp_path, flush=AsyncMock()),
     )
     service.add_file = AsyncMock(return_value=True)
 
@@ -182,14 +194,17 @@ async def test_write_rejected_while_db_held_waits_for_release(
     service._RETRY_BASE_DELAY_SECONDS = 0.0
     service._HELD_DB_RETRY_DELAY_SECONDS = 0.01
     service.services = SimpleNamespace(
-        indexing_coordinator=SimpleNamespace(process_file=process_while_held),
-        provider=SimpleNamespace(
+        indexing_coordinator=SimpleNamespace(
+            process_file=process_while_held, index_gaps=IndexGapState()
+        ),
+        provider=_provider(
+            tmp_path,
             flush=AsyncMock(),
             rust_pipeline_store_phase=lambda: None,
             rust_pipeline_progress=lambda: (0.0, None)
             if held and hold_flag == "is_rust_pipeline_in_progress"
             else None,
-            **{**_NOT_HELD, hold_flag: lambda: held},
+            **{hold_flag: lambda: held},
         ),
     )
     service.add_file = AsyncMock(return_value=True)
@@ -237,8 +252,10 @@ async def test_compaction_retry_budget_exhaustion_marks_failure(
     service._MAX_RETRY_BUDGET = 1
     service._RETRY_BASE_DELAY_SECONDS = 0.0
     service.services = SimpleNamespace(
-        indexing_coordinator=SimpleNamespace(process_file=always_busy),
-        provider=SimpleNamespace(flush=AsyncMock(), **_NOT_HELD),
+        indexing_coordinator=SimpleNamespace(
+            process_file=always_busy, index_gaps=IndexGapState()
+        ),
+        provider=_provider(tmp_path, flush=AsyncMock()),
     )
     service.add_file = AsyncMock(return_value=True)
 
@@ -276,9 +293,8 @@ async def test_delete_processing_retries_when_compaction_is_active(
         delete_completed.set()
 
     service.services = SimpleNamespace(
-        provider=SimpleNamespace(
-            delete_file_completely_async=flaky_delete, **_NOT_HELD
-        ),
+        indexing_coordinator=SimpleNamespace(index_gaps=IndexGapState()),
+        provider=_provider(tmp_path, delete_file_completely_async=flaky_delete),
     )
 
     await service._enqueue_mutation(service._build_mutation("delete", target_file))
@@ -426,7 +442,7 @@ async def test_embed_compaction_retry_budget_exhaustion_marks_failure(
         indexing_coordinator=SimpleNamespace(
             generate_missing_embeddings=always_busy_generate,
         ),
-        provider=SimpleNamespace(**_NOT_HELD),
+        provider=_provider(tmp_path),
     )
 
     await service._enqueue_mutation(service._build_mutation("embed", target_file))
@@ -491,3 +507,26 @@ async def test_delete_batch_compaction_retry_budget_exhaustion(
     assert str(file_b) in service.failed_files
     assert service._last_error is not None
     assert "retry budget exhausted" in service._last_error
+
+
+def test_delete_admission_admits_when_database_is_held_by_rust_batch(
+    service: RealtimeIndexingService, tmp_path: Path
+) -> None:
+    """A delete arriving while a Rust batch holds the DB must not be dropped.
+
+    The admission lookup fast-fails with DatabaseRustPipelineInProgressError
+    during the hold (the Rust consumer is the default since M4a). Dropping
+    the delete would leave the row orphaned until a resync; admitting it is
+    safe because deleting an untracked path is a no-op downstream.
+    """
+    target = tmp_path / "maybe_tracked.py"
+
+    def held_lookup(_path: str) -> None:
+        raise DatabaseRustPipelineInProgressError("rust pipeline owns the DB")
+
+    service.services.provider.get_file_by_path = held_lookup  # type: ignore[attr-defined]
+
+    assert (
+        service._should_admit_realtime_event("deleted", target, should_index=False)
+        is True
+    )

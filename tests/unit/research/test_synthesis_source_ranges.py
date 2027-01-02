@@ -47,7 +47,12 @@ async def test_final_sources_only(stage, capturing_llm_manager):
                 cluster_id=0, file_paths=[path], files_content=files, total_tokens=100
             )
             result = await engine._map_synthesis_on_cluster(
-                cluster, chunks, context, budgets, total_input_tokens=100
+                cluster,
+                chunks,
+                context,
+                budgets,
+                total_input_tokens=100,
+                file_reference_map={path: 1},
             )
             answer = await engine._reduce_synthesis(
                 [result], chunks, files, context, budgets
@@ -102,7 +107,12 @@ async def test_final_sources_show_unknown_bounds(stage, capturing_llm_manager):
             cluster_id=0, file_paths=[path], files_content=files, total_tokens=100
         )
         result = await engine._map_synthesis_on_cluster(
-            cluster, chunks, context, budgets, total_input_tokens=100
+            cluster,
+            chunks,
+            context,
+            budgets,
+            total_input_tokens=100,
+            file_reference_map={path: 1},
         )
         answer = await engine._reduce_synthesis(
             [result], chunks, files, context, budgets

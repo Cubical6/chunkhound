@@ -28,6 +28,8 @@ async def realtime_setup(request, monkeypatch):
                 "include": ["*.py", "*.js"],
                 "exclude": ["*.log"],
                 "realtime_backend": realtime_backend_for_tests(),
+                # These suites assert internals of the Python consumer.
+                "realtime_consumer": "python",
             },
         )
         manager = None

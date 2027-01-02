@@ -161,10 +161,6 @@ _LAZY_IMPORTS: dict[str, tuple[str, str | None]] = {
         "chunkhound.services.research.shared.models",
         None,
     ),
-    "_CITATION_SEQUENCE_PATTERN": (
-        "chunkhound.services.research.shared.models",
-        None,
-    ),
     "CLUSTER_OUTPUT_TOKEN_BUDGET": (
         "chunkhound.services.research.shared.models",
         None,
@@ -454,7 +450,6 @@ __all__ = [
     # Constants - Citations
     "REQUIRE_CITATIONS",
     "_CITATION_PATTERN",
-    "_CITATION_SEQUENCE_PATTERN",
     # Constants - Map-reduce
     "MAX_TOKENS_PER_CLUSTER",
     "CLUSTER_OUTPUT_TOKEN_BUDGET",

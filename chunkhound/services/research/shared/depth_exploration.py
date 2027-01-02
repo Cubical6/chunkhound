@@ -49,6 +49,7 @@ from chunkhound.services.research.shared.evidence_ledger import (
 from chunkhound.services.research.shared.failure_tracker import FailureMetrics
 from chunkhound.services.research.shared.import_context import ImportContextService
 from chunkhound.services.research.shared.import_resolution_helper import (
+    ImportResolutionState,
     resolve_and_fetch_imports,
 )
 from chunkhound.services.research.shared.models import (
@@ -107,6 +108,7 @@ class DepthExplorationService(ProgressEmitterMixin):
         phase1_threshold: float,
         path_filter: str | None = None,
         constants_context: str = "",
+        import_state: ImportResolutionState | None = None,
     ) -> tuple[list[dict], dict]:
         """Explore existing coverage from multiple angles (Phase 1.5 main entry).
 
@@ -116,6 +118,7 @@ class DepthExplorationService(ProgressEmitterMixin):
             phase1_threshold: Quality threshold from Phase 1 (floor for results)
             path_filter: Path filter to pass through to searches
             constants_context: Constants ledger context for LLM prompts
+            import_state: Shares import slots and evidence with gap detection
 
         Returns:
             Tuple of (expanded_chunks, stats) where:
@@ -249,8 +252,10 @@ class DepthExplorationService(ProgressEmitterMixin):
 
         # Step 6: Import resolution (if enabled)
         import_chunks_added = 0
+        extra_import_count = 0
         if self._config.import_resolution_enabled and self._import_resolver:
             t = perf_counter()
+            previous_extra = len(import_state.extra_chunks()) if import_state else 0
             import_chunks = await resolve_and_fetch_imports(
                 chunks=expanded_chunks,
                 import_resolver=self._import_resolver,
@@ -258,10 +263,16 @@ class DepthExplorationService(ProgressEmitterMixin):
                 config=self._config,
                 path_filter=path_filter,
                 default_score=IMPORT_DEFAULT_SCORE,
+                import_state=import_state,
             )
             if import_chunks:
                 expanded_chunks = self._merge_coverage(expanded_chunks, import_chunks)
-                import_chunks_added = len(import_chunks)
+            extra_imports = import_state.extra_chunks() if import_state else []
+            extra = extra_imports[previous_extra:]
+            extra_import_count = len(extra)
+            import_chunks = import_chunks + extra
+            import_chunks_added = len(import_chunks)
+            if import_chunks_added:
                 logger.info(
                     f"Step 1.5.6: Import resolution: added {import_chunks_added} chunks "
                     f"from {len({c.get('file_path') for c in import_chunks})} import files"
@@ -274,15 +285,16 @@ class DepthExplorationService(ProgressEmitterMixin):
             )
 
         total_added = chunks_added + import_chunks_added
+        total_chunks = len(expanded_chunks) + extra_import_count
         elapsed_total = perf_counter() - t_total
         logger.info(
             f"Phase 1.5: Depth exploration complete in {elapsed_total:.2f}s — "
-            f"+{total_added} chunks added ({len(expanded_chunks)} total)"
+            f"+{total_added} chunks added ({total_chunks} total)"
         )
         await self._emit_event(
             "gap_step",
             f"Depth exploration complete: +{total_added} chunks added"
-            f" ({len(expanded_chunks)} total)",
+            f" ({total_chunks} total)",
             duration=elapsed_total,
         )
 
@@ -293,7 +305,7 @@ class DepthExplorationService(ProgressEmitterMixin):
             "exploration_chunks_unique": len(unified_exploration_chunks),
             "chunks_added": total_added,  # expansion chunks + import resolution chunks
             "import_chunks_added": import_chunks_added,
-            "total_chunks": len(expanded_chunks),
+            "total_chunks": total_chunks,
             "query_generation_failures": generation_metrics.to_dict(),
         }
 

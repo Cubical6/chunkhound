@@ -21,6 +21,7 @@ import subprocess
 import zipfile
 
 import pytest
+import yaml  # type: ignore[import-untyped]
 
 SCRIPT_PATH = (
     pathlib.Path(__file__).resolve().parent.parent.parent
@@ -367,23 +368,36 @@ class TestIsSafeMember:
 
 requires_make = pytest.mark.skipif(
     shutil.which("make") is None,
-    reason="GNU make is not on PATH (e.g. GitHub Actions windows-latest runners)",
+    reason="GNU make is not on PATH (e.g. GitHub Actions Windows runners)",
 )
 
 
 @requires_make
 def test_dev_target_uses_the_shared_native_install_workflow():
-    """`make dev` and `make dev-release` must share the no-sync install contract."""
-    for target in ("dev", "dev-release"):
-        commands = _dry_run_make(target)
+    """Require locked builds and the shared no-sync install for targets and action."""
+    action_path = REPO_ROOT / ".github/actions/build-rust-extension/action.yml"
+    action = yaml.safe_load(action_path.read_text(encoding="utf-8"))
+    sources = {
+        "dev": _dry_run_make("dev"),
+        "dev-release": _dry_run_make("dev-release"),
+        "build-rust-extension": "\n".join(
+            step.get("run", "") for step in action["runs"]["steps"]
+        ),
+    }
+    for target, commands in sources.items():
         for required in (
             "uv run --no-sync python scripts/install_native.py",
             "uv run --no-sync python scripts/copy_duckdb_runtime.py",
         ):
             assert required in commands, f"{target} missing {required!r}"
         # Both must use maturin build (not develop) to avoid 0.1.0 dist-info conflict
-        assert "maturin build" in commands
-        assert "maturin develop" not in commands
+        assert "maturin build" in commands, target
+        assert "maturin develop" not in commands, target
+        for line in commands.splitlines():
+            if line.lstrip().startswith("#"):
+                continue
+            if "cargo " in line or "maturin build" in line:
+                assert "--locked" in line.split(), f"{target}: {line}"
 
 
 @requires_make

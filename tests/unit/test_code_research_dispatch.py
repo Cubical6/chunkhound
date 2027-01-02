@@ -13,6 +13,7 @@ from chunkhound.mcp_server.tools import (
     deep_research_impl,
     execute_tool,
 )
+from chunkhound.services.index_gaps import IndexGapState
 
 
 def _make_embedding_manager() -> MagicMock:
@@ -61,6 +62,8 @@ async def test_execute_tool_forwards_previous_query_to_code_research(
 
 @pytest.mark.asyncio
 async def test_deep_research_impl_threads_previous_query_to_service() -> None:
+    services = MagicMock()
+    services.indexing_coordinator.index_gaps = IndexGapState()
     mock_research_service = MagicMock()
     mock_research_service.deep_research = AsyncMock(return_value={"answer": "ok"})
 
@@ -76,7 +79,7 @@ async def test_deep_research_impl_threads_previous_query_to_service() -> None:
         ),
     ):
         await deep_research_impl(
-            services=MagicMock(),
+            services=services,
             embedding_manager=_make_embedding_manager(),
             llm_manager=MagicMock(),
             query="how does auth work?",
@@ -90,6 +93,8 @@ async def test_deep_research_impl_threads_previous_query_to_service() -> None:
 
 @pytest.mark.asyncio
 async def test_deep_research_impl_coerces_empty_previous_query_to_none() -> None:
+    services = MagicMock()
+    services.indexing_coordinator.index_gaps = IndexGapState()
     mock_research_service = MagicMock()
     mock_research_service.deep_research = AsyncMock(return_value={"answer": "ok"})
 
@@ -105,7 +110,7 @@ async def test_deep_research_impl_coerces_empty_previous_query_to_none() -> None
         ),
     ):
         await deep_research_impl(
-            services=MagicMock(),
+            services=services,
             embedding_manager=_make_embedding_manager(),
             llm_manager=MagicMock(),
             query="q",

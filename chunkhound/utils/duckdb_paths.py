@@ -4,6 +4,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
+def is_memory_db_path(db_path: Path | str) -> bool:
+    """Return whether DuckDB keeps the database path in memory."""
+    return str(db_path).startswith(":memory:")
+
+
 def sidecar_path(db_path: Path | str, suffix: str) -> Path:
     """Append ``suffix`` verbatim to ``db_path`` (matches Rust sidecar naming)."""
     return Path(f"{db_path}{suffix}")

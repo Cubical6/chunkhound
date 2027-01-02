@@ -1077,6 +1077,7 @@ async def run_rust_pipeline(
     force_reindex: bool = False,
     skip_embeddings: bool = False,
     do_cleanup: bool = True,
+    chunk_diff: bool = False,
     config: Any = None,
     progress_callback: Any = None,
     cancellation_token: Any = None,
@@ -1085,8 +1086,9 @@ async def run_rust_pipeline(
 
     The only bulk-index path offloads the blocking work to keep the event loop
     responsive. On cancellation it signals the native run and waits for both
-    native exit and cleanup before propagating cancellation. The opt-in realtime
+    native exit and cleanup before propagating cancellation. The Rust realtime
     consumer calls the same blocking core directly from its worker thread.
+    ``chunk_diff`` is optional; the realtime consumer leaves it off.
     """
     from chunkhound_native import PipelineCancellationToken
 
@@ -1106,6 +1108,7 @@ async def run_rust_pipeline(
         force_reindex=force_reindex,
         skip_embeddings=skip_embeddings,
         do_cleanup=do_cleanup,
+        chunk_diff=chunk_diff,
         config=config,
         progress_callback=progress_callback,
         cancellation_token=token,
@@ -1123,6 +1126,7 @@ def run_rust_pipeline_sync(
     force_reindex: bool = False,
     skip_embeddings: bool = False,
     do_cleanup: bool = True,
+    chunk_diff: bool = False,
     config: Any = None,
     progress_callback: Any = None,
     cancellation_token: Any = None,
@@ -1148,6 +1152,10 @@ def run_rust_pipeline_sync(
             and an optional chunk count for live progress updates.
         cancellation_token: Optional native token that aborts the run with
             ``PipelineCancelledError`` when cancelled mid-flight.
+        chunk_diff: Optional mode that diffs each parsed file's chunks against
+            the stored chunks and only deletes/re-inserts/embeds the changed
+            ones, keeping unchanged rows and their embeddings. The realtime
+            consumer leaves it off.
         analytics_current: The analytics contextvar resolved on the caller's
             thread (see :func:`run_rust_pipeline`).
 
@@ -1220,6 +1228,7 @@ def run_rust_pipeline_sync(
         "do_cleanup": do_cleanup,
         "cleanup_scope": cleanup_scope,
         "skip_embeddings": skip_embeddings,
+        "chunk_diff": chunk_diff,
         "per_file_timeout_secs": parse_cfg.per_file_timeout_secs,
         "per_file_timeout_min_size_kb": parse_cfg.per_file_timeout_min_size_kb,
         "detect_embedded_sql": parse_cfg.detect_embedded_sql,

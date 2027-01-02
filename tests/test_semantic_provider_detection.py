@@ -9,6 +9,7 @@ from unittest.mock import Mock, AsyncMock, patch
 from chunkhound.mcp_server.tools import search_impl
 from chunkhound.database_factory import DatabaseServices
 from chunkhound.embeddings import EmbeddingManager
+from chunkhound.services.index_gaps import IndexGapState
 
 
 @pytest.mark.asyncio
@@ -32,7 +33,14 @@ async def test_semantic_search_uses_configured_provider():
     mock_services = Mock(spec=DatabaseServices)
     mock_provider_db = Mock()
     mock_provider_db.is_connected = True
+    mock_provider_db.execute_query.side_effect = lambda sql: (
+        [{"has_chunks": True, "has_files": True}] if "AS has_chunks" in sql else []
+    )
     mock_services.provider = mock_provider_db
+    mock_services.indexing_coordinator = Mock(index_gaps=IndexGapState())
+    mock_services.embedding_service = Mock(
+        **{"count_chunks_without_usable_embeddings_by_path.return_value": {}}
+    )
 
     # Create mock search service with async search method
     mock_search_service = Mock()
@@ -71,6 +79,13 @@ def _strategy_fixture():
     manager.list_providers.return_value = ["voyageai"]
     manager.get_provider.return_value = provider
     services = Mock(spec=DatabaseServices)
+    services.indexing_coordinator = Mock(index_gaps=IndexGapState())
+    services.embedding_service = Mock(
+        **{"count_chunks_without_usable_embeddings_by_path.return_value": {}}
+    )
+    services.provider = Mock(execute_query=Mock(side_effect=lambda sql: (
+        [{"has_chunks": True, "has_files": True}] if "AS has_chunks" in sql else []
+    )))
     services.search_service = Mock()
     page = {"total": 0, "page": 1, "page_size": 10}
     services.search_service.search_semantic = AsyncMock(return_value=([], page))
@@ -246,6 +261,14 @@ async def test_non_reranking_provider_searches_without_a_warning():
     manager.list_providers.return_value = ["openai"]
     manager.get_provider.return_value = provider
     services = Mock(spec=DatabaseServices)
+    services.indexing_coordinator = Mock(index_gaps=IndexGapState())
+    services.embedding_service = Mock(
+        **{"count_chunks_without_usable_embeddings_by_path.return_value": {}}
+    )
+    services.provider = db
+    db.execute_query.side_effect = lambda sql: (
+        [{"has_chunks": True, "has_files": True}] if "AS has_chunks" in sql else []
+    )
     services.search_service = SearchService(db, provider)
 
     warnings: list[str] = []

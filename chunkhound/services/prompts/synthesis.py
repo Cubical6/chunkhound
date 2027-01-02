@@ -37,21 +37,25 @@ def build_follow_up_hint(previous_query: str | None) -> str:
     return _FOLLOW_UP_MAP_HINT.format(previous_query=previous_query)
 
 
-# Shared citation requirements for all synthesis modes
-CITATION_REQUIREMENTS = (
-    """**Citations**: MANDATORY reference numbers for every claim, """
-    """value, mechanism, and pattern.
+def build_citation_requirements(first: int, second: int) -> str:
+    """Show citation examples using numbers available to the model."""
+    return (
+        """**Citations**: MANDATORY reference numbers for every claim, """
+        f"""value, mechanism, and pattern.
    - Format: `[N]` where N is the reference number from Source References
    - Examples:
-     * "timeout = 5.0s (SEARCH_TIMEOUT) [1]"
-     * "Iterative expansion [1] processes results incrementally"
-     * "Result dataclass [2] stores similarity scores"
+     * "timeout = 5.0s (SEARCH_TIMEOUT) [{first}]"
+     * "Iterative expansion [{first}] processes results incrementally"
+     * "Result dataclass [{second}] stores similarity scores"
    - Use exact values, avoid approximations like "around", """
-    """"approximately", "roughly"
+        """"approximately", "roughly"
    - Every mechanism, value, pattern, and structural decision """
-    """needs a citation
+        """needs a citation
    - Use reference numbers from the Source References table provided"""
-)
+    )
+
+
+CITATION_REQUIREMENTS = build_citation_requirements(1, 2)
 
 
 # System message template with variable: output_guidance

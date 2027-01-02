@@ -182,6 +182,7 @@ def test_highlight_corpus_covers_every_embedding_llm_pair() -> None:
         "xindu",
         "voight",
         "nodecode",
+        "aiapi-network",
     }
     assert llms == llm_catalog, (
         "golden corpus LLM set diverged from the catalog: "

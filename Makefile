@@ -49,11 +49,13 @@ bench-cluster:
 # dist-info install_native.py preserves); every later uv run needs --no-sync.
 # A stale 0.1.0 dist-info left by an older 'maturin develop' run is auto-
 # corrected: the first sync replaces it with the locked PyPI install.
+# Lock both cargo clean commands so they cannot rewrite a stale Cargo.lock
+# before the locked build checks it.
 dev:
 	rm -rf target/wheels/
 	# Clean ensures a fresh relink even when cargo's incremental cache is stale.
-	cargo clean -p chunkhound_native
-	$(RUST_DUCKDB_ENV) uv run maturin build --out target/wheels/
+	cargo clean -p chunkhound_native --locked
+	$(RUST_DUCKDB_ENV) uv run maturin build --out target/wheels/ --locked
 	uv run --no-sync python scripts/install_native.py
 	uv run --no-sync python scripts/copy_duckdb_runtime.py
 
@@ -63,8 +65,8 @@ dev-release:
 	# name IN PLACE inside cargo's own cached release artifact; a rerun that
 	# reuses that cache (no source changes) then fails looking for a hashed
 	# name from the previous wheel. Force a clean relink every time.
-	cargo clean -p chunkhound_native --release
-	$(RUST_DUCKDB_ENV) uv run maturin build --release --out target/wheels/
+	cargo clean -p chunkhound_native --release --locked
+	$(RUST_DUCKDB_ENV) uv run maturin build --release --out target/wheels/ --locked
 	uv run --no-sync python scripts/install_native.py
 	uv run --no-sync python scripts/copy_duckdb_runtime.py
 
@@ -79,7 +81,7 @@ test:
 
 rust-check:
 	cargo fmt --check
-	DUCKDB_DOWNLOAD_LIB=1 cargo clippy --all-targets -- -D warnings
+	DUCKDB_DOWNLOAD_LIB=1 cargo clippy --locked --all-targets -- -D warnings
 
 rust-test:
-	DUCKDB_DOWNLOAD_LIB=1 cargo test
+	DUCKDB_DOWNLOAD_LIB=1 cargo test --locked

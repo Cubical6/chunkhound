@@ -283,10 +283,8 @@ class IndexingConfig(BaseModel):
         description="Realtime backend for filesystem monitoring: watchman|watchdog|polling",
     )
 
-    # Which realtime indexing consumer runs the change batches. "python" (the
-    # default) is today's asyncio consumer; "rust" routes events to the native
-    # consumer (Milestone 2 of the realtime-indexing-to-Rust plan). Opt-in only
-    # until the default switch (Milestone 4a).
+    # Upstream defaults to Rust; the fork keeps Python until issue 324 is
+    # solved because the Rust consumer can miss file changes.
     realtime_consumer: Literal["python", "rust"] = Field(
         default="python",
         description="Realtime indexing consumer: python (default) | rust (opt-in)",
@@ -429,7 +427,7 @@ class IndexingConfig(BaseModel):
             default=None,
             help=(
                 "Override the realtime indexing consumer for this run: "
-                "python (default) | rust (opt-in, Milestone 2)"
+                "python (default) | rust (opt-in)"
             ),
         )
         parser.add_argument(
@@ -520,7 +518,7 @@ class IndexingConfig(BaseModel):
                     val,
                 )
 
-        # Realtime consumer selection (Milestone 2). Opt-in; default is python.
+        # Realtime consumer selection.
         if rconsumer := os.getenv("CHUNKHOUND_INDEXING__REALTIME_CONSUMER"):
             val = rconsumer.strip().lower()
             if val in ("python", "rust"):

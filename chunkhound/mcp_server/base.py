@@ -44,6 +44,11 @@ from chunkhound.services.directory_indexing_service import (
     DirectoryIndexingService,
 )
 from chunkhound.services.embedding_service import best_effort_embedding_result
+from chunkhound.services.index_gaps import (
+    EMPTY_INDEX_READ_ONLY,
+    EMPTY_INDEX_REALTIME_DISABLED,
+    EMPTY_INDEX_SERVER,
+)
 from chunkhound.services.realtime import RealtimeStartupStatusTracker
 from chunkhound.services.realtime.service import RealtimeIndexingService
 from chunkhound.utils import work_lock
@@ -504,6 +509,15 @@ class MCPServerBase(ABC):
                     embedding_manager=self.embedding_manager,
                 )
 
+                empty_index_advice: str = EMPTY_INDEX_SERVER
+                if self.config.database.read_only:
+                    empty_index_advice = EMPTY_INDEX_READ_ONLY
+                elif not self.config.mcp.realtime_indexing:
+                    empty_index_advice = EMPTY_INDEX_REALTIME_DISABLED
+                self.services.indexing_coordinator.index_gaps.empty_index_advice = (
+                    empty_index_advice
+                )
+
                 # Determine target path for scanning and watching
                 if self.args and hasattr(self.args, "path"):
                     target_path = Path(self.args.path)
@@ -630,6 +644,9 @@ class MCPServerBase(ABC):
                 status_callback=self._update_realtime_status,
                 resync_callback=self._request_realtime_resync,
                 startup_tracker=self._startup_tracker,
+            )
+            await self.services.indexing_coordinator.index_gaps.record_startup(
+                self.services.provider
             )
             monitoring_task = asyncio.create_task(
                 self.realtime_indexing.start(target_path)
@@ -1247,10 +1264,11 @@ class MCPServerBase(ABC):
                 )
 
                 # Perform scan with lower priority
-                stats = await indexing_service.process_directory(
-                    target_path,
-                    no_embeddings=no_embeddings,
-                )
+                with services.indexing_coordinator.index_gaps.directory_scan():
+                    stats = await indexing_service.process_directory(
+                        target_path,
+                        no_embeddings=no_embeddings,
+                    )
 
                 # Update final stats
                 self._scan_progress.update(

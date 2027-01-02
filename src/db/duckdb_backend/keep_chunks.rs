@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use duckdb::{types::Value as SqlValue, Connection};
 use serde_json::Value;
@@ -59,6 +59,7 @@ struct MatchKey<'a> {
 }
 
 /// Resolve survivors by path, optionally limiting candidates to chunks with vectors.
+/// In chunk-diff mode, only listed replacement IDs can match; an empty list matches none.
 /// Match equal contexts before falling back to raw rows; each stage prefers exact
 /// positions, then file order. The result follows the original batch order.
 pub(super) fn match_kept_chunks(
@@ -108,9 +109,14 @@ pub(super) fn match_kept_chunks(
     }
 
     let stored = load_candidates(conn, &matching_files, embedding_tables)?;
-    for (file_id, chunks) in stored {
+    for (file_id, mut chunks) in stored {
         let index = matching_files[&file_id];
-        match_file(&batch.files[index].chunks, &chunks, &mut kept[index]);
+        let file = &batch.files[index];
+        if let Some(ids) = &file.replaced_chunk_ids {
+            let replaced_ids: HashSet<_> = ids.iter().copied().collect();
+            chunks.retain(|chunk| replaced_ids.contains(&chunk.id));
+        }
+        match_file(&file.chunks, &chunks, &mut kept[index]);
     }
     Ok(kept)
 }
