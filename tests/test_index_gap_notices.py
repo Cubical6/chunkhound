@@ -337,18 +337,18 @@ async def _skip_row(db: DuckDBProvider, name: str, reason: str) -> None:
 
 @contextmanager
 def _close_cli_databases() -> Iterator[None]:
-    """Close every provider the command connects, including replaced ones."""
-    connect = DuckDBProvider.connect
+    """Close every provider the command opens, including replaced ones."""
+    open_provider = DuckDBProvider._open
     tracked: set[DuckDBProvider] = set()
     with ExitStack() as cleanup, pytest.MonkeyPatch.context() as patch:
-        def track_connect(provider: DuckDBProvider) -> None:
-            """Register cleanup before connecting in case setup fails partway."""
+        def track_open(provider: DuckDBProvider) -> None:
+            """Register cleanup before opening in case setup fails partway."""
             if provider not in tracked:
                 tracked.add(provider)
                 cleanup.callback(provider.close)
-            connect(provider)
+            open_provider(provider)
 
-        patch.setattr(DuckDBProvider, "connect", track_connect)
+        patch.setattr(DuckDBProvider, "_open", track_open)
         yield
 
 
@@ -3255,6 +3255,25 @@ async def test_semantic_notice_scope_treats_wildcards_literally(project, scope, 
         f"so it cannot find it; regex search can: `{scope}/missing.py`.\n\n"
     )
     assert "outside.py" not in answer
+
+
+@pytest.mark.parametrize(
+    "scope",
+    ["packages/next.js", "packages/next.js/", "next.js", "packages/next.js/missing.py"],
+)
+async def test_semantic_notice_scope_matches_whole_path_segments(project, scope):
+    async with _server(project) as server:
+        await _seed(server, "packages/next.js/good.py")
+        await _seed(server, "packages/next.js/missing.py", skip_embeddings=True)
+        await _seed(server, "packages/next.js.py", skip_embeddings=True)
+        await _seed(server, "packages/next.jsx/outside.py", skip_embeddings=True)
+
+        answer = await _search(server, "semantic", path=scope, strategy="single_hop")
+
+    assert answer.startswith(
+        f"{WARNING}1 chunk in 1 file has {EMBEDDING_GAP}, "
+        "so it cannot find it; regex search can: `packages/next.js/missing.py`.\n\n"
+    )
 
 
 async def test_semantic_notice_without_coordinator_config(project, monkeypatch):

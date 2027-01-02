@@ -20,7 +20,7 @@ from chunkhound.providers.database.duckdb.schema_constants import (
     EMBEDDING_TABLE_SIMILAR_PATTERN,
     _embedding_table_name,
 )
-from chunkhound.providers.database.like_utils import escape_like_pattern
+from chunkhound.providers.database.duckdb_provider import DuckDBProvider
 from chunkhound.providers.database.serial_executor import (
     DatabaseTemporarilyUnavailableError,
 )
@@ -1017,10 +1017,8 @@ class EmbeddingService(BaseService):
                 provider, model, tables=tables, exclude_blank_chunks=True
             )
             if path_filter is not None:
-                escaped = escape_like_pattern(path_filter)
-                suffix = "%" if path_filter.endswith("/") else ""
-                where_clause += " AND CONCAT('/', f.path) LIKE ? ESCAPE '\\'"
-                params.append(f"%/{escaped}{suffix}")
+                where_clause += " AND CONCAT('/', f.path, '/') LIKE ? ESCAPE '\\'"
+                params.append(DuckDBProvider._build_path_like_pattern(path_filter))
             return self._db.execute_query(
                 "SELECT f.path, COUNT(*) AS missing FROM chunks c "
                 f"JOIN files f ON c.file_id = f.id {where_clause} GROUP BY f.path",
