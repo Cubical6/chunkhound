@@ -13,6 +13,9 @@ import duckdb
 import pytest
 
 from chunkhound.providers.database import serial_executor
+from chunkhound.providers.database.duckdb.connection_manager import (
+    DuckDBConnectionManager,
+)
 from chunkhound.providers.database.duckdb_provider import DuckDBProvider
 from tests.contracts.embedding_batch_crash_writer import (
     DB_NAME,
@@ -196,46 +199,77 @@ def test_two_providers_in_one_process_keep_the_aged_wal(db_path: Path) -> None:
         assert wal_snapshot(db) == expected
 
 
+def _assert_wal_replay_error(error: RuntimeError, wal: Path) -> None:
+    """Check the recovery steps and the preserved DuckDB cause."""
+    cause = error.__cause__
+    assert type(error) is RuntimeError
+    assert isinstance(cause, duckdb.Error)
+    assert "Failure while replaying WAL file" in str(cause)
+    message = str(error)
+    assert message.count(str(wal)) == 1
+    assert message == (
+        "Check free memory, file permissions, disk space and DuckDB's temporary "
+        "directory, then retry. If opening still fails, stop ChunkHound, move the "
+        "WAL file aside, and scan again with `chunkhound index`. "
+        "The WAL file was not changed. "
+        "Changes that exist only in it will be missing until the scan. "
+        f"DuckDB error: {cause}"
+    )
+
+
 @pytest.mark.parametrize(
-    ("aged", "crashed_db"),
-    [(False, None), (True, None), (False, "SET memory_limit=4MB")],
-    indirect=["crashed_db"],
-    ids=["recent", "25-hours-old", "memory-hint-in-path"],
+    ("aged", "damage_header"),
+    [(False, False), (True, False), (False, True)],
+    ids=["recent", "25-hours-old", "untyped-replay-error"],
 )
-def test_unreadable_wal_is_preserved(crashed_db: Path, aged: bool) -> None:
+def test_unreadable_wal_is_preserved(
+    crashed_db: Path, aged: bool, damage_header: bool
+) -> None:
     wal = _wal(crashed_db)
-    original = wal.read_bytes()
-    damaged = original[:-1] + bytes([original[-1] ^ 0xFF])
+    damaged = bytearray(wal.read_bytes())
+    if damage_header:
+        damaged[5] = 3
+    else:
+        damaged[-1] ^= 0xFF
     wal.write_bytes(damaged)
     if aged:
         age_wal(wal)
     before_main = crashed_db.read_bytes()
+    db = DuckDBProvider(db_path=crashed_db, base_directory=crashed_db.parent)
 
-    with pytest.raises(RuntimeError) as raised, _open_provider(crashed_db):
-        pytest.fail("Opening a WAL with a bad checksum should fail")
+    try:
+        with pytest.raises(RuntimeError) as raised:
+            db._open()
+    finally:
+        db.disconnect(skip_checkpoint=True)
 
-    message = str(raised.value)
-    assert type(raised.value) is RuntimeError
-    action = (
-        "Stop ChunkHound, move the WAL file aside, and scan again with "
-        "`chunkhound index`."
-    )
-    assert message.startswith(f"{action} WAL file {wal} was not changed.")
-    assert "will be missing until the scan" in message
-    assert "Failure while replaying WAL file" in message
+    _assert_wal_replay_error(raised.value, wal)
+    if damage_header:
+        assert str(raised.value.__cause__).startswith(
+            "Failure while replaying WAL file"
+        )
     assert crashed_db.read_bytes() == before_main
     assert wal.read_bytes() == damaged
     assert not _backup(crashed_db).exists()
 
 
 @pytest.mark.parametrize(
-    ("limit", "crashed_db"),
-    [("1MB", None), ("4MB", None), ("4MB", "already attached")],
+    ("limit", "crashed_db", "block_temp_directory"),
+    [
+        ("1MB", None, False),
+        ("4MB", None, False),
+        ("4MB", "already attached", False),
+        ("10MB", "long-wal-path-" + "x" * 90, True),
+    ],
     indirect=["crashed_db"],
-    ids=["1MB", "4MB", "held-text-in-path"],
+    ids=["1MB", "4MB", "held-text-in-path", "blocked-temp-directory"],
 )
-def test_memory_shortage_keeps_wal_for_retry(
-    crashed_db: Path, limit: str, monkeypatch: pytest.MonkeyPatch
+def test_external_replay_failure_keeps_healthy_wal_for_retry(
+    crashed_db: Path,
+    limit: str,
+    block_temp_directory: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     wal = _wal(crashed_db)
     before_main, before_wal = crashed_db.read_bytes(), wal.read_bytes()
@@ -253,20 +287,54 @@ def test_memory_shortage_keeps_wal_for_retry(
         connection.execute(f"SET memory_limit='{limit}'")
         return connection
 
-    with monkeypatch.context() as patch:
-        patch.setattr(duckdb, "connect", limited_connect)
-        with pytest.raises(duckdb.Error) as raised, _open_provider(crashed_db):
-            pytest.fail("WAL replay should fail under the memory limit")
+    db = DuckDBProvider(db_path=crashed_db, base_directory=crashed_db.parent)
+    try:
+        with monkeypatch.context() as patch:
+            if block_temp_directory:
+                (tmp_path / ".tmp").touch()
+                patch.chdir(tmp_path)
+            patch.setattr(duckdb, "connect", limited_connect)
+            with pytest.raises(RuntimeError) as raised:
+                db._open()
+            if block_temp_directory:
+                with (
+                    pytest.raises(RuntimeError) as public_raised,
+                    _open_provider(crashed_db),
+                ):
+                    pytest.fail("Opening with a blocked .tmp should fail")
+                assert str(public_raised.value) == str(raised.value)
+    finally:
+        db.disconnect(skip_checkpoint=True)
 
-    message = str(raised.value)
-    assert "Failure while replaying WAL file" in message
-    assert "SET memory_limit=" in message
-    assert "move the WAL file aside" not in message
+    _assert_wal_replay_error(raised.value, wal)
+    expected_cause_text = ".tmp" if block_temp_directory else "SET memory_limit="
+    assert expected_cause_text in str(raised.value.__cause__)
     assert direct_opens == 0
     assert crashed_db.read_bytes() == before_main
     assert wal.read_bytes() == before_wal
-    with _open_provider(crashed_db) as db:
-        assert wal_snapshot(db) == expected
+    assert not _backup(crashed_db).exists()
+    with _open_provider(crashed_db) as recovered:
+        assert wal_snapshot(recovered) == expected
+
+
+def test_direct_writable_open_reports_replay_failure(
+    db_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wal = _wal(db_path)
+    failure = duckdb.IOException(f'IO Error: Failure while replaying WAL file "{wal}"')
+    manager = DuckDBConnectionManager(db_path)
+
+    def fail_connect(database: str, *, read_only: bool) -> duckdb.DuckDBPyConnection:
+        assert database == str(db_path)
+        assert not read_only
+        raise failure
+
+    monkeypatch.setattr(duckdb, "connect", fail_connect)
+    with pytest.raises(RuntimeError) as raised:
+        manager.connect()
+
+    _assert_wal_replay_error(raised.value, wal)
+    assert raised.value.__cause__ is failure
 
 
 def test_wal_with_torn_tail_replays_earlier_batches(crashed_db: Path) -> None:

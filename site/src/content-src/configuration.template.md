@@ -593,10 +593,11 @@ Three refusals appear in practice:
 - **Cannot safely inspect index; format compatibility is unknown.** Some
   healthy WALs need a writable replay and cannot be inspected read-only.
   Reopening the database writable does not bypass this check.
-- **DuckDB cannot replay the WAL.** Stop ChunkHound, move the WAL file named
-  in the error aside, and scan again with `chunkhound index`. The failed open
-  did not change the WAL. If the error says DuckDB ran out of memory, leave
-  the WAL in place, free memory and retry.
+- **DuckDB cannot replay the WAL.** This error can also occur with a healthy
+  WAL. Check free memory, file permissions, disk space and DuckDB's temporary
+  directory, then retry. If opening still fails, stop ChunkHound, move the WAL
+  file named in the error aside, and scan again with `chunkhound index`. The
+  failed open did not change the WAL.
 
 To recover:
 
@@ -609,15 +610,15 @@ To recover:
    DuckDB's extension directory, or install it from a local file with
    `INSTALL vss FROM '<path>'`. The next ChunkHound open replays the WAL and
    checkpoints it.
-3. If DuckDB reports a replay failure, stop ChunkHound, move only the WAL file
+3. If DuckDB reports a replay failure, the WAL may still be healthy. Check
+   free memory, file permissions, disk space and DuckDB's temporary directory,
+   then retry. If opening still fails, stop ChunkHound, move only the WAL file
    named in the error aside (`chunks.db.wal` for the default database), and run
    `chunkhound index`. Changes that existed only in the WAL are missing until
    the scan recreates them from the source files.
    Alternatively, restore a known-good complete index (for example, a backup
    of `chunks.db` without the WAL). Do not move the WAL aside if the error
-   only says VSS is missing; follow step 2 instead. Do not move it either if
-   the error says DuckDB ran out of memory (it mentions `SET memory_limit`):
-   the WAL is healthy, so free memory and retry.
+   only says VSS is missing; follow step 2 instead.
 
 
 > **Gotchas:**

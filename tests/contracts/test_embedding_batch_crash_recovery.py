@@ -302,8 +302,10 @@ async def test_damaged_wal_is_preserved_and_vectors_repaired_after_manual_move(
         pytest.fail("Opening a WAL that DuckDB cannot replay should fail")
 
     assert str(raised.value).startswith(
-        "Stop ChunkHound, move the WAL file aside, and scan again with "
-        f"`chunkhound index`. WAL file {wal} was not changed."
+        "Check free memory, file permissions, disk space and DuckDB's temporary "
+        "directory, then retry. If opening still fails, stop ChunkHound, move the "
+        "WAL file aside, and scan again with `chunkhound index`. "
+        "The WAL file was not changed."
     )
     assert str(wal) in str(raised.value)
     assert "`chunkhound index`" in str(raised.value)
