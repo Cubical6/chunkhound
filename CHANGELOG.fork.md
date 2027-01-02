@@ -45,6 +45,7 @@ wrote it.
 
 ## Changed
 
+- **Newer minimum versions of four dependencies** — ChunkHound now requires aiohttp 3.14.4, starlette 1.3.1, anyio 4.14.2 and msgpack 1.2.3 or newer. Updating ChunkHound in an existing environment replaces older versions that have known security advisories.
 - **AutoDoc cleanup settings stay available** — Upstream removed the `autodoc_cleanup` LLM role; the fork keeps its config fields, environment variables and `--llm-autodoc-cleanup-*` flags, because `chunkhound autodoc` uses them.
 - **Safer opt-in Rust realtime consumer** — Upstream now uses `indexing.realtime_consumer = "rust"` by default; the fork keeps `python` as the default. When you turn `rust` on, the fork keeps the daemon alive until a running batch has ended, lets scans and batches wait for each other, reports a batch that hits the disk limit as failed, and shows live counts in `daemon_status`. It can still miss file changes, for example when many files change at once or during a scan, and it embeds every chunk of an edited file again, so keep the default `python` for daily use.
 - **`chunkhound autodoc` and `chunkhound map` stay available** — Upstream removed the `autodoc` command in 7.0.0 and is retiring AutoDoc; the fork keeps both commands, including the automatic `map` run that `autodoc` offers.
