@@ -15,7 +15,7 @@
     "@astrojs/markdown-remark": "7.3.4",
     "@astrojs/react": "7.1.1",
     "astro": "7.4.2",
-    "vite": "8.3.5",
+    "vite": "8.3.7",
     "react": "19.3.0",
     "react-dom": "19.3.0",
     "likec4": "file:vendor/likec4/likec4-1.60.0-chunkhound.2.tgz",
