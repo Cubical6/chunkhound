@@ -141,6 +141,15 @@ _STRING_NODE_TYPES = {
 }
 
 
+def unescape_sql_string_content(content: str) -> str:
+    """Undo the host string escapes recognized in embedded queries."""
+    content = content.replace("\\n", "\n")
+    content = content.replace("\\t", "\t")
+    content = content.replace('\\"', '"')
+    content = content.replace("\\'", "'")
+    return content
+
+
 class EmbeddedSqlDetector:
     """Detects and extracts SQL code embedded in string literals.
 
@@ -240,13 +249,7 @@ class EmbeddedSqlDetector:
         else:
             content = stripped
 
-        # Handle common escape sequences
-        content = content.replace("\\n", "\n")
-        content = content.replace("\\t", "\t")
-        content = content.replace('\\"', '"')
-        content = content.replace("\\'", "'")
-
-        return content
+        return unescape_sql_string_content(content)
 
     def _calculate_sql_confidence(self, content: str) -> float:
         """Calculate confidence that content is SQL.

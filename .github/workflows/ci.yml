@@ -23,13 +23,13 @@ jobs:
   # scheduled, manual and merge-queue runs, which need no PR path filter.
   changes:
     if: github.event_name != 'pull_request'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     outputs:
       macos: ${{ steps.filter.outputs.macos }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           fetch-depth: 0  # the diff needs the PR base commit
       - name: Detect macOS-sensitive changes
@@ -87,12 +87,12 @@ jobs:
           esac
 
   site-build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     outputs:
       docs_version: ${{ steps.docs-version.outputs.docs_version }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           fetch-depth: 0  # docs/site version resolution requires tags
       # Toolchain, version resolution, generate and build, shared with
@@ -106,11 +106,11 @@ jobs:
       - name: Record built docs version
         shell: bash
         run: printf '%s\n' "$CHUNKHOUND_DOCS_VERSION" > site/dist/docs-version.txt
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: site-dist
           path: site/dist/
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: site-contributors-record
           path: site/src/lib/contributors.json
@@ -120,12 +120,12 @@ jobs:
   # publish-site.yml.
   site-build-validation:
     needs: site-build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
     env:
       CHUNKHOUND_DOCS_VERSION: ${{ needs.site-build.outputs.docs_version }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           fetch-depth: 0  # not needed for the docs version (taken from site-build); kept for parity with other jobs
       # Same shared build as site-build, but with the source checks on and version
@@ -141,11 +141,11 @@ jobs:
           resolve-version: "false"
 
   test-collection:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           fetch-depth: 0  # hatch-vcs derives the package version from git tags
 
@@ -161,7 +161,7 @@ jobs:
 
       - name: Upload test collection evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: test-collection
           path: ci-evidence/collection/
@@ -171,11 +171,11 @@ jobs:
     strategy:
       matrix:
         # macOS and Windows legs live in the full-run tests-macos job below.
-        os: [ubuntu-latest]
+        os: [ubuntu-26.04]
         python: ["3.14"]
         split: [1, 2, 3, 4, 5, 6]
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-26.04
             job_timeout_minutes: 30
             pytest_timeout_minutes: 13
             pytest_timeout_seconds: 300
@@ -186,7 +186,7 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           fetch-depth: 0  # hatch-vcs derives the package version from git tags
 
@@ -206,7 +206,7 @@ jobs:
         # flaky annotations to make a timed-out shard appear successful. Budget
         # setup + attempts * pytest + termination/retry + reporting, not only
         # attempts * pytest, against the job timeout.
-        uses: nick-fields/retry@ce71cc2ab81d554ebbe88c79ab5975992d79ba08  # v3
+        uses: nick-fields/retry@ce71cc2ab81d554ebbe88c79ab5975992d79ba08 # v3.0.2
         with:
           timeout_minutes: ${{ matrix.pytest_timeout_minutes || 13 }}
           max_attempts: 2
@@ -220,7 +220,7 @@ jobs:
 
       - name: Upload test results and attempt evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: test-results-${{ matrix.os }}-py${{ matrix.python }}-split${{ matrix.split }}
           path: ci-evidence/
@@ -245,18 +245,18 @@ jobs:
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.macos == 'true') }}
     strategy:
       matrix:
-        os: [macos-latest, windows-latest]
+        os: [macos-26, windows-2025]
         python: ["3.14"]
         split: [1, 2, 3]
         include:
-          - os: macos-latest
+          - os: macos-26
             job_timeout_minutes: 60
             pytest_timeout_minutes: 20
             pytest_timeout_seconds: 600
             pytest_extra_args: "--reruns 2 --reruns-delay 5"
           # Windows CI polling monitor occasionally misses second file write within
           # 45s window — retry individual flaky tests before failing the run.
-          - os: windows-latest
+          - os: windows-2025
             job_timeout_minutes: 60
             pytest_timeout_minutes: 20
             pytest_timeout_seconds: 600
@@ -267,7 +267,7 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           fetch-depth: 0  # hatch-vcs derives the package version from git tags
 
@@ -289,7 +289,7 @@ jobs:
         # See the `tests` job: the retry action restarts pytest on process-level
         # failures; do not add exclusions or new flaky annotations to make a
         # timed-out shard appear successful.
-        uses: nick-fields/retry@ce71cc2ab81d554ebbe88c79ab5975992d79ba08  # v3
+        uses: nick-fields/retry@ce71cc2ab81d554ebbe88c79ab5975992d79ba08 # v3.0.2
         with:
           timeout_minutes: ${{ matrix.pytest_timeout_minutes || 13 }}
           max_attempts: 2
@@ -303,7 +303,7 @@ jobs:
 
       - name: Upload test results and attempt evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: test-results-${{ matrix.os }}-py${{ matrix.python }}-split${{ matrix.split }}
           path: ci-evidence/
@@ -321,10 +321,10 @@ jobs:
 
   # Fork addition: enforce Python formatting and prevent new lint and type errors.
   lint-baseline:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           fetch-depth: 0
       - uses: ./.github/actions/ci-python-setup
@@ -353,7 +353,7 @@ jobs:
       - pathspec-1x
       - watchman-runtime-validation
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:
       - name: Require all PR checks to succeed
@@ -380,14 +380,14 @@ jobs:
         # Linux only: the site is built and validated from Linux. Browser contracts
         # launch real Chromium, so non-Linux browser and toolchain coverage is
         # intentionally dropped, not equivalent.
-        os: [ubuntu-latest]
+        os: [ubuntu-26.04]
         python: ["3.14"]
         split: [1, 2, 3]
         include:
           # Browser contracts are heavier than unit tests: the retry wrapper needs
           # room to report a hung 700s test instead of killing the whole shard.
           # 2 attempts x 900s + 300s setup reserve = 2100s < 2400s.
-          - os: ubuntu-latest
+          - os: ubuntu-26.04
             job_timeout_minutes: 40
             pytest_timeout_minutes: 15
       fail-fast: false
@@ -396,7 +396,7 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           fetch-depth: 0  # docs/site version resolution requires tags
 
@@ -423,7 +423,7 @@ jobs:
         # continue-on-error: the flaky-annotation gate below is the real failure
         # gate, matching the main tests job. Annotated failures stay green.
         continue-on-error: true
-        uses: nick-fields/retry@ce71cc2ab81d554ebbe88c79ab5975992d79ba08  # v3
+        uses: nick-fields/retry@ce71cc2ab81d554ebbe88c79ab5975992d79ba08 # v3.0.2
         env:
           CHUNKHOUND_USE_EXISTING_SITE_DIST: "1"
           # CI installs the toolchain, so a skip means the contracts did not run.
@@ -439,7 +439,7 @@ jobs:
 
       - name: Upload site test results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: site-test-results-${{ matrix.os }}-py${{ matrix.python }}-split${{ matrix.split }}
           path: ci-evidence/
@@ -460,16 +460,16 @@ jobs:
     # a filter keyed on macOS-sensitive paths would miss Windows-specific risks.
     strategy:
       matrix:
-        # macos-latest is excluded to keep per-run macOS concurrency within
+        # macos-26 is excluded to keep per-run macOS concurrency within
         # runner caps; macOS Rust unit tests run in native-dev-macos instead.
-        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["ubuntu-latest", "windows-latest"]') }}
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-26.04"]' || '["ubuntu-26.04", "windows-2025"]') }}
       fail-fast: false
     runs-on: ${{ matrix.os }}
-    timeout-minutes: ${{ matrix.os == 'windows-latest' && 60 || 30 }}
+    timeout-minutes: ${{ matrix.os == 'windows-2025' && 60 || 30 }}
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
       - name: Set up Rust toolchain
         uses: ./.github/actions/setup-rust-toolchain
@@ -478,45 +478,45 @@ jobs:
         uses: ./.github/actions/cache-duckdb-lib
 
       - name: Rust lint (fmt + clippy)
-        if: matrix.os != 'windows-latest'
+        if: matrix.os != 'windows-2025'
         run: make rust-check
 
       - name: Run Rust unit tests
-        if: matrix.os != 'windows-latest'
+        if: matrix.os != 'windows-2025'
         run: make rust-test
 
-      # windows-latest runners don't reliably have GNU Make on PATH (MSYS2 ships
+      # windows-2025 runners don't reliably have GNU Make on PATH (MSYS2 ships
       # on the image but isn't added to PATH) -- run the equivalent cargo test
       # directly. Keep in sync with Makefile's rust-test. Lint stays on Linux
       # only: rustfmt/clippy results do not depend on the host OS, so running
       # them on Windows only spends 2x-billed minutes.
       - name: Run Rust unit tests [Windows]
-        if: matrix.os == 'windows-latest'
+        if: matrix.os == 'windows-2025'
         env:
           DUCKDB_DOWNLOAD_LIB: "1"
-        run: cargo test
+        run: cargo test --locked
 
   # ignore_engine reads pathspec's compiled patterns, whose regex shape is not
   # public API. The lock pins pathspec 1.x, so the tests job covers that;
   # this job covers the newest 1.x, which a fresh install resolves, and 0.12.1,
   # the lower bound in pyproject.toml. A release that changes the shape fails here.
   pathspec-1x:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           fetch-depth: 0  # hatch-vcs requires tags
 
       - name: Set up Python 3.14
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.14"
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v3
+        uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
 
       - name: Install dependencies
         run: uv sync --locked
@@ -560,10 +560,10 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v3
+        uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
 
       - name: Build native wheel
         uses: ./.github/actions/build-native-wheel
@@ -571,7 +571,7 @@ jobs:
           skip-tag-version-patch: 'true'
 
   # Installs the wheels already built by watchman-runtime-validation's
-  # ubuntu-latest leg into clean containers with no Rust toolchain, via
+  # ubuntu-26.04 leg into clean containers with no Rust toolchain, via
   # scripts/smoke_linux_wheel_install.sh:
   # - ubuntu:20.04 (glibc 2.31) proves the manylinux_2_31 floor at runtime
   #   (auditwheel repair enforces it statically during the build).
@@ -582,7 +582,7 @@ jobs:
   old-linux-wheel-smoke:
     needs: watchman-runtime-validation
     if: github.event_name != 'pull_request'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
     strategy:
       fail-fast: false
@@ -599,12 +599,12 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
       - name: Download native + main wheels built by watchman-runtime-validation
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          pattern: '{repaired-native-wheel-ubuntu-latest,watchman-wheel-ubuntu-latest}'
+          pattern: '{repaired-native-wheel-ubuntu-26.04,watchman-wheel-ubuntu-26.04}'
           path: old-linux-dist
           merge-multiple: true
 
@@ -633,22 +633,22 @@ jobs:
   # through the test matrix without multiplying this expensive build.
   native-dev-macos:
     if: github.event_name != 'pull_request'
-    runs-on: macos-latest
+    runs-on: macos-26
     timeout-minutes: 45
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           fetch-depth: 0  # install_native.py verifies tracked source files
 
       - name: Set up Python 3.14
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.14"
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v3
+        uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
 
       - name: Install dependencies
         run: uv sync --locked
@@ -692,7 +692,7 @@ jobs:
     # automatic alpha never republishes the docs: deployment lives in
     # publish-site.yml, called from release.yml after a stable release.
     if: github.repository == 'chunkhound/chunkhound' && github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions:
       contents: read
@@ -731,7 +731,7 @@ jobs:
   watchman-runtime-validation:
     strategy:
       matrix:
-        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["ubuntu-latest", "windows-latest"]') }}
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-26.04"]' || '["ubuntu-26.04", "windows-2025"]') }}
         python: ["3.14"]
       fail-fast: false
     runs-on: ${{ matrix.os }}
@@ -741,17 +741,17 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           fetch-depth: 0  # docs/site version resolution and hatch-vcs both require tags
 
       - name: Set up Python ${{ matrix.python }}
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: ${{ matrix.python }}
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v3
+        uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
 
       - name: Install dependencies
         run: uv sync --locked
@@ -760,7 +760,7 @@ jobs:
         uses: ./.github/actions/build-rust-extension
 
       - name: Prepare Linux mount-aware Watchman fixture
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.os == 'ubuntu-26.04'
         shell: bash
         run: |
           sudo mkdir -p /workspaces
@@ -790,7 +790,7 @@ jobs:
         run: uv build --wheel --clear
 
       - name: Set up Node for AutoDoc distribution verification
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: '24'
 
@@ -809,7 +809,7 @@ jobs:
       # Deliberately NOT named watchman-wheel-* -- the rollout gate's
       # download pattern would merge it into its supported-matrix checks.
       - name: Upload repaired native wheel artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: repaired-native-wheel-${{ matrix.os }}
           path: native-dist/*.whl
@@ -844,7 +844,7 @@ jobs:
             --native-wheel "${native_wheels[0]}" "${wheels[@]}"
 
       - name: Upload Watchman wheel artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: watchman-wheel-${{ matrix.os }}
           path: dist/*.whl
@@ -853,24 +853,24 @@ jobs:
   watchman-rollout-gate:
     needs: watchman-runtime-validation
     if: github.event_name != 'pull_request'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     env:
       CHUNKHOUND_RUN_WATCHMAN_RUNTIME_VALIDATION: "1"
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
       # Same interpreter as the tests and watchman-runtime-validation matrices.
       # This gate checks uv sync --locked and the Watchman wheel scripts.
       - name: Set up Python 3.14
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.14"
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v3
+        uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
 
       - name: Install dependencies
         run: uv sync --locked
@@ -882,7 +882,7 @@ jobs:
           out-dir: native-dist
 
       - name: Download staged Watchman wheel artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: watchman-wheel-*
           path: dist

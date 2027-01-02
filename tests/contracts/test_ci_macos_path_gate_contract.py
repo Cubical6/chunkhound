@@ -37,8 +37,8 @@ MAIN_PUSH_ONLY = (
     "&& github.ref == 'refs/heads/main'"
 )
 NON_PR_ONLY = "github.event_name != 'pull_request'"
-LINUX_ONLY = "matrix.os != 'windows-latest'"
-WINDOWS_ONLY = "matrix.os == 'windows-latest'"
+LINUX_ONLY = "matrix.os != 'windows-2025'"
+WINDOWS_ONLY = "matrix.os == 'windows-2025'"
 
 # Paths whose change can alter macOS behaviour: the Rust/native build, the
 # realtime (FSEvents) and ignore code paths, and the build inputs around them.

@@ -12,6 +12,9 @@ from loguru import logger
 
 from chunkhound.services.research.shared.chunk_dedup import get_chunk_id
 from chunkhound.services.research.shared.decision_records import record_elbow_filter
+from chunkhound.services.research.shared.exploration.additional_imports import (
+    read_import_evidence,
+)
 from chunkhound.services.research.shared.exploration.elbow_filter import (
     filter_chunks_by_elbow,
     get_unified_score,
@@ -75,6 +78,7 @@ class ParallelExplorationStrategy:
         phase1_threshold: float,
         path_filter: str | None = None,
         constants_context: str = "",
+        new_import_chunks: list[dict] | None = None,
     ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         """Execute parallel exploration without post-processing.
 
@@ -87,6 +91,7 @@ class ParallelExplorationStrategy:
             phase1_threshold: Quality threshold floor from Phase 1
             path_filter: Optional path filter for searches
             constants_context: Evidence ledger constants for LLM prompts
+            new_import_chunks: Receives extra imports from a successful wide strategy
 
         Returns:
             Tuple of (raw_chunks, exploration_stats):
@@ -114,12 +119,14 @@ class ParallelExplorationStrategy:
             path_filter=path_filter,
             constants_context=constants_context,
         )
+        extra_imports: list[dict] | None = [] if new_import_chunks is not None else None
         wide_task = self._wide.explore_raw(
             root_query=root_query,
             initial_chunks=initial_chunks,
             phase1_threshold=phase1_threshold,
             path_filter=path_filter,
             constants_context=constants_context,
+            new_import_chunks=extra_imports,
         )
 
         results = await asyncio.gather(bfs_task, wide_task, return_exceptions=True)
@@ -174,6 +181,12 @@ class ParallelExplorationStrategy:
             f"ParallelExplorationStrategy: Merged to {len(merged_chunks)} unique chunks"
         )
 
+        if (
+            new_import_chunks is not None
+            and extra_imports
+            and not isinstance(wide_result, BaseException)
+        ):
+            new_import_chunks.extend(extra_imports)
         return merged_chunks, {
             "bfs": bfs_stats,
             "wide": wide_stats,
@@ -203,16 +216,18 @@ class ParallelExplorationStrategy:
         Returns:
             Tuple of (expanded_chunks, exploration_stats, file_contents):
                 - expanded_chunks: All chunks after merge, dedupe, and elbow filter
-                - exploration_stats: Combined stats from both strategies
-                - file_contents: Pre-read file contents (path -> content)
+                - exploration_stats: Combined strategy stats and any optional imports
+                - file_contents: Pre-read contents for the selected chunks
         """
         # Delegate to explore_raw for composition
+        extra_imports: list[dict] = []
         merged_chunks, raw_stats = await self.explore_raw(
             root_query=root_query,
             initial_chunks=initial_chunks,
             phase1_threshold=phase1_threshold,
             path_filter=path_filter,
             constants_context=constants_context,
+            new_import_chunks=extra_imports,
         )
 
         if not merged_chunks:
@@ -251,6 +266,13 @@ class ParallelExplorationStrategy:
             llm_manager=self._llm_manager,
             max_tokens=None,  # Unlimited - elbow already filtered
         )
+        evidence = await read_import_evidence(
+            filtered_chunks,
+            file_contents,
+            extra_imports,
+            self._file_reader,
+            self._llm_manager,
+        )
         logger.info(f"ParallelExplorationStrategy: Read {len(file_contents)} files")
 
         # Aggregate stats
@@ -262,6 +284,8 @@ class ParallelExplorationStrategy:
             "chunks_added": len(filtered_chunks) - len(initial_chunks),
             "files_read": len(file_contents),
         }
+        if evidence is not None:
+            stats["import_evidence"] = evidence
 
         return filtered_chunks, stats, file_contents
 
