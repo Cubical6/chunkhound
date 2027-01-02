@@ -220,30 +220,55 @@ class RealtimePathFilter:
             file_path
         )
 
+    def _prepare_includes(self, settings: RealtimePathFilterSettings) -> bool:
+        """Initialize shared include settings for file and directory checks."""
+        if self._include_degraded:
+            return False
+        if self._include_patterns is not None:
+            return True
+
+        try:
+            from chunkhound.utils.file_patterns import (
+                _heavy_dirs_to_skip,
+                normalize_include_patterns,
+                prepare_extension_filter,
+            )
+
+            includes = list(settings.include_patterns or ())
+            self._include_patterns = normalize_include_patterns(includes)
+            self._heavy_dirs = set(_heavy_dirs_to_skip(self._include_patterns))
+            # Prepare once rather than summarizing patterns for each event.
+            self._extension_filter = prepare_extension_filter(self._include_patterns)
+        except Exception as error:
+            self._include_degraded = True
+            self._warn_include_degraded_once(error)
+            return False
+        return True
+
+    def could_contain_indexed_files(self, directory: Path) -> bool:
+        """Check directory exclusions without assuming what paths lie inside."""
+        settings = self._settings
+        if settings is None:
+            return True
+        if not self._prepare_includes(settings):
+            return True
+        if (
+            directory.name in self._heavy_dirs
+            and self._engine_path(directory) != self._engine_root
+        ):
+            return False
+        return not self.excludes_directory(directory) and self._parents_admit(
+            directory, check_all_ignores=True
+        )
+
     def _matches_includes(
         self, file_path: Path, settings: RealtimePathFilterSettings
     ) -> bool:
         """Apply the include patterns and the extension policy."""
-        if self._include_degraded:
+        if not self._prepare_includes(settings):
             return False
 
         try:
-            if self._include_patterns is None:
-                from chunkhound.utils.file_patterns import (
-                    _heavy_dirs_to_skip,
-                    normalize_include_patterns,
-                    prepare_extension_filter,
-                )
-
-                includes = list(settings.include_patterns or ())
-                self._include_patterns = normalize_include_patterns(includes)
-                self._heavy_dirs = set(_heavy_dirs_to_skip(self._include_patterns))
-                # Prepared once here because should_index() runs per filesystem
-                # event — re-summarizing patterns per call would be wasteful.
-                self._extension_filter = prepare_extension_filter(
-                    self._include_patterns
-                )
-
             if settings.include_patterns is None:
                 return self._language_fallback(file_path)
             if not self._include_patterns:
@@ -272,22 +297,23 @@ class RealtimePathFilter:
             self._warn_include_degraded_once(error)
             return False
 
-    def _parents_admit(self, file_path: Path) -> bool:
+    def _parents_admit(self, path: Path, *, check_all_ignores: bool = False) -> bool:
         """Check every directory that discovery would descend through."""
         try:
-            relative = self._engine_path(file_path).relative_to(self._engine_root)
+            relative = self._engine_path(path).relative_to(self._engine_root)
         except ValueError:
             return True
 
         # A config negation can mask an ignored ancestor in the file check.
         # Libgit2 mode also misses ignored ancestors above the nearest repo.
+        check_ignores = check_all_ignores or self._check_parent_ignores
         for parent in relative.parents:
             if not parent.parts:
                 break
             if parent.name in self._heavy_dirs:
                 return False
             if (
-                self._check_parent_ignores
+                check_ignores
                 and self._ignore_rule_matches(self._engine_root / parent, is_dir=True)
                 is not False
             ):

@@ -9,6 +9,7 @@ Use PluggableResearchService directly from chunkhound.services.research.v1 for n
 from typing import TYPE_CHECKING, Any
 
 from chunkhound.core.config.config import Config
+from chunkhound.services.index_gaps import INDEXED_HITS_METADATA
 from chunkhound.services.research.factory import ResearchServiceFactory
 from chunkhound.services.research.shared.validation import (
     validate_research_prerequisites,
@@ -54,7 +55,9 @@ async def run_deep_research(
         path_filter=path,
     )
 
-    return await research_service.deep_research(query)
+    result = await research_service.deep_research(query)
+    result.get("metadata", {}).pop(INDEXED_HITS_METADATA, None)
+    return result
 
 
 # Backwards compatibility alias
