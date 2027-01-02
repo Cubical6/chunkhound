@@ -43,7 +43,7 @@ from chunkhound.providers.database.duckdb.embedding_repository import (
     DuckDBEmbeddingRepository,
 )
 from chunkhound.providers.database.duckdb.file_repository import DuckDBFileRepository
-from chunkhound.utils.duckdb_paths import duckdb_compaction_paths
+from chunkhound.utils.duckdb_paths import duckdb_compaction_paths, is_memory_db_path
 from chunkhound.utils.logging_guard import log_if_not_mcp
 from chunkhound.utils.mtime import clamp_mtime
 from chunkhound.providers.database.like_utils import escape_like_pattern
@@ -170,7 +170,7 @@ def _normalize_indexed_root(root: Path | str) -> str:
 
 def _indexed_root_sidecar_path(db_path: Path | str) -> Path | None:
     """Return the sidecar path for a DuckDB file, or None for :memory: databases."""
-    if str(db_path) == ":memory:":
+    if is_memory_db_path(db_path):
         return None
     db_file = Path(db_path)
     return db_file.with_name(db_file.name + _INDEXED_ROOT_SIDECAR_SUFFIX)

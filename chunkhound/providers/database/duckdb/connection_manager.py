@@ -41,6 +41,7 @@ from chunkhound.utils import work_lock
 from chunkhound.utils.duckdb_paths import (
     DuckDBCompactionPaths,
     duckdb_compaction_paths,
+    is_memory_db_path,
     sidecar_path,
 )
 from chunkhound.utils.logging_guard import log_if_not_mcp
@@ -220,7 +221,7 @@ class DuckDBConnectionManager:
     @property
     def is_memory_db(self) -> bool:
         """Whether this is an in-memory database."""
-        return str(self._db_path).startswith(":memory:")
+        return is_memory_db_path(self._db_path)
 
     @property
     def is_read_only(self) -> bool:

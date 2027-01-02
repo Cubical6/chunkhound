@@ -25,6 +25,8 @@ from typing import Any, Protocol
 
 from loguru import logger
 
+from chunkhound.utils.duckdb_paths import is_memory_db_path
+
 ACTIVE_MODEL_SUFFIX = ".embedding.json"
 _ACTIVE_MODEL_VERSION = 1
 
@@ -164,7 +166,7 @@ def _timestamp(value: object) -> float:
 
 def active_model_path(db_path: Path | str) -> Path | None:
     """Where a database's active-model record lives, or None in memory."""
-    if str(db_path) == ":memory:":
+    if is_memory_db_path(db_path):
         return None
     path = Path(db_path)
     return path.with_name(path.name + ACTIVE_MODEL_SUFFIX)
