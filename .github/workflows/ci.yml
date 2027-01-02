@@ -497,9 +497,9 @@ jobs:
         run: cargo test --locked
 
   # ignore_engine reads pathspec's compiled patterns, whose regex shape is not
-  # public API. The lock pins pathspec 0.12, so the tests job covers 0.12;
-  # this job runs the ignore tests on the newest 1.x, which is what a fresh
-  # install resolves. A pathspec release that changes the shape fails here.
+  # public API. The lock pins pathspec 1.x, so the tests job covers that;
+  # this job covers the newest 1.x, which a fresh install resolves, and 0.12.1,
+  # the lower bound in pyproject.toml. A release that changes the shape fails here.
   pathspec-1x:
     runs-on: ubuntu-26.04
     timeout-minutes: 30
@@ -526,10 +526,22 @@ jobs:
 
       - name: Install newest pathspec 1.x over the lock
         run: |
-          uv pip install "pathspec>=1,<2"
+          uv pip install --upgrade-package pathspec "pathspec>=1,<2"
           uv run --no-sync python -c "import pathspec; print('pathspec', pathspec.__version__)"
 
       - name: Run ignore tests on pathspec 1.x
+        run: >
+          uv run --no-sync pytest
+          tests/ignore
+          tests/realtime/test_filter_consistency_realtime_cleanup.py
+          -v
+
+      - name: Install pathspec 0.12.1 over the lock
+        run: |
+          uv pip install "pathspec==0.12.1"
+          uv run --no-sync python -c "import pathspec; print('pathspec', pathspec.__version__); assert pathspec.__version__ == '0.12.1'"
+
+      - name: Run ignore tests on pathspec 0.12.1
         run: >
           uv run --no-sync pytest
           tests/ignore
