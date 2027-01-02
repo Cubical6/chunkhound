@@ -445,7 +445,7 @@ class DuckDBProvider(SerialDatabaseProvider):
                 self._release_failed_manager_open()
                 if (
                     isinstance(error, DatabaseOperationTimeoutError)
-                    and not self._is_in_memory_open()
+                    and not self._connection_manager.is_memory_db
                 ):
                     # If shutdown has stopped admission, it owns handle cleanup.
                     with suppress(RuntimeError):
@@ -457,11 +457,6 @@ class DuckDBProvider(SerialDatabaseProvider):
         except Exception as e:
             logger.error(f"DuckDB connection failed: {e}")
             raise
-
-    def _is_in_memory_open(self) -> bool:
-        """Identify databases exempt from failed-open handle release."""
-        # Unlike the manager's WAL and checkpoint check, this includes named databases.
-        return str(self.db_path).startswith(":memory:")
 
     def _release_failed_manager_open(self) -> None:
         """Release the manager handle and mark the provider disconnected."""
@@ -539,7 +534,7 @@ class DuckDBProvider(SerialDatabaseProvider):
 
     def _executor_connect(self, conn: Any, state: dict[str, Any]) -> None:
         """Open on the executor and release a failed file-backed connection."""
-        if self._is_in_memory_open():
+        if self._connection_manager.is_memory_db:
             self._executor_connect_guarded(conn, state)
             return
 

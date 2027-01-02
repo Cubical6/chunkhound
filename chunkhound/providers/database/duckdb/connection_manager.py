@@ -207,9 +207,7 @@ class DuckDBConnectionManager:
         # nothing to read. Dropping the flag here keeps callers that inherit a
         # project-level read_only setting on an in-memory connection
         # from asking DuckDB for an impossible open.
-        self._read_only = bool(
-            config and config.read_only and str(db_path) != ":memory:"
-        )
+        self._read_only = bool(config and config.read_only and not self.is_memory_db)
 
         # Note: Thread safety is now handled by DuckDBProvider's executor pattern
         # All database operations are serialized to a single thread
@@ -222,7 +220,7 @@ class DuckDBConnectionManager:
     @property
     def is_memory_db(self) -> bool:
         """Whether this is an in-memory database."""
-        return str(self._db_path) == ":memory:"
+        return str(self._db_path).startswith(":memory:")
 
     @property
     def is_read_only(self) -> bool:
@@ -240,7 +238,11 @@ class DuckDBConnectionManager:
 
         # Ensure parent directory exists for file-based databases. Skipped in
         # read-only mode so a shared / immutable DB path is never written to.
-        if isinstance(self.db_path, Path) and not self._read_only:
+        if (
+            isinstance(self.db_path, Path)
+            and not self._read_only
+            and not self.is_memory_db
+        ):
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
 
         try:
