@@ -4166,6 +4166,22 @@ class DuckDBProvider(SerialDatabaseProvider):
             return None
         return check_disk_usage_limit(self.db_path, self.config.max_disk_usage_mb)
 
+    def _executor_defer_existing_embedding_batch_indexes(
+        self, conn: Any, state: dict[str, Any], embeddings_data: list[dict]
+    ) -> set[str]:
+        """Defer rebuilds before an owned batch and return its existing tables."""
+        existing_tables: set[str] = set()
+        for dims in dict.fromkeys(emb["dims"] for emb in embeddings_data):
+            table_name = _embedding_table_name(dims)
+            if not self._executor_table_exists(conn, state, table_name):
+                continue
+            existing_tables.add(table_name)
+            # Dropping an existing index alongside upserts can break WAL replay.
+            self._executor_defer_hnsw_rebuild_for_embedding_batch(
+                conn, state, table_name
+            )
+        return existing_tables
+
     def _executor_insert_embeddings_batch(
         self,
         conn: Any,
@@ -4173,10 +4189,10 @@ class DuckDBProvider(SerialDatabaseProvider):
         embeddings_data: list[dict],
         batch_size: int | None,
     ) -> int:
-        """Executor method for insert_embeddings_batch - runs in DB thread.
+        """Upsert embeddings in batches, preserving any outer transaction.
 
-        Uses direct batched upserts while preserving any outer executor
-        transaction that is already active.
+        When the batch owns its transaction, rebuilds deferred beforehand stay
+        deferred even if the upserts roll back.
         """
         if not embeddings_data:
             return 0
@@ -4185,7 +4201,11 @@ class DuckDBProvider(SerialDatabaseProvider):
             raise limit_error
 
         transaction_started = False
+        existing_tables: set[str] = set()
         if not state.get("transaction_active", False):
+            existing_tables = self._executor_defer_existing_embedding_batch_indexes(
+                conn, state, embeddings_data
+            )
             self._executor_begin_transaction(conn, state)
             transaction_started = True
 
@@ -4199,6 +4219,7 @@ class DuckDBProvider(SerialDatabaseProvider):
                 embeddings_by_dims[dims].append(emb_data)
 
             total_inserted = 0
+            touched_tables = []
 
             # Insert into dimension-specific tables
             for dims, dim_embeddings in embeddings_by_dims.items():
@@ -4206,10 +4227,11 @@ class DuckDBProvider(SerialDatabaseProvider):
                 table_name = self._executor_ensure_embedding_table_exists(
                     conn, state, dims
                 )
-                # Each checkpoint writes the entire changed HNSW index to new blocks.
-                self._executor_defer_hnsw_rebuild_for_embedding_batch(
-                    conn, state, table_name
-                )
+                touched_tables.append(table_name)
+                if table_name not in existing_tables:
+                    self._executor_defer_hnsw_rebuild_for_embedding_batch(
+                        conn, state, table_name
+                    )
                 upsert_sql = DuckDBEmbeddingRepository.build_embedding_upsert_sql(
                     table_name
                 )
@@ -4239,7 +4261,12 @@ class DuckDBProvider(SerialDatabaseProvider):
                     total_inserted += len(batch_data)
 
             if transaction_started:
-                self._executor_commit_transaction(conn, state, True)
+                # Repeated upserts with a live HNSW index can break WAL replay.
+                force_checkpoint = any(
+                    self._executor_hnsw_index_exists(conn, table_name)
+                    for table_name in touched_tables
+                )
+                self._executor_commit_transaction(conn, state, force_checkpoint)
                 transaction_started = False
 
             return total_inserted
