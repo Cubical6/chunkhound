@@ -6,6 +6,7 @@ from pathlib import Path
 from loguru import logger
 
 from chunkhound.core.exceptions import DiskUsageLimitExceededError
+from chunkhound.utils.duckdb_paths import is_memory_db_path
 
 
 def get_database_size_bytes(db_path: Path | str) -> int | None:
@@ -31,7 +32,7 @@ def check_disk_usage_limit(
     db_path: Path | str, limit_mb: float | None
 ) -> DiskUsageLimitExceededError | None:
     """Report a reached limit without blocking writes on measurement failures."""
-    if limit_mb is None or str(db_path) == ":memory:":
+    if limit_mb is None or is_memory_db_path(db_path):
         return None
 
     try:

@@ -59,6 +59,7 @@ from chunkhound.providers.database.serial_executor import (
     DatabaseRustPipelineInProgressError,
     DatabaseTemporarilyUnavailableError,
 )
+from chunkhound.utils.duckdb_paths import is_memory_db_path
 
 # File pattern utilities for directory discovery
 from chunkhound.utils.file_patterns import (
@@ -1168,7 +1169,7 @@ class IndexingCoordinator(BaseService):
         # before the identity guard below can claim a sidecar for a root we
         # are about to refuse.
         provider_db_path = getattr(self._db, "db_path", None)
-        if provider_db_path is not None and str(provider_db_path) == ":memory:":
+        if provider_db_path is not None and is_memory_db_path(provider_db_path):
             raise ValueError(
                 "In-memory databases (`:memory:`) are not supported for bulk "
                 "indexing: the Rust pipeline opens its own DuckDB connection "
@@ -2187,7 +2188,7 @@ class IndexingCoordinator(BaseService):
         """Return legacy Git rules and literal matcher rules for database artifacts."""
         try:
             db_path = getattr(self._db, "db_path", None)
-            if not db_path or str(db_path) == ":memory:":
+            if not db_path or is_memory_db_path(db_path):
                 return [], []
             resolved = Path(db_path).resolve()
             relative = resolved.relative_to(directory.resolve()).as_posix()
