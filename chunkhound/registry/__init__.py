@@ -186,12 +186,21 @@ class ProviderRegistry:
         Unlike ``configure()``, an embedding provider that cannot be read from
         ``embedding_manager`` raises instead of being logged and skipped,
         because the caller supplied that manager explicitly.
+
+        After any error no database is registered, so configure again before
+        using the registry. The supplied database is not closed.
         """
-        self._config = config
-        self.register_provider("database", provider)
-        self._register_embedding_from(embedding_manager, strict=True)
-        self._setup_language_parsers()
-        self._bind_service_graph()
+        try:
+            self._config = config
+            self.register_provider("database", provider)
+            self._register_embedding_from(embedding_manager, strict=True)
+            self._setup_language_parsers()
+            self._bind_service_graph()
+        except BaseException:
+            # A database bound to other services refuses these. Keeping it would
+            # pair one project's database with another project's configuration.
+            self.unregister_provider("database")
+            raise
 
     def _register_embedding_from(
         self, embedding_manager: EmbeddingManager | None, *, strict: bool
