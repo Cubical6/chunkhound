@@ -1,12 +1,10 @@
 """DuckDB connection and schema management for ChunkHound."""
 
 import os
-import shutil
 import stat
 import sys
-import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -46,6 +44,8 @@ from chunkhound.utils.duckdb_paths import (
 )
 from chunkhound.utils.logging_guard import log_if_not_mcp
 from chunkhound.utils.windows_constants import _unlink_compacted
+
+_WAL_REPLAY_FAILURE = "Failure while replaying WAL file"
 
 _RUST_SWAP_PHASES: dict[str, str] = {
     "pre-swap": "pre_swap_or_phase1",
@@ -279,14 +279,11 @@ class DuckDBConnectionManager:
             raise
 
     def _connect_with_wal_validation(self) -> None:
-        """Connect to DuckDB with WAL corruption detection and automatic cleanup."""
+        """Open the database and report replay failures without discarding data."""
         try:
-            # Attempt initial connection
             self.connection = duckdb.connect(
                 str(self.db_path), read_only=self._read_only
             )
-            logger.debug("DuckDB connection successful")
-
         except duckdb.Error as e:
             error_msg = str(e)
             # Recovery rewrites files on disk; never run that under read-only.
@@ -297,8 +294,7 @@ class DuckDBConnectionManager:
                     if wal_file.exists():
                         hint = (
                             f"WAL file {wal_file} needs replay. Reopen without "
-                            f"--read-only to recover, or remove the WAL file "
-                            f"if you know it is stale."
+                            "--read-only to recover."
                         )
                     else:
                         hint = f"No WAL file present. Underlying error: {error_msg}"
@@ -307,28 +303,37 @@ class DuckDBConnectionManager:
                     ) from e
                 raise
 
-            # Check for WAL corruption patterns
-            if self._is_wal_corruption_error(error_msg):
-                logger.warning(f"WAL corruption detected: {error_msg}")
-                self._handle_wal_corruption()
+            if self._has_wal_replay_prefix(error_msg):
+                raise self._wal_replay_error(e) from e
+            raise
+        logger.debug("DuckDB connection successful")
 
-                # Retry connection after WAL cleanup
-                try:
-                    self.connection = duckdb.connect(str(self.db_path))
-                    logger.info("DuckDB connection successful after WAL cleanup")
-                except Exception as retry_error:
-                    logger.error(
-                        f"Connection failed even after WAL cleanup: {retry_error}"
-                    )
-                    raise
-            else:
-                # Not a WAL corruption error, re-raise original exception
-                raise
+    @staticmethod
+    def _has_wal_replay_prefix(error_msg: str) -> bool:
+        """Recognize the replay phase without matching text inside a quoted path."""
+        if error_msg.startswith(_WAL_REPLAY_FAILURE):
+            return True
+        error_type, _, detail = error_msg.partition(": ")
+        return error_type.replace(" ", "").isalpha() and detail.startswith(
+            _WAL_REPLAY_FAILURE
+        )
+
+    @staticmethod
+    def _wal_replay_error(error: duckdb.Error) -> RuntimeError:
+        """Explain how to proceed after DuckDB reports a replay failure."""
+        return RuntimeError(
+            "Check free memory, file permissions, disk space and DuckDB's temporary "
+            "directory, then retry. If opening still fails, stop ChunkHound, move the "
+            "WAL file aside, and scan again with `chunkhound index`. "
+            "The WAL file was not changed. "
+            "Changes that exist only in it will be missing until the scan. "
+            f"DuckDB error: {error}"
+        )
 
     # Method removed - MCP safety is now handled by executor pattern
 
     def _is_wal_corruption_error(self, error_msg: str) -> bool:
-        """Check if error message indicates WAL corruption."""
+        """Identify read-only open errors that may need writable WAL replay."""
         corruption_indicators = [
             "Failure while replaying WAL file",
             'Catalog "chunkhound" does not exist',
@@ -492,49 +497,37 @@ class DuckDBConnectionManager:
             _unlink_compacted(stale_path)
 
     def _preemptive_wal_cleanup(self) -> None:
-        """Proactively check for and clean up potentially corrupted WAL files.
-
-        This prevents segfaults that occur when DuckDB tries to replay corrupted
-        WAL files during connection, which can happen before proper error handling
-        kicks in.
-        """
+        """Replay and checkpoint a WAL with DuckDB, failing closed on errors."""
         if self.is_memory_db:
             return  # No WAL files for in-memory databases
 
-        db_path = Path(self.db_path)
-        wal_file = db_path.with_suffix(db_path.suffix + ".wal")
-
+        wal_file = sidecar_path(self.db_path, ".wal")
         if not wal_file.exists():
-            return  # No WAL file, nothing to clean up
+            return
 
-        # Check WAL file age - if it's older than 24 hours, it's likely stale
-        try:
-            wal_age = time.time() - wal_file.stat().st_mtime
-            if wal_age > 86400:  # 24 hours
-                logger.warning(
-                    f"Found stale WAL file (age: {wal_age / 3600:.1f}h), "
-                    "removing preemptively"
-                )
-                self._handle_wal_corruption()
-                return
-        except OSError:
-            pass
-
-        # Validate WAL by attaching the database via an in-memory connection with VSS
-        # pre-loaded. A direct duckdb.connect(file) would crash with
-        # "pure virtual function called" if the WAL contains HNSW index operations
+        # Attach via an in-memory connection so VSS can be loaded before replay.
+        # Direct opens have been reported to abort with "pure virtual function called"
+        # when the WAL contains HNSW index operations
         # and VSS is not yet loaded — that crash is a C++ abort, not a catchable exception.
-        test_conn = None
+        test_conn = duckdb.connect(":memory:")
         try:
-            test_conn = duckdb.connect(":memory:")
-            try:
-                test_conn.execute("INSTALL vss")
-                test_conn.execute("LOAD vss")
-                test_conn.execute("SET hnsw_enable_experimental_persistence = true")
-            except Exception:
-                pass  # If VSS unavailable, ATTACH may still work for non-HNSW DBs
+            # If a step after replay fails, closing must not checkpoint implicitly
+            # and leave the secondary indexes incomplete.
+            test_conn.execute("PRAGMA disable_checkpoint_on_shutdown")
+            self._prepare_wal_replay(test_conn, wal_file)
             escaped = str(self.db_path).replace("'", "''")
-            test_conn.execute(f"ATTACH '{escaped}' AS validation_db")
+            try:
+                test_conn.execute(f"ATTACH '{escaped}' AS validation_db")
+            except duckdb.Error as e:
+                error_msg = str(e)
+                if self._has_wal_replay_prefix(error_msg):
+                    raise self._wal_replay_error(e) from e
+                if self._is_db_held_error(error_msg):
+                    # The other connection owns the WAL; don't try to replay it.
+                    logger.debug("WAL file validation skipped (database already open)")
+                    return
+                raise
+
             # ATTACH just replayed the WAL. Checkpoint explicitly, now: on
             # DuckDB 1.4-1.5 the implicit checkpoint DETACH would run instead
             # persists secondary ART indexes WITHOUT the replayed rows, and a
@@ -542,97 +535,28 @@ class DuckDBConnectionManager:
             # index" (duckdb/duckdb#26106). An explicit CHECKPOINT straight
             # after replay persists them correctly.
             test_conn.execute("CHECKPOINT validation_db")
-            test_conn.execute("SELECT 1").fetchone()
             test_conn.execute("DETACH validation_db")
             logger.debug("WAL file validation passed")
-        except Exception as e:
-            # If the database is already open by another connection, the file is
-            # healthy and in active use, so validation is not needed.
-            if self._is_db_held_error(str(e)):
-                logger.debug("WAL file validation skipped (database already open)")
-                return
-            logger.warning(f"WAL validation failed ({e}), cleaning up WAL file")
-            self._handle_wal_corruption()
         finally:
-            if test_conn is not None:
-                try:
-                    test_conn.close()
-                except Exception:
-                    pass
+            # A close failure must not mask the original error or block opening.
+            with suppress(Exception):
+                test_conn.close()
 
-    def _handle_wal_corruption(self) -> None:
-        """Handle WAL corruption using advanced recovery with VSS extension."""
-        db_path = Path(self.db_path)
-        wal_file = db_path.with_suffix(db_path.suffix + ".wal")
-
-        if not wal_file.exists():
-            logger.warning(
-                f"WAL corruption detected but no WAL file found at: {wal_file}"
-            )
-            return
-
-        # Get WAL file size for logging
-        file_size = wal_file.stat().st_size
-        logger.warning(f"WAL corruption detected. File size: {file_size:,} bytes")
-
-        # First attempt: Try recovery with VSS extension preloaded
-        logger.info("Attempting WAL recovery with VSS extension preloaded...")
-
+    @staticmethod
+    def _prepare_wal_replay(conn: duckdb.DuckDBPyConnection, wal_file: Path) -> None:
+        """Require VSS and persistent HNSW support before touching the database."""
         try:
-            # Create a temporary recovery connection
-            recovery_conn = duckdb.connect(":memory:")
-
-            # Load VSS extension first
-            recovery_conn.execute("INSTALL vss")
-            recovery_conn.execute("LOAD vss")
-
-            # Enable experimental persistence for HNSW indexes
-            recovery_conn.execute("SET hnsw_enable_experimental_persistence = true")
-
-            # Now attach the database file - this will trigger WAL replay
-            # with extension loaded
-            escaped = str(db_path).replace("'", "''")
-            recovery_conn.execute(f"ATTACH '{escaped}' AS recovery_db")
-
-            # Verify tables are accessible
-            recovery_conn.execute("SELECT COUNT(*) FROM recovery_db.files").fetchone()
-
-            # Force a checkpoint to ensure WAL is integrated
-            recovery_conn.execute("CHECKPOINT recovery_db")
-
-            # Detach and close
-            recovery_conn.execute("DETACH recovery_db")
-            recovery_conn.close()
-
-            logger.info("WAL recovery successful with VSS extension preloaded")
-            return
-
-        except Exception as recovery_error:
-            # A database held open by another process is in use, not corrupt.
-            # Its WAL belongs to that process: never copy or remove it. This
-            # also covers the stale-WAL path, which reaches here unvalidated.
-            if self._is_db_held_error(str(recovery_error)):
-                logger.warning(
-                    f"Database is held by another process; leaving WAL in "
-                    f"place: {recovery_error}"
-                )
-                return
-            logger.warning(f"Recovery with VSS preloading failed: {recovery_error}")
-
-            # Second attempt: Conservative recovery - remove WAL but create backup first
             try:
-                # Create backup of WAL file before removal
-                backup_path = wal_file.with_suffix(".wal.corrupt")
-                shutil.copy2(wal_file, backup_path)
-                logger.info(f"Created WAL backup at: {backup_path}")
-
-                # Remove corrupted WAL file
-                os.remove(wal_file)
-                logger.warning(f"Removed corrupted WAL file: {wal_file} (backup saved)")
-
-            except Exception as e:
-                logger.error(f"Failed to handle corrupted WAL file {wal_file}: {e}")
-                raise
+                conn.execute("LOAD vss")
+            except duckdb.Error:
+                conn.execute("INSTALL vss")
+                conn.execute("LOAD vss")
+            conn.execute("SET hnsw_enable_experimental_persistence = true")
+        except duckdb.Error as e:
+            raise RuntimeError(
+                "Make the DuckDB `vss` extension available and retry. "
+                f"WAL file {wal_file} was not changed. DuckDB error: {e}"
+            ) from e
 
     def disconnect(self, skip_checkpoint: bool = False) -> None:
         """Close database connection with optional checkpointing.

@@ -40,6 +40,7 @@ from chunkhound.core.utils import estimate_tokens_chunking
 from chunkhound.core.utils.disk_usage import (
     check_disk_usage_limit,
     check_embedding_disk_usage_limit,
+    get_database_size_bytes,
 )
 from chunkhound.core.utils.path_utils import cleanup_scope_for, get_relative_path_safe
 from chunkhound.interfaces.database_provider import DatabaseProvider
@@ -671,9 +672,6 @@ class IndexingCoordinator(BaseService):
                     )
 
             # Generate embeddings if needed
-            # CRITICAL FIX: Wrap embedding generation in transaction with checkpoint
-            # RATIONALE: Embeddings must be checkpointed to be visible to semantic search
-            # BUG: Previously inserted into WAL without checkpoint, invisible to queries
             embeddings_generated = 0
             embedding_error = None
             if not skip_embeddings and self._embedding_provider:
@@ -1792,8 +1790,8 @@ class IndexingCoordinator(BaseService):
 
         db_path = str(self._db.db_path)
         try:
-            size_before = os.path.getsize(db_path)
-        except OSError:
+            size_before = get_database_size_bytes(db_path) or 0
+        except (OSError, ValueError):
             size_before = 0
 
         try:

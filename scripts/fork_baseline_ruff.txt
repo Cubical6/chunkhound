@@ -415,7 +415,6 @@ chunkhound/services/indexing_coordinator.py: E501 | # In concurrent scenarios, t
 chunkhound/services/indexing_coordinator.py: E501 | # Note: Embedding generation is handled separately via generate_missing_embeddings()
 chunkhound/services/indexing_coordinator.py: E501 | # Parser setup() already called during registration - no need to call again
 chunkhound/services/indexing_coordinator.py: E501 | # Prepare ignore engine parameters (defer heavy engine build unless sequential path is taken)
-chunkhound/services/indexing_coordinator.py: E501 | # RATIONALE: Embeddings must be checkpointed to be visible to semantic search
 chunkhound/services/indexing_coordinator.py: E501 | # Record startup profile if enabled (before heavy parse+store dominates totals)
 chunkhound/services/indexing_coordinator.py: E501 | # Remove any files that are inside detected repo roots to avoid duplicates
 chunkhound/services/indexing_coordinator.py: E501 | # from a previous operation. Try insertion, and if we get a transaction error,

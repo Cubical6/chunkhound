@@ -9,6 +9,25 @@ from chunkhound.core.exceptions import DiskUsageLimitExceededError
 from chunkhound.utils.duckdb_paths import is_memory_db_path
 
 
+def get_database_size_bytes(db_path: Path | str) -> int | None:
+    """Measure a database directory or file plus readable WAL, if present."""
+    path = Path(db_path)
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return None
+
+    if stat.S_ISDIR(info.st_mode):
+        return sum(p.stat().st_size for p in path.rglob("*") if p.is_file())
+
+    size = info.st_size
+    try:
+        size += path.with_name(f"{path.name}.wal").stat().st_size
+    except OSError:
+        pass
+    return size
+
+
 def check_disk_usage_limit(
     db_path: Path | str, limit_mb: float | None
 ) -> DiskUsageLimitExceededError | None:
@@ -17,22 +36,11 @@ def check_disk_usage_limit(
         return None
 
     try:
-        path = Path(db_path)
-        try:
-            info = path.stat()
-        except FileNotFoundError:
-            return None
-
-        if stat.S_ISDIR(info.st_mode):
-            size = sum(p.stat().st_size for p in path.rglob("*") if p.is_file())
-        else:
-            size = info.st_size
-            try:
-                size += path.with_name(f"{path.name}.wal").stat().st_size
-            except OSError:
-                pass
+        size = get_database_size_bytes(db_path)
     except (OSError, TypeError, ValueError) as error:
         logger.warning("Failed to check disk usage: {}", error)
+        return None
+    if size is None:
         return None
 
     size_mb = size / (1024**2)

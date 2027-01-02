@@ -579,11 +579,11 @@ DuckDB keeps committed writes that are not yet checkpointed in a WAL sidecar
 next to the database (`chunks.db.wal`), and an interrupted compaction can leave
 recovery files beside it (`chunks.db.old`, `chunks.db.compact`,
 `chunks.db.compact_new`, `chunks.db.compact_backup`, each with its own `.wal`).
-Before replaying, renaming, or removing any of them, ChunkHound inspects each
-file read-only. Attaching an uninspectable WAL could corrupt or discard
-committed data, so ChunkHound refuses to open the index instead of guessing.
+Some recovery paths inspect files read-only before touching them. When
+DuckDB reports that it cannot replay a WAL, ChunkHound refuses to open the
+index and leaves the WAL in place.
 
-Two refusals appear in practice:
+Three refusals appear in practice:
 
 - **WAL is present but local DuckDB VSS support could not be loaded or
   configured.** Some WALs can only be replayed with DuckDB's VSS extension
@@ -593,20 +593,32 @@ Two refusals appear in practice:
 - **Cannot safely inspect index; format compatibility is unknown.** Some
   healthy WALs need a writable replay and cannot be inspected read-only.
   Reopening the database writable does not bypass this check.
+- **DuckDB cannot replay the WAL.** This error can also occur with a healthy
+  WAL. Check free memory, file permissions, disk space and DuckDB's temporary
+  directory, then retry. If opening still fails, stop ChunkHound, move the WAL
+  file named in the error aside, and scan again with `chunkhound index`. The
+  failed open did not change the WAL.
 
 To recover:
 
-1. Preserve the database and every sidecar (`*.wal`, `*.old`, `*.compact*`,
-   `*.swap_intent`). Copy them aside before trying anything.
+1. Stop ChunkHound before copying index files. Preserve the database and
+   every sidecar (`*.wal`, `*.old`, `*.compact*`, `*.swap_intent`) before
+   trying recovery.
 2. Make a compatible VSS extension available to DuckDB, then retry. With
    network access, `INSTALL vss` from any DuckDB session (for example the
    `duckdb` CLI) installs it. Offline, copy a compatible `vss` extension into
    DuckDB's extension directory, or install it from a local file with
    `INSTALL vss FROM '<path>'`. The next ChunkHound open replays the WAL and
    checkpoints it.
-3. If the WAL still cannot be replayed, restore a known-good complete index
-   (for example a backup of `chunks.db` without the WAL) or rebuild the index
-   with `chunkhound index`.
+3. If DuckDB reports a replay failure, the WAL may still be healthy. Check
+   free memory, file permissions, disk space and DuckDB's temporary directory,
+   then retry. If opening still fails, stop ChunkHound, move only the WAL file
+   named in the error aside (`chunks.db.wal` for the default database), and run
+   `chunkhound index`. Changes that existed only in the WAL are missing until
+   the scan recreates them from the source files.
+   Alternatively, restore a known-good complete index (for example, a backup
+   of `chunks.db` without the WAL). Do not move the WAL aside if the error
+   only says VSS is missing; follow step 2 instead.
 
 
 > **Gotchas:**
