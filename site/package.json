@@ -30,7 +30,7 @@
     "@resvg/resvg-js": "^2.6.2",
     "@types/node": "^22.0.0",
     "astro": "^7.4.2",
-    "happy-dom": "^20.14.0",
+    "happy-dom": "^21.0.4",
     "playwright": "^1.63.0",
     "tsx": "^4.8.1",
     "typescript": "^6.0.3"
