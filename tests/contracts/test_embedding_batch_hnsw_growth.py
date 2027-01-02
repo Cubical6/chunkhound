@@ -116,6 +116,7 @@ def test_batches_do_not_write_a_full_index_copy_each_checkpoint(
             _embedding(chunk_id, f"batch-{batch}-{n}", vector) for n in range(20)
         ]
         assert db.insert_embeddings_batch(payload) == len(payload)
+        db.execute_query("CHECKPOINT")
         blocks.append(_used_blocks(db))
 
     # Allow normal table and catalog growth, but not eleven extra index copies.
