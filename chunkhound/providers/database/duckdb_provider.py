@@ -291,10 +291,6 @@ class DuckDBProvider(SerialDatabaseProvider):
 
         self.provider_type = "duckdb"  # Identify this as DuckDB provider
 
-        # Class-level synchronization for WAL cleanup
-        self._wal_cleanup_lock = threading.Lock()
-        self._wal_cleanup_done = False
-
         # Initialize connection manager (will be simplified later)
         self._connection_manager = DuckDBConnectionManager(db_path, config)
         self._compaction_outcomes = CompactionOutcomes()
@@ -600,17 +596,6 @@ class DuckDBProvider(SerialDatabaseProvider):
             return
 
         try:
-            # Perform WAL cleanup once with synchronization.
-            # _perform_wal_cleanup_in_executor may close `conn` and create a
-            # new one (stored in _executor_local.connection) — always re-read
-            # from thread-local so subsequent operations use the live connection.
-            with self._wal_cleanup_lock:
-                if not self._wal_cleanup_done:
-                    self._perform_wal_cleanup_in_executor(conn)
-                    self._wal_cleanup_done = True
-                    # Re-read in case WAL cleanup replaced the connection
-                    conn = _executor_local.connection
-
             # Create schema
             self._executor_create_schema(conn, state)
 
@@ -630,43 +615,6 @@ class DuckDBProvider(SerialDatabaseProvider):
         except Exception as e:
             logger.error(f"Database initialization failed: {e}")
             raise
-
-    def _perform_wal_cleanup_in_executor(self, conn: Any) -> None:
-        """Perform WAL cleanup within the executor thread.
-
-        This ensures all DuckDB operations happen in the same thread.
-        """
-        if self._connection_manager.is_memory_db:
-            return
-
-        db_path = Path(self._connection_manager.db_path)
-        wal_file = db_path.with_suffix(db_path.suffix + ".wal")
-
-        if not wal_file.exists():
-            return
-
-        # Check WAL file age
-        try:
-            wal_age = time.time() - wal_file.stat().st_mtime
-            if wal_age > 86400:  # 24 hours
-                logger.warning(
-                    f"Found stale WAL file (age: {wal_age / 3600:.1f}h), removing"
-                )
-                wal_file.unlink(missing_ok=True)
-                return
-        except OSError:
-            pass
-
-        # Test WAL validity by running a simple query
-        try:
-            conn.execute("SELECT 1").fetchone()
-            logger.debug("WAL file validation passed")
-        except Exception as e:
-            logger.warning(f"WAL validation failed ({e}), removing WAL file")
-            conn.close()
-            wal_file.unlink(missing_ok=True)
-            # Recreate connection after WAL cleanup
-            _executor_local.connection = self._create_connection()
 
     def release_for_rust_pipeline(self) -> None:
         """Close ALL DuckDB connections without shutting down the executor.

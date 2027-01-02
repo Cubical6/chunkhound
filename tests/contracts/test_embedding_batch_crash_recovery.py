@@ -68,17 +68,21 @@ def _file_size(path: Path) -> int:
         return 0
 
 
-def _run_writer(path: Path, scenario: str) -> list[dict[str, Any]]:
-    """Return the writer's last committed view after an unclean exit."""
+def _writer_command(path: Path, scenario: str) -> list[str]:
+    return [
+        sys.executable,
+        "-m",
+        "tests.contracts.embedding_batch_crash_writer",
+        scenario,
+        str(path.parent),
+    ]
+
+
+def _crash_writer(path: Path, scenario: str) -> None:
+    """Require the workload to reach its deliberate unclean exit."""
     try:
         result = subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "tests.contracts.embedding_batch_crash_writer",
-                scenario,
-                str(path.parent),
-            ],
+            _writer_command(path, scenario),
             cwd=_REPO_ROOT,
             capture_output=True,
             text=True,
@@ -92,6 +96,11 @@ def _run_writer(path: Path, scenario: str) -> list[dict[str, Any]]:
     assert result.returncode == KILLED, (
         f"Writer exited with {result.returncode}:\n{result.stderr}"
     )
+
+
+def _run_writer(path: Path, scenario: str) -> list[dict[str, Any]]:
+    """Return the writer's last committed view after an unclean exit."""
+    _crash_writer(path, scenario)
     return json.loads((path.parent / SNAPSHOT_NAME).read_text(encoding="utf-8"))
 
 
@@ -276,7 +285,7 @@ def test_hnsw_settings_survive_unclean_exit(db_path: Path, scenario: str) -> Non
 
 
 @pytest.mark.parametrize("age_hours", [0, 25], ids=["recent", "25-hours-old"])
-async def test_damaged_wal_is_backed_up_and_missing_vectors_repaired(
+async def test_damaged_wal_is_preserved_and_vectors_repaired_after_manual_move(
     db_path: Path, age_hours: int
 ) -> None:
     expected = _run_writer(db_path, "missing_embeddings")
@@ -287,10 +296,23 @@ async def test_damaged_wal_is_backed_up_and_missing_vectors_repaired(
     if age_hours:
         mtime = time.time() - age_hours * 3600
         os.utime(wal, (mtime, mtime))
-    damaged = wal.read_bytes()
+    before_main, damaged = db_path.read_bytes(), wal.read_bytes()
+
+    with pytest.raises(RuntimeError) as raised, _open_provider(db_path):
+        pytest.fail("Opening a WAL that DuckDB cannot replay should fail")
+
+    assert str(raised.value).startswith(
+        "Stop ChunkHound, move the WAL file aside, and scan again with "
+        f"`chunkhound index`. WAL file {wal} was not changed."
+    )
+    assert str(wal) in str(raised.value)
+    assert "`chunkhound index`" in str(raised.value)
+    assert db_path.read_bytes() == before_main
+    assert wal.read_bytes() == damaged
+    assert not _backup(db_path).exists()
+    wal.rename(wal.with_suffix(".wal.saved"))
 
     with _open_provider(db_path) as db:
-        assert _backup(db_path).read_bytes() == damaged
         (kept,) = embedding_rows(db, MOCK_DIMS)
         kept_vector = pytest.approx(expected[0]["embedding"])
         assert kept == expected[0] | {"embedding": kept_vector}
@@ -305,9 +327,13 @@ async def test_damaged_wal_is_backed_up_and_missing_vectors_repaired(
         assert result["status"] == "success" and result["generated"] == 2, result
         vectors = embed_texts([chunk["code"] for chunk in chunks])
         for chunk, vector in zip(chunks, vectors, strict=True):
-            row = db.get_embedding_by_chunk_id(chunk["id"], MOCK_PROVIDER, MOCK_MODEL)
-            assert row is not None, chunk["id"]
-            assert row.vector == pytest.approx(vector)
+            rows = db.execute_query(
+                f"SELECT embedding FROM embeddings_{MOCK_DIMS} "
+                "WHERE chunk_id = ? AND provider = ? AND model = ?",
+                [chunk["id"], MOCK_PROVIDER, MOCK_MODEL],
+            )
+            assert len(rows) == 1, chunk["id"]
+            assert rows[0]["embedding"] == pytest.approx(vector)
 
 
 async def test_rejected_batch_rolls_back_vectors_but_defers_index(

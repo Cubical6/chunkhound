@@ -4,6 +4,8 @@ import argparse
 import asyncio
 import json
 import os
+import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +30,9 @@ from tests.test_duckdb_compaction import _fake_metric_pragma
 
 DB_NAME = "embeddings.duckdb"
 SNAPSHOT_NAME = "snapshot.json"
+WAL_SNAPSHOT_NAME = "wal-snapshot.json"
+WAL_READY = "wal-ready"
+_WAL_SCENARIOS = ("wal_recovery", "live_wal", "shared_wal")
 KILLED = 73
 CUSTOM_INDEX = "custom_vectors"
 IP_INDEX = "hnsw_test_seed_3_cosine"
@@ -169,6 +174,65 @@ async def missing_embeddings(db: DuckDBProvider, root: Path) -> None:
     assert result["status"] == "success" and result["generated"] == 2, result
 
 
+def wal_snapshot(db: DuckDBProvider) -> dict[str, list[dict[str, Any]]]:
+    """Return all indexed rows in a form that can be compared across processes."""
+    rows = {
+        table: db.execute_query(f"SELECT * FROM {table} ORDER BY id")
+        for table in ("files", "chunks", "embeddings_3")
+    }
+    return json.loads(json.dumps(rows, default=str))
+
+
+def age_wal(wal: Path) -> None:
+    """Set the WAL's age beyond the former stale-file cutoff."""
+    mtime = time.time() - 25 * 3600
+    os.utime(wal, (mtime, mtime))
+
+
+async def _write_wal_batches(db: DuckDBProvider, root: Path) -> dict[str, Any]:
+    """Checkpoint a baseline, then commit more files, chunks, and vectors."""
+    coordinator = IndexingCoordinator(db, root)
+    first = await _write_chunk(coordinator, db, root / "sample_0.py", 0)
+    assert db.insert_embeddings_batch([_embedding(first, "search")]) == 1
+    db.execute_query("CHECKPOINT")
+    baseline = wal_snapshot(db)
+
+    second = await _write_chunk(coordinator, db, root / "sample_1.py", 1)
+    middle = _embedding(second, "search", MIDDLE_VECTOR)
+    assert db.insert_embeddings_batch([middle]) == 1
+    third = await _write_chunk(coordinator, db, root / "sample_2.py", 2)
+    before_tail = wal_snapshot(db)
+    assert db.insert_embeddings_batch([_embedding(third, "search", LAST_VECTOR)]) == 1
+    return {
+        "baseline": baseline,
+        "before_tail": before_tail,
+        "committed": wal_snapshot(db),
+    }
+
+
+def _run_wal_workload(db: DuckDBProvider, path: Path, scenario: str) -> None:
+    """Record committed data and exercise any requested concurrent open."""
+    snapshots = asyncio.run(_write_wal_batches(db, path.parent))
+    snapshot_path = path.parent / WAL_SNAPSHOT_NAME
+    snapshot_path.write_text(json.dumps(snapshots), encoding="utf-8")
+    wal = path.with_suffix(path.suffix + ".wal")
+    assert wal.stat().st_size > 0
+    if scenario == "wal_recovery":
+        return
+
+    age_wal(wal)
+    if scenario == "live_wal":
+        print(WAL_READY, flush=True)
+        sys.stdin.read(1)
+        return
+
+    with _open_provider(path) as second:
+        assert wal.exists(), "Second provider removed a WAL still in use"
+        assert wal_snapshot(db) == snapshots["committed"]
+        assert wal_snapshot(second) == snapshots["committed"]
+        os._exit(KILLED)
+
+
 def main() -> None:
     """Commit the selected workload and exit without running database cleanup."""
     scenarios = {
@@ -183,16 +247,20 @@ def main() -> None:
         )
     }
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("scenario", choices=scenarios)
+    parser.add_argument("scenario", choices=(*scenarios, *_WAL_SCENARIOS))
     parser.add_argument("root", type=Path)
     args = parser.parse_args()
 
     serial_executor.COMPACT_SAMPLE_INTERVAL = 0
-    with _open_provider(args.root / DB_NAME) as db:
-        asyncio.run(scenarios[args.scenario](db, args.root))
-        dims = MOCK_DIMS if args.scenario == "missing_embeddings" else 3
-        with (args.root / SNAPSHOT_NAME).open("w", encoding="utf-8") as snapshot:
-            json.dump(embedding_rows(db, dims), snapshot)
+    path = args.root / DB_NAME
+    with _open_provider(path) as db:
+        if args.scenario in _WAL_SCENARIOS:
+            _run_wal_workload(db, path, args.scenario)
+        else:
+            asyncio.run(scenarios[args.scenario](db, args.root))
+            dims = MOCK_DIMS if args.scenario == "missing_embeddings" else 3
+            with (args.root / SNAPSHOT_NAME).open("w", encoding="utf-8") as snapshot:
+                json.dump(embedding_rows(db, dims), snapshot)
         os._exit(KILLED)
 
 
