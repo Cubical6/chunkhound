@@ -2615,6 +2615,12 @@ class PipelineModels(ResearchModels):
             raise
 
 
+class FullyEmbeddedPipelineModels(PipelineModels):
+    """Allow the gap check to count embeddings."""
+
+    output_dims = 3
+
+
 _BRACKETED_CODE = """In prose: $items[1], $items[2][1], $items [2][1], $items[010].
 Inline: `$items[1]`, `$items[2][1]`, `$items [2][1]`, `$items[010]`.
 
@@ -2689,9 +2695,24 @@ def _seed_pipeline(
     index.insert_embeddings_batch(embeddings)
 
 
-def _add_pipeline_import(index: ObservedIndex, models: PipelineModels) -> None:
+def _add_pipeline_import(
+    index: ObservedIndex, models: PipelineModels, *, embedded: bool = False
+) -> None:
     """Add indexed evidence whose rendered size exceeds its stored text estimate."""
-    _seed(index, "A.php", _IMPORT_CODE, constant="OPTIONAL_CONSTANT")
+    hit = _seed(index, "A.php", _IMPORT_CODE, constant="OPTIONAL_CONSTANT")
+    if embedded:
+        # Opposite to the query, so the file is still found only as an import.
+        index.insert_embeddings_batch(
+            [
+                {
+                    "chunk_id": hit["id"],
+                    "provider": models.name,
+                    "model": models.model,
+                    "dims": 3,
+                    "embedding": [-1.0, 0.0, 0.0],
+                }
+            ]
+        )
     models.token_sizes[f"# Lines 1-1\n{_IMPORT_CODE}"] = 8_000
 
 
@@ -3545,9 +3566,9 @@ async def test_synthesis_without_extra_imports_returns_cutoff_reply(index, stage
 
 
 async def test_second_synthesis_attempt_returns_cutoff_reply(index):
-    models = PipelineModels()
+    models = FullyEmbeddedPipelineModels()
     _seed_pipeline(index, models, [20_000])
-    _add_pipeline_import(index, models)
+    _add_pipeline_import(index, models, embedded=True)
     models.refuse = "single"
     models.failure_finish_reason = "length"
     retry_text = "The original files support this still incomplete analysis. " * 4
@@ -3566,9 +3587,9 @@ async def test_second_synthesis_attempt_returns_cutoff_reply(index):
 async def test_synthesis_with_extra_imports_accepts_non_cutoff_reason(
     index, finish_reason
 ):
-    models = PipelineModels()
+    models = FullyEmbeddedPipelineModels()
     _seed_pipeline(index, models, [20_000])
-    _add_pipeline_import(index, models)
+    _add_pipeline_import(index, models, embedded=True)
     text = "This answer draws on both the original and the imported source. " * 4
     models.synthesis_replies["single"] = LLMResponse(text, 30, "test", finish_reason)
 

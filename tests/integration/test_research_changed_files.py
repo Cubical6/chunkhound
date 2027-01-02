@@ -162,7 +162,14 @@ def project(
         services.provider.disconnect()
 
 
-def assert_notice(result: dict[str, Any], name: str, status: str, detail: str) -> None:
+def assert_notice(
+    result: dict[str, Any],
+    name: str,
+    status: str,
+    detail: str,
+    *,
+    expected_gap_notice: str | None = None,
+) -> None:
     """Require the same warning both before the answer and in result metadata."""
     warnings = result["metadata"]["warnings"]
     matching = [
@@ -171,7 +178,10 @@ def assert_notice(result: dict[str, Any], name: str, status: str, detail: str) -
     assert len(matching) == 1, warnings
     warning = matching[0]
     assert detail in warning
-    notes = result["answer"].split("\n\n")[: len(warnings)]
+    blocks = result["answer"].split("\n\n")
+    if expected_gap_notice is not None:
+        assert blocks.pop(0) == expected_gap_notice
+    notes = blocks[: len(warnings)]
     assert all(note.startswith("> **Note:** ") for note in notes)
     assert f"> **Note:** {warning}" in notes
 
@@ -242,7 +252,13 @@ async def test_reindex_between_search_and_read_keeps_hit_revision(
     result = await project.research()
 
     assert_indexed_prompts(project.capture)
-    assert_notice(result, file.name, "changed since indexing", "indexed text")
+    assert_notice(
+        result, file.name, "changed since indexing", "indexed text",
+        expected_gap_notice=(
+            "> **Warning:** 1 chunk in 1 file has no embedding that semantic search "
+            "can use, so it cannot find it; regex search can: `alpha.py`."
+        ),
+    )
 
 
 @pytest.mark.parametrize(

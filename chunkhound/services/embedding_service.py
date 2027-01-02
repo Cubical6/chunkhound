@@ -18,7 +18,9 @@ from chunkhound.interfaces.database_provider import DatabaseProvider
 from chunkhound.interfaces.embedding_provider import APIEmbeddingProvider
 from chunkhound.providers.database.duckdb.schema_constants import (
     EMBEDDING_TABLE_SIMILAR_PATTERN,
+    _embedding_table_name,
 )
+from chunkhound.providers.database.duckdb_provider import DuckDBProvider
 from chunkhound.providers.database.serial_executor import (
     DatabaseTemporarilyUnavailableError,
 )
@@ -985,18 +987,85 @@ class EmbeddingService(BaseService):
         excluded = self._excluded_paths({row["path"] for row in rows}, exclude_patterns)
         return [ChunkId(row["id"]) for row in rows if row["path"] not in excluded]
 
+    def count_chunks_without_usable_embeddings_by_path(
+        self,
+        provider: str,
+        model: str,
+        dims: int | None,
+        path_filter: str | None,
+        exclude_patterns: list[str] | None,
+    ) -> dict[str, int]:
+        """Count nonblank chunks without a matching embedding row per file.
+
+        The scope is a normalized search filter. A known output size limits
+        the check to its table; otherwise a row of any size counts as present.
+        """
+        if not getattr(self._db, "supports_embedding_sql_queries", False):
+            return {}
+        target = _embedding_table_name(dims) if dims is not None else None
+
+        def relevant_tables() -> list[str]:
+            """List tables whose rows can satisfy the selected search."""
+            tables = self._get_all_embedding_tables()
+            if target is None:
+                return tables
+            return [table for table in tables if table == target]
+
+        def count(tables: list[str]) -> list[dict[str, Any]]:
+            """Find gaps using the embedding tables visible at discovery."""
+            where_clause, params = self._missing_embedding_filter(
+                provider, model, tables=tables, exclude_blank_chunks=True
+            )
+            if path_filter is not None:
+                where_clause += " AND CONCAT('/', f.path, '/') LIKE ? ESCAPE '\\'"
+                params.append(DuckDBProvider._build_path_like_pattern(path_filter))
+            return self._db.execute_query(
+                "SELECT f.path, COUNT(*) AS missing FROM chunks c "
+                f"JOIN files f ON c.file_id = f.id {where_clause} GROUP BY f.path",
+                params,
+            )
+
+        tables = relevant_tables()
+        rows = count(tables)
+        if rows and (latest := set(relevant_tables())) != set(tables):
+            # A writer can commit new chunks and their first vector table together.
+            rows = count(sorted(latest))
+            if rows and set(relevant_tables()) != latest:
+                raise RuntimeError("Embedding tables changed during the coverage check")
+        if not rows:
+            return {}
+        excluded = self._excluded_paths({row["path"] for row in rows}, exclude_patterns)
+        return {
+            row["path"]: int(row["missing"])
+            for row in rows
+            if row["path"] not in excluded
+        }
+
     def _missing_embedding_filter(
-        self, provider: str, model: str
+        self,
+        provider: str,
+        model: str,
+        *,
+        tables: list[str] | None = None,
+        exclude_blank_chunks: bool = False,
     ) -> tuple[str, list[Any]]:
-        """WHERE clause and parameters that select the chunks c without a vector."""
-        tables = self._get_all_embedding_tables()
-        absent_clauses = [
+        """Select chunks without an embedding row for the requested space."""
+        if tables is None:
+            tables = self._get_all_embedding_tables()
+        conditions = [
             f"NOT EXISTS (SELECT 1 FROM {table} e "
             "WHERE e.chunk_id = c.id AND e.provider = ? AND e.model = ?)"
             for table in tables
         ]
-        where_clause = f"WHERE {' AND '.join(absent_clauses)}" if tables else ""
-        return where_clause, [value for _ in tables for value in (provider, model)]
+        params = [value for _ in tables for value in (provider, model)]
+        if exclude_blank_chunks:
+            # Match non-whitespace using Python's whitespace set in SQL; e.g.,
+            # "\u0085 a" matches but "\u0085 " does not. Repair skips blank text.
+            non_whitespace = r"[^\s\x0b\x1c-\x1f\x{85}\p{Z}]"
+            conditions.append("regexp_matches(c.code, ?)")
+            params.append(non_whitespace)
+        where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+        return where_clause, params
 
     def _excluded_paths(
         self, paths: set[str], exclude_patterns: list[str] | None

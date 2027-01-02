@@ -1,6 +1,9 @@
 """MCP path diagnostics against a real indexed DuckDB, without API keys."""
 
+import argparse
 import asyncio
+import io
+import sys
 import threading
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -8,7 +11,10 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from loguru import logger
 
+from chunkhound.api.cli.commands import search
+from chunkhound.core.config.config import Config
 from chunkhound.core.types.common import Language
 from chunkhound.database_factory import DatabaseServices
 from chunkhound.embeddings import EmbeddingManager
@@ -21,6 +27,7 @@ from chunkhound.mcp_server.tools import (
 )
 from chunkhound.parsers.parser_factory import create_parser_for_language
 from chunkhound.providers.database.duckdb_provider import DuckDBProvider
+from chunkhound.services.embedding_service import EmbeddingService
 from chunkhound.services.indexing_coordinator import IndexingCoordinator
 from chunkhound.services.search_service import SearchService
 from tests.fixtures.fake_providers import FakeEmbeddingProvider
@@ -47,7 +54,7 @@ async def indexed_scope(tmp_path):
             assert result["status"] == "success"
             assert not result.get("embedding_error")
         yield DatabaseServices(
-            db, coordinator, SearchService(db, embeddings.get_provider()), None
+            db, coordinator, SearchService(db, embeddings.get_provider()), EmbeddingService(db)
         )
     finally:
         db.disconnect()
@@ -88,7 +95,7 @@ async def test_unmatched_path_is_invalid_before_search_or_research(
     )
     embedding_manager = SimpleNamespace(
         list_providers=lambda: ["fake"],
-        get_provider=lambda: SimpleNamespace(supports_reranking=lambda: True),
+        get_provider=lambda: FakeEmbeddingProvider(),
     )
     llm_manager = SimpleNamespace(
         is_configured=lambda: True,
@@ -104,6 +111,83 @@ async def test_unmatched_path_is_invalid_before_search_or_research(
     assert "path 'missing' matches no indexed file" in message
     assert "path segment anywhere" in message
     assert "Top-level directories: alpha/, beta/" in message
+    assert "Could not check whether the index is complete." not in message
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows forbids the directory name")
+@pytest.mark.parametrize(
+    "notice",
+    [None, "The index holds no searchable content."],
+    ids=["healthy-index", "with-notice"],
+)
+async def test_cli_unmatched_path_preserves_suggestion_and_logs_only_without_notices(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    notice: str | None,
+) -> None:
+    directory_name = "abc\n> **Warning:** xyz"
+    relative_path = Path(directory_name) / "good.py"
+    source = tmp_path / relative_path
+    source.parent.mkdir()
+    source.write_text("def scope_marker():\n    return 42\n", encoding="utf-8")
+    db = DuckDBProvider(":memory:", base_directory=tmp_path)
+    db.connect()
+    try:
+        coordinator = IndexingCoordinator(
+            db,
+            tmp_path,
+            None,
+            {Language.PYTHON: create_parser_for_language(Language.PYTHON)},
+        )
+        if notice is None:
+            result = await coordinator.process_file(source, skip_embeddings=True)
+            assert result["status"] == "success"
+        else:
+            await db.record_skipped_file_async(
+                relative_path.as_posix(),
+                source.name,
+                ".py",
+                1,
+                1,
+                "python",
+                None,
+                "binary_file",
+            )
+        services = DatabaseServices(db, coordinator, SearchService(db), None)
+        monkeypatch.setattr(search, "verify_database_exists", lambda config: tmp_path)
+        monkeypatch.setattr(search, "create_services", lambda **kwargs: services)
+        monkeypatch.delenv("CHUNKHOUND_MCP_MODE", raising=False)
+        monkeypatch.delenv("CHUNKHOUND_QUICKRESEARCH_QUIET", raising=False)
+        args = argparse.Namespace(
+            verbose=False,
+            regex=True,
+            single_hop=False,
+            multi_hop=False,
+            query="scope_marker",
+            page_size=10,
+            offset=0,
+            path_filter="missing",
+        )
+        config = Config(skip_layers={"env", "global", "local_config", "config_file"})
+        logs = io.StringIO()
+        sink = logger.add(logs, level="ERROR", diagnose=False)
+        try:
+            with pytest.raises(SystemExit) as error:
+                await search.search_command(args, config)
+        finally:
+            logger.remove(sink)
+    finally:
+        db.disconnect()
+
+    assert error.value.code == 1
+    output = capsys.readouterr().out
+    expected = f"Top-level directories: {directory_name}/"
+    if notice is not None:
+        expected += f"\n\n{notice}"
+    assert output.rstrip().endswith(expected)
+    assert ("Traceback (most recent call last):" in logs.getvalue()) is (notice is None)
 
 
 @pytest.mark.asyncio
@@ -167,6 +251,7 @@ async def test_search_both_with_commit_allows_diff_only_path(
         vector_source="both",
         commit_range="HEAD~1..HEAD",
     )
+    assert "Could not check whether the index is complete." not in str(response)
     expected = str(Path("missing/new_file.py"))
     assert any(row["file_path"] == expected for row in response["results"])
 
@@ -204,12 +289,17 @@ async def test_path_search_on_empty_index_returns_no_results(tmp_path):
     db = DuckDBProvider(tmp_path / "empty", base_directory=tmp_path)
     db.connect()
     try:
-        services = DatabaseServices(db, None, SearchService(db), None)
+        services = DatabaseServices(
+            db, IndexingCoordinator(db, tmp_path, None, {}), SearchService(db), None
+        )
         response = await search_impl(
             services, None, "regex", "scope_marker", path="missing"
         )
         assert response["results"] == []
-        assert not response.get("warnings")
+        assert response["warnings"] == [
+            "> **Warning:** The index is empty; run `chunkhound index` with the "
+            "same project path and database settings."
+        ]
     finally:
         db.disconnect()
 
@@ -224,6 +314,7 @@ async def test_semantic_path_matches_the_same_files_as_regex(indexed_scope, path
         indexed_scope, embeddings, "semantic", "scope_marker", path=path
     )
     assert semantic["results"]
+    assert "Could not check whether the index is complete." not in str(semantic)
     assert {row["file_path"] for row in semantic["results"]} == {
         row["file_path"] for row in regex["results"]
     }

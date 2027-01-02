@@ -10,6 +10,31 @@ if TYPE_CHECKING:
     from chunkhound.database_factory import DatabaseServices
 from chunkhound.utils.path_filter import normalize_path_filter, path_matches_filter
 
+WARNING_PREFIX = "> **Warning:** "
+
+
+class PathScopeNoticeError(ValueError):
+    """Keep diagnostic notices separate from the original path error."""
+
+    def __init__(self, message: str, notices: list[str]) -> None:
+        self.message = message
+        self.notices = tuple(notices)
+        super().__init__(self._with_notices(self.notices))
+
+    def plain_text(self) -> str:
+        """Render the original error with its notices in terminal form."""
+        return self._with_notices(
+            notice.removeprefix(WARNING_PREFIX) for notice in self.notices
+        )
+
+    def _with_notices(self, notices: Iterable[str]) -> str:
+        """Append notices without rewriting the error itself."""
+        return self.message + "\n\n" + "\n".join(notices)
+
+
+# MCP serializes the class name as the public error type.
+PathScopeNoticeError.__name__ = "ValueError"
+
 
 class PathScope(NamedTuple):
     matching_files: int
@@ -91,7 +116,7 @@ def scope_warning(raw: str, scope: PathScope) -> str | None:
     if len(scope.repositories) < 2:
         return None
     return (
-        f"> **Warning:** path '{raw}' matches files in {len(scope.repositories)} "
+        f"{WARNING_PREFIX}path '{raw}' matches files in {len(scope.repositories)} "
         f"repositories ({', '.join(sorted(scope.repositories))}). "
         "Include the repository directory to narrow matches; this is not "
         "root-anchored and can also match nested paths in other repositories."

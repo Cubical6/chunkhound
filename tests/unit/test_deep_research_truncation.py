@@ -1,7 +1,6 @@
-"""Contract tests: deep_research_impl returns the research dict unchanged.
+"""Research answers stay unchanged when no notice applies.
 
-There is no diff-chunk cap and no truncation notice to inject, so the
-answer must reach the caller exactly as the research service produced it.
+There is no diff-chunk cap or truncation notice to inject.
 """
 
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -9,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from chunkhound.mcp_server.tools import deep_research_impl
+from chunkhound.services.index_gaps import IndexGapState
 
 
 def _make_embedding_manager() -> MagicMock:
@@ -62,14 +62,18 @@ async def test_diff_injection_path_preserves_research_dict():
 
 
 @pytest.mark.asyncio
-async def test_plain_path_returns_dict_unchanged():
-    """Without a commit range, the result dict is returned as-is."""
+async def test_plain_path_without_notice_returns_answer_unchanged():
+    """A complete index leaves the answer as-is."""
     research_result = {"answer": "clean answer", "sources": []}
 
     mock_research_service = MagicMock()
     mock_research_service.deep_research = AsyncMock(return_value=research_result)
 
     mock_services = MagicMock()
+    mock_services.indexing_coordinator.index_gaps = IndexGapState()
+    mock_services.provider.execute_query.side_effect = lambda sql: (
+        [{"has_chunks": True, "has_files": True}] if "AS has_chunks" in sql else []
+    )
     mock_llm = MagicMock()
     embedding_manager = _make_embedding_manager()
 

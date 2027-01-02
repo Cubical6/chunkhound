@@ -32,6 +32,7 @@ from chunkhound.interfaces.llm_provider import (
 from chunkhound.llm_manager import LLMManager
 from chunkhound.services import prompts
 from chunkhound.services.clustering_service import ClusterGroup
+from chunkhound.services.index_gaps import INDEXED_HITS_METADATA, has_indexed_hits
 from chunkhound.services.research.shared.changed_sources import (
     apply_changed_sources_note,
     current_changed_sources,
@@ -570,6 +571,12 @@ class PluggableResearchService(ProgressEmitterMixin):
 
         logger.info(f"Deep research completed: {metadata}")
         # Keep per-source provenance out of completion logs and progress payloads.
+        if self._tool_name != "websearch":
+            metadata[INDEXED_HITS_METADATA] = has_indexed_hits(
+                self._citation_manager.filter_chunks_to_files(
+                    prioritized_chunks, budgeted_files
+                )
+            )
         metadata["sources"] = self._citation_manager.build_sources_metadata(
             synthesis_chunks, synthesis_files
         )
