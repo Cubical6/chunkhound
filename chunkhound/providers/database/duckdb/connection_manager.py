@@ -45,6 +45,8 @@ from chunkhound.utils.logging_guard import log_if_not_mcp
 from chunkhound.utils.windows_constants import _unlink_compacted
 
 _WAL_REPLAY_FAILURE = "Failure while replaying WAL file"
+# DuckDB prints this bullet after the path, even for wrapped memory failures.
+_DUCKDB_MEMORY_HINT = "\n* Increasing the memory limit (SET memory_limit="
 
 _RUST_SWAP_PHASES: dict[str, str] = {
     "pre-swap": "pre_swap_or_phase1",
@@ -307,9 +309,17 @@ class DuckDBConnectionManager:
         logger.debug("DuckDB connection successful")
 
     @staticmethod
-    def _is_wal_replay_error(error_msg: str) -> bool:
-        """Recognize a replay failure without matching text in quoted paths."""
+    def _has_wal_replay_prefix(error_msg: str) -> bool:
+        """Check whether DuckDB reported an error during replay."""
         return error_msg.partition(": ")[2].startswith(_WAL_REPLAY_FAILURE)
+
+    @classmethod
+    def _is_wal_replay_error(cls, error_msg: str) -> bool:
+        """Recognize replay damage without counting text in quoted paths."""
+        return (
+            cls._has_wal_replay_prefix(error_msg)
+            and _DUCKDB_MEMORY_HINT not in error_msg
+        )
 
     @staticmethod
     def _wal_replay_error(wal_file: Path, error: duckdb.Error) -> RuntimeError:
@@ -514,6 +524,8 @@ class DuckDBConnectionManager:
                 error_msg = str(e)
                 if self._is_wal_replay_error(error_msg):
                     raise self._wal_replay_error(wal_file, e) from e
+                if self._has_wal_replay_prefix(error_msg):
+                    raise
                 if self._is_db_held_error(error_msg):
                     # The other connection owns the WAL; don't try to replay it.
                     logger.debug("WAL file validation skipped (database already open)")

@@ -595,7 +595,8 @@ Three refusals appear in practice:
   Reopening the database writable does not bypass this check.
 - **DuckDB cannot replay the WAL.** Stop ChunkHound, move the WAL file named
   in the error aside, and scan again with `chunkhound index`. The failed open
-  did not change the WAL.
+  did not change the WAL. If the error says DuckDB ran out of memory, leave
+  the WAL in place, free memory and retry.
 
 To recover:
 
@@ -614,7 +615,9 @@ To recover:
    the scan recreates them from the source files.
    Alternatively, restore a known-good complete index (for example, a backup
    of `chunks.db` without the WAL). Do not move the WAL aside if the error
-   only says VSS is missing; follow step 2 instead.
+   only says VSS is missing; follow step 2 instead. Do not move it either if
+   the error says DuckDB ran out of memory (it mentions `SET memory_limit`):
+   the WAL is healthy, so free memory and retry.
 
 
 > **Gotchas:**

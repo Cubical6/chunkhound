@@ -43,8 +43,12 @@ def db_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 @pytest.fixture
-def crashed_db(db_path: Path) -> Path:
-    """Leave committed file, chunk, and embedding writes in an unclosed WAL."""
+def crashed_db(db_path: Path, request: pytest.FixtureRequest) -> Path:
+    """Leave committed writes in an unclosed WAL, optionally in a named directory."""
+    directory = getattr(request, "param", None)
+    if directory is not None:
+        db_path = db_path.parent / directory / db_path.name
+        db_path.parent.mkdir()
     _crash_writer(db_path, "wal_recovery")
     return db_path
 
@@ -192,7 +196,12 @@ def test_two_providers_in_one_process_keep_the_aged_wal(db_path: Path) -> None:
         assert wal_snapshot(db) == expected
 
 
-@pytest.mark.parametrize("aged", [False, True], ids=["recent", "25-hours-old"])
+@pytest.mark.parametrize(
+    ("aged", "crashed_db"),
+    [(False, None), (True, None), (False, "SET memory_limit=4MB")],
+    indirect=["crashed_db"],
+    ids=["recent", "25-hours-old", "memory-hint-in-path"],
+)
 def test_unreadable_wal_is_preserved(crashed_db: Path, aged: bool) -> None:
     wal = _wal(crashed_db)
     original = wal.read_bytes()
@@ -217,6 +226,47 @@ def test_unreadable_wal_is_preserved(crashed_db: Path, aged: bool) -> None:
     assert crashed_db.read_bytes() == before_main
     assert wal.read_bytes() == damaged
     assert not _backup(crashed_db).exists()
+
+
+@pytest.mark.parametrize(
+    ("limit", "crashed_db"),
+    [("1MB", None), ("4MB", None), ("4MB", "already attached")],
+    indirect=["crashed_db"],
+    ids=["1MB", "4MB", "held-text-in-path"],
+)
+def test_memory_shortage_keeps_wal_for_retry(
+    crashed_db: Path, limit: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wal = _wal(crashed_db)
+    before_main, before_wal = crashed_db.read_bytes(), wal.read_bytes()
+    expected = _read_snapshots(crashed_db)["committed"]
+    connect = duckdb.connect
+    direct_opens = 0
+
+    def limited_connect(
+        database: str | Path = ":memory:", *args: Any, **kwargs: Any
+    ) -> duckdb.DuckDBPyConnection:
+        nonlocal direct_opens
+        if Path(database) == crashed_db:
+            direct_opens += 1
+        connection = connect(database, *args, **kwargs)
+        connection.execute(f"SET memory_limit='{limit}'")
+        return connection
+
+    with monkeypatch.context() as patch:
+        patch.setattr(duckdb, "connect", limited_connect)
+        with pytest.raises(duckdb.Error) as raised, _open_provider(crashed_db):
+            pytest.fail("WAL replay should fail under the memory limit")
+
+    message = str(raised.value)
+    assert "Failure while replaying WAL file" in message
+    assert "SET memory_limit=" in message
+    assert "move the WAL file aside" not in message
+    assert direct_opens == 0
+    assert crashed_db.read_bytes() == before_main
+    assert wal.read_bytes() == before_wal
+    with _open_provider(crashed_db) as db:
+        assert wal_snapshot(db) == expected
 
 
 def test_wal_with_torn_tail_replays_earlier_batches(crashed_db: Path) -> None:
