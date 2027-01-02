@@ -78,6 +78,7 @@ from chunkhound.utils.parent_watch import exit_when_parent_dies
 from .base_service import BaseService
 from .chunk_cache_service import ChunkCacheService
 from .empty_discovery import warn_on_empty_discovery
+from .index_gaps import IndexGapState
 from .parsed_file_result import ParsedFileResult
 from .progress_utils import _update_speed_field
 from .realtime_path_filter import RealtimePathFilter
@@ -131,11 +132,13 @@ class DiscoveryResult(list[Path]):
         *,
         incomplete: bool = False,
         needs_walk: bool = False,
+        notice_paths: dict[Path, bool] | None = None,
     ) -> None:
-        """Carry whether a partial Git result still needs the native fallback."""
+        """Carry live notice paths, each marked as a directory or a file entry."""
         super().__init__(files)
         self.incomplete = incomplete
         self.needs_walk = needs_walk
+        self.notice_paths = notice_paths if notice_paths is not None else {}
 
 
 def _mem_available_bytes() -> int:
@@ -246,6 +249,7 @@ class IndexingCoordinator(BaseService):
             config: Optional configuration object with indexing settings
         """
         super().__init__(database_provider)
+        self.index_gaps = IndexGapState()
         self._embedding_provider = embedding_provider
         self.progress = progress
         self._language_parsers = language_parsers or {}
@@ -625,6 +629,7 @@ class IndexingCoordinator(BaseService):
                 return {"status": "error", "chunks": 0, "error": result.error}
 
             if result.status == "skipped":
+                skip_row_written = False
                 try:
                     rel = self._get_relative_path(file_path).as_posix()
                     p = Path(file_path)
@@ -638,6 +643,7 @@ class IndexingCoordinator(BaseService):
                         getattr(result, "content_hash", None),
                         result.error or "skipped",
                     )
+                    skip_row_written = True
                 except DatabaseTemporarilyUnavailableError:
                     # Let realtime retry the skip when the database is available.
                     raise
@@ -646,7 +652,12 @@ class IndexingCoordinator(BaseService):
                         "Failed to record skipped file in DB; next run will re-evaluate",
                         exc_info=True,
                     )
-                return {"status": "skipped", "reason": result.error, "chunks": 0}
+                return {
+                    "status": "skipped",
+                    "reason": result.error,
+                    "chunks": 0,
+                    "skip_row_written": skip_row_written,
+                }
 
             # Store the single file result
             stats = await self._store_parsed_results([result], file_task=None)
@@ -1196,6 +1207,7 @@ class IndexingCoordinator(BaseService):
         try:
             import time as _t
 
+            scan_started_at = _t.monotonic()
             _t0 = _t.perf_counter()
 
             discovery_task: TaskID | None = None
@@ -1267,6 +1279,7 @@ class IndexingCoordinator(BaseService):
                     return DiscoveryResult(reconciled, incomplete=files.incomplete)
 
                 files = await asyncio.to_thread(_reconcile_realtime_files)
+            self.index_gaps.record_scan_discovery(files.incomplete, scan_started_at)
             _t1 = _t.perf_counter()
             if discovery_task is not None and self.progress:
                 self.progress.update(

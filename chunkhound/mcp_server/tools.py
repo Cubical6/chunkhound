@@ -30,12 +30,23 @@ from chunkhound.database_factory import DatabaseServices
 from chunkhound.embeddings import EmbeddingManager
 from chunkhound.llm_manager import LLMManager
 from chunkhound.mcp_server.status import derive_daemon_status
+from chunkhound.services.index_gaps import (
+    INDEXED_HITS_METADATA,
+    IndexGapSnapshot,
+    collect_index_gaps,
+    finish_index_gap_check,
+    has_indexed_hits,
+)
 from chunkhound.services.research.factory import ResearchServiceFactory
 from chunkhound.services.research.shared.validation import (
     validate_research_prerequisites,
 )
 from chunkhound.services.vector_cache import VectorCache
-from chunkhound.utils.path_scope import validate_path_scope
+from chunkhound.utils.path_scope import (
+    WARNING_PREFIX,
+    PathScopeNoticeError,
+    validate_path_scope,
+)
 
 # Response size limits (tokens)
 MAX_RESPONSE_TOKENS = 20000
@@ -717,6 +728,32 @@ async def _inject_diff_service(
     )
 
 
+async def _check_index_scope(
+    services: DatabaseServices,
+    path: str | None,
+    source: str,
+    commit_range: str | None,
+    embedding_manager: EmbeddingManager | None,
+) -> tuple[IndexGapSnapshot | None, str | None]:
+    """Check indexed evidence and preserve gap warnings on an unmatched path."""
+    before = None
+    if commit_range is None or source != "diff":
+        before = await collect_index_gaps(services, path, embedding_manager)
+    try:
+        warning = await asyncio.to_thread(
+            validate_path_scope, services, path, source, commit_range
+        )
+    except ValueError as error:
+        if str(error).startswith(f"path '{path}' matches no indexed file."):
+            warnings = await finish_index_gap_check(
+                services, path, before, embedding_manager
+            )
+            if warnings:
+                raise PathScopeNoticeError(str(error), warnings) from error
+        raise
+    return before, warning
+
+
 @register_tool(
     description=SEARCH_DESCRIPTION,
     requires_embeddings=False,
@@ -804,12 +841,12 @@ async def search_impl(
             "last_n_commits unless vector_source='db'."
         )
 
-    scope_warning = await asyncio.to_thread(
-        validate_path_scope,
-        services,
-        path,
-        "db" if type == "regex" else vector_source,
-        effective_commit_range,
+    path = path if path and path.strip() else None
+    indexed_services = services
+    source = "db" if type == "regex" else vector_source
+    gap_embeddings = embedding_manager if type == "semantic" else None
+    before, scope_warning = await _check_index_scope(
+        indexed_services, path, source, effective_commit_range, gap_embeddings
     )
 
     if type == "semantic":
@@ -874,8 +911,17 @@ async def search_impl(
         result.pop("content_hash", None)
 
     response: dict[str, Any] = {"results": native_results, "pagination": pagination}
+    warnings = await finish_index_gap_check(
+        indexed_services,
+        path,
+        before,
+        gap_embeddings,
+        indexed_hits=has_indexed_hits(results),
+    )
     if scope_warning:
-        response["warnings"] = [scope_warning]
+        warnings.append(scope_warning)
+    if warnings:
+        response["warnings"] = warnings
     return cast(SearchResponse, response)
 
 
@@ -931,7 +977,7 @@ async def deep_research_impl(
         previous_query: Prior query for follow-up framing (optional). When set, the synthesis stage frames the answer in the prior topic's context. Does not affect which code is searched or retrieved.
 
     Returns:
-        Dict with answer and metadata
+        Dict with answer, metadata, and any prepended warnings listed separately.
 
     Raises:
         ValueError: If LLM, embeddings, or reranker are not configured
@@ -946,8 +992,10 @@ async def deep_research_impl(
         needs_diff=vector_source != "db",
     )
 
-    scope_warning = await asyncio.to_thread(
-        validate_path_scope, services, path, vector_source, effective_commit_range
+    path = path if path and path.strip() else None
+    indexed_services = services
+    before, scope_warning = await _check_index_scope(
+        indexed_services, path, vector_source, effective_commit_range, embedding_manager
     )
 
     if effective_commit_range is not None and vector_source != "db":
@@ -975,8 +1023,16 @@ async def deep_research_impl(
     )
 
     result = await research_service.deep_research(query, previous_query=previous_query)
+    indexed_hits = result.get("metadata", {}).pop(INDEXED_HITS_METADATA, False)
+    warnings = await finish_index_gap_check(
+        indexed_services, path, before, embedding_manager, indexed_hits=indexed_hits
+    )
     if scope_warning:
-        result["answer"] = f"{scope_warning}\n\n{result.get('answer', '')}"
+        warnings.append(scope_warning)
+    if warnings:
+        notices = "\n".join(warnings)
+        result["answer"] = f"{notices}\n\n{result.get('answer', '')}"
+        result["warnings"] = warnings
     return result
 
 
@@ -1222,7 +1278,7 @@ async def execute_tool(
             ]
             if search_type == "regex" and ignored:
                 notices = (
-                    "> **Warning:** Regex search ignores git diff params "
+                    f"{WARNING_PREFIX}Regex search ignores git diff params "
                     f"({', '.join(ignored)}); searching the indexed corpus instead.\n\n"
                 )
             if result.get("warnings"):

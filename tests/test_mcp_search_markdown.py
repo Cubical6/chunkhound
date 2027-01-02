@@ -2,6 +2,8 @@
 import pytest
 from unittest.mock import AsyncMock, MagicMock
 
+from chunkhound.services.index_gaps import IndexGapState
+
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -211,6 +213,10 @@ class TestExecuteToolSearchReturnsMarkdown:
 
     def _make_services(self, results: list, pagination: dict) -> MagicMock:
         services = MagicMock()
+        services.indexing_coordinator.index_gaps = IndexGapState()
+        services.provider.execute_query.side_effect = lambda sql: (
+            [{"has_chunks": True, "has_files": True}] if "AS has_chunks" in sql else []
+        )
         services.search_service = MagicMock()
         services.search_service.search_regex_async = AsyncMock(
             return_value=(results, pagination)

@@ -123,10 +123,14 @@ def _make_original_search_service() -> MagicMock:
 def _make_services(search_service: Any) -> Any:
     """Return a minimal DatabaseServices-like NamedTuple mock."""
     from chunkhound.database_factory import DatabaseServices
+    from chunkhound.services.index_gaps import IndexGapState
 
     # We need real _replace so use a real NamedTuple construction
     provider_mock = MagicMock()
-    indexing_mock = MagicMock()
+    provider_mock.execute_query.side_effect = lambda sql: (
+        [{"has_chunks": True, "has_files": True}] if "AS has_chunks" in sql else []
+    )
+    indexing_mock = MagicMock(index_gaps=IndexGapState())
     embedding_svc_mock = MagicMock()
 
     return DatabaseServices(
