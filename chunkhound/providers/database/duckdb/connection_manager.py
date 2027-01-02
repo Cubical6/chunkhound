@@ -538,7 +538,8 @@ class DuckDBConnectionManager:
             test_conn.execute("DETACH validation_db")
             logger.debug("WAL file validation passed")
         finally:
-            with suppress(duckdb.Error):
+            # A close failure must not mask the original error or block opening.
+            with suppress(Exception):
                 test_conn.close()
 
     @staticmethod
