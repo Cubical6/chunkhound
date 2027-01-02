@@ -337,3 +337,71 @@ def test_failed_setup_unregisters_but_leaves_caller_database_open(
             registry.create_indexing_coordinator()
         assert db.is_connected
         assert db.execute_query("SELECT 1 AS ready") == [{"ready": 1}]
+
+
+@pytest.mark.usefixtures("clean_environment")
+@pytest.mark.parametrize(
+    "fresh_registry", [False, True], ids=["same-registry", "fresh-registry"]
+)
+async def test_refused_bound_database_is_not_paired_with_new_configuration(
+    tmp_path: Path, fresh_registry: bool
+) -> None:
+    registry = ProviderRegistry()
+    first = _project(tmp_path / "first")
+    second = _project(tmp_path / "second")
+    select_chunks = "SELECT code FROM chunks ORDER BY code"
+
+    async with _open_project(registry, first) as first_services:
+        await _index(first_services, first, "def first():\n    return 'first'\n")
+        first_provider = first_services.provider
+        first_chunks = first_provider.execute_query(select_chunks)
+        assert first_chunks
+        target = ProviderRegistry() if fresh_registry else registry
+
+        with pytest.raises(RuntimeError, match="service graph"):
+            target.configure_existing(first_provider, second)
+
+        assert "database" not in target.providers()
+        with pytest.raises(ValueError, match="No provider registered for database"):
+            target.create_indexing_coordinator()
+        with pytest.raises(ValueError, match="No provider registered for database"):
+            target.create_search_service()
+        with pytest.raises(ValueError, match="No provider registered for database"):
+            target.create_embedding_service()
+        assert target.get_config() is second
+        assert first_provider.is_connected
+        assert first_provider.execute_query(select_chunks) == first_chunks
+
+        async with _open_project(target, second) as second_services:
+            await _index(
+                second_services, second, "def second():\n    return 'second'\n"
+            )
+            second_chunks = second_services.provider.execute_query(select_chunks)
+            assert any("return 'second'" in chunk["code"] for chunk in second_chunks)
+            assert first_provider.execute_query(select_chunks) == first_chunks
+
+
+@pytest.mark.usefixtures("clean_environment")
+def test_failed_configure_existing_keeps_no_database_and_allows_retry(
+    tmp_path: Path,
+) -> None:
+    registry = ProviderRegistry()
+    second_root = tmp_path / "second"
+    second = _project(second_root)
+    manager = EmbeddingManager()
+    failure = RuntimeError("embedding manager failed")
+
+    with closing(DuckDBProvider(second.database.get_db_path(), second_root)) as db:
+        db.connect()
+        with patch.object(manager, "get_default_provider", side_effect=failure):
+            with pytest.raises(RuntimeError, match="embedding manager failed") as error:
+                registry.configure_existing(db, second, manager)
+
+        assert error.value is failure
+        assert "database" not in registry.providers()
+        assert db.is_connected
+
+        registry.configure_existing(db, second)
+
+        assert registry.get_provider("database") is db
+        assert db.execute_query("SELECT 1 AS ready") == [{"ready": 1}]
