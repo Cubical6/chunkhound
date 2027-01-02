@@ -1,0 +1,85 @@
+# This fork-only file requires version updates enabled in Settings > Advanced Security on a fork.
+# The waiting period gives others time to find malicious or broken releases;
+# security updates skip it and have their own fixed limit of 10 open pull requests.
+# For uv and Cargo it covers only the package Dependabot proposes, not other packages
+# that change along with it in the lock file.
+# Do not use lockfile-only: it blocks security fixes outside a manifest's version range.
+# increase-if-necessary edits a requirement only when it excludes the new version.
+# Dependabot unlocks Cargo packages one at a time, so packages that hold each other back
+# are raised together by hand: duckdb with libduckdb-sys, and pyo3 with pyo3-log.
+# exclude-paths does not apply to security updates. Their pull requests can change
+# requirements*.txt without updating uv.lock, so check each one.
+# Dependabot does not read the hatch section of pyproject.toml, so version updates do not propose
+# a runtime package listed only there, though it can change along with another one in uv.lock.
+# The ranges in that section are changed by hand.
+# Also updated by hand: images in .github/linux-baseline-images.env, versions in
+# chunkhound/autodoc/assets/package.json, and tool versions in shell steps of workflows and actions.
+version: 2
+updates:
+  - package-ecosystem: uv
+    directory: /
+    exclude-paths: ["requirements*.txt"]
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 2
+    versioning-strategy: increase-if-necessary
+    cooldown:
+      default-days: 7
+      semver-minor-days: 14
+      semver-major-days: 30
+    groups:
+      routine:
+        patterns: ["*"]
+        update-types: [minor, patch]
+      security:
+        applies-to: security-updates
+        patterns: ["*"]
+        update-types: [minor, patch]
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 2
+    versioning-strategy: increase-if-necessary
+    cooldown:
+      default-days: 7
+      semver-minor-days: 14
+      semver-major-days: 30
+    groups:
+      routine:
+        patterns: ["*"]
+        update-types: [minor, patch]
+      security:
+        applies-to: security-updates
+        patterns: ["*"]
+        update-types: [minor, patch]
+  - package-ecosystem: npm
+    directory: /site
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 2
+    versioning-strategy: increase-if-necessary
+    cooldown:
+      default-days: 7
+      semver-minor-days: 14
+      semver-major-days: 30
+    groups:
+      routine:
+        patterns: ["*"]
+        update-types: [minor, patch]
+      security:
+        applies-to: security-updates
+        patterns: ["*"]
+        update-types: [minor, patch]
+  - package-ecosystem: github-actions
+    directories:
+      - /
+      - "/.github/actions/*"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 2
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ["*"]
