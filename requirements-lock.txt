@@ -84,7 +84,7 @@ duckdb==1.5.4
     # via chunkhound (pyproject.toml)
 emoji==2.16.0
     # via zendriver
-filelock==3.32.7
+filelock==4.3.0
     # via
     #   chunkhound (pyproject.toml)
     #   huggingface-hub
